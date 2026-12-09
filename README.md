@@ -70,6 +70,9 @@ and launch it. `--check` lists what is missing and installs nothing.
 ```sh
 cargo build --release -p quicksearch-gui   # binaries: target/release/quicksearch{,-cli}
 cargo run -p quicksearch-gui               # or just run it
+# The terminal tool alone, for a machine with no desktop: no windowing
+# toolkit, display backend or OS keychain is built.
+cargo build --release -p quicksearch-gui --bin quicksearch-cli --no-default-features
 cargo test --release --workspace           # test suite (release: debug Argon2 takes minutes)
 ```
 

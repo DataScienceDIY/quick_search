@@ -9,13 +9,20 @@
 //! failed to store over reads as stale, even where no index exists to try
 //! it against (`unlock::try_keychain_unlock`), rather than standing in for
 //! the new password.
+//!
+//! A build without the `keychain` feature (a headless `quicksearch-cli`) has
+//! no keychain: [`load_entry`] says so, and the caller unlocks from the
+//! password instead.
 
+#[cfg(feature = "keychain")]
 use keyring::Entry;
 use quicksearch_core::security::{salt_from_hex, IndexKey, SALT_LEN};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "keychain")]
 const SERVICE: &str = "quicksearch";
 
+#[cfg(feature = "keychain")]
 fn entry(db_path: &str) -> Result<Entry, String> {
     Entry::new(SERVICE, db_path).map_err(|e| format!("keychain unavailable: {}", e))
 }
@@ -44,6 +51,7 @@ pub fn remembered_key(text: &str, salt: &[u8; SALT_LEN]) -> Result<IndexKey, Str
 }
 
 /// Remembers `text`, an [`entry_text`], for this database on this machine.
+#[cfg(feature = "keychain")]
 fn store_entry(db_path: &str, text: &str) -> Result<(), String> {
     entry(db_path)?
         .set_password(text)
@@ -52,6 +60,7 @@ fn store_entry(db_path: &str, text: &str) -> Result<(), String> {
 
 /// The remembered entry, `Ok(None)` when nothing is stored. Read the key out
 /// of it with [`remembered_key`].
+#[cfg(feature = "keychain")]
 pub fn load_entry(db_path: &str) -> Result<Option<Zeroizing<String>>, String> {
     match entry(db_path)?.get_password() {
         Ok(text) => Ok(Some(Zeroizing::new(text))),
@@ -60,7 +69,14 @@ pub fn load_entry(db_path: &str) -> Result<Option<Zeroizing<String>>, String> {
     }
 }
 
+/// This build has no keychain: nothing is remembered here.
+#[cfg(not(feature = "keychain"))]
+pub fn load_entry(_db_path: &str) -> Result<Option<Zeroizing<String>>, String> {
+    Err("this build has no OS keychain support; unlocking from the password".to_string())
+}
+
 /// Forgets the remembered key; an entry that never existed reports success.
+#[cfg(feature = "keychain")]
 fn delete_key(db_path: &str) -> Result<(), String> {
     match entry(db_path)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -75,6 +91,7 @@ fn delete_key(db_path: &str) -> Result<(), String> {
 /// remembered". Otherwise the delete is best-effort and silent: it retries
 /// any earlier failed delete, and a missing keychain service must not trouble
 /// a user who never opted in.
+#[cfg(feature = "keychain")]
 pub fn sync(db_path: &str, was_remembered: bool, remembered: Option<&str>) -> Result<(), String> {
     match remembered {
         Some(text) => store_entry(db_path, text),

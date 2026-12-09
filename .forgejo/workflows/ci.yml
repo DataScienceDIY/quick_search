@@ -225,6 +225,14 @@ jobs:
             echo "capabilities in test shell: $(grep CapEff /proc/self/status | tr -d "\t")"
             cargo test --release --locked --workspace'
 
+      - name: Test the terminal tool alone
+        # The build with no desktop (`--no-default-features`): nothing else
+        # compiles it, so this is what notices a terminal-tool module reaching
+        # for a GUI or keychain crate. Release, like Test, for the same reuse.
+        run: |
+          capsh --drop=cap_dac_override,cap_dac_read_search -- -c '
+            cargo test --release --locked -p quicksearch-gui --no-default-features'
+
       - name: Compile the benches
         # cargo test never builds the [[bench]] targets, so this is the only
         # thing that notices one has stopped compiling. Release, like Test, so

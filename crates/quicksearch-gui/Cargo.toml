@@ -10,6 +10,7 @@ description = "Fast full-text search across your files: desktop app and terminal
 [[bin]]
 name = "quicksearch"
 path = "src/main.rs"
+required-features = ["gui"]
 
 # Terminal search is its own binary because Windows needs opposite subsystems
 # for the two: a console-subsystem GUI flashes a console on launch, and a
@@ -19,11 +20,41 @@ path = "src/main.rs"
 name = "quicksearch-cli"
 path = "src/cli_main.rs"
 
+# Runs the GUI binary, which a headless build does not have.
+[[test]]
+name = "extract_sandbox"
+required-features = ["gui"]
+
 [features]
+# The desktop app. Without it (`--no-default-features`) only
+# `quicksearch-cli` builds: terminal search and headless indexing, with no
+# windowing toolkit, display backend or OS keychain in the build, for a
+# server or container with no desktop.
+default = ["gui"]
+gui = [
+    "keychain",
+    "dep:eframe",
+    "dep:egui",
+    "dep:ab_glyph",
+    "dep:memmap2",
+    "dep:egui_extras",
+    "dep:rfd",
+    "dep:open",
+    "dep:global-hotkey",
+    "dep:raw-window-handle",
+    "dep:x11rb",
+    "dep:wayland-client",
+    "dep:wayland-backend",
+    "dep:wayland-protocols",
+]
+# "Remember on this device" for a password-protected index (Secret Service
+# on Linux, Credential Manager on Windows). Without it a protected index
+# unlocks from QUICKSEARCH_PASSWORD or the prompt.
+keychain = ["dep:keyring"]
 # Scripted self-capture driver that packaging/capture.sh uses to regenerate
 # the website screenshots and screencasts. Adds no dependencies and is inert
 # unless QS_CAPTURE_SCRIPT is set.
-capture = []
+capture = ["gui"]
 
 [dependencies]
 quicksearch-core = { path = "../quicksearch-core" }
@@ -33,11 +64,11 @@ quicksearch-core = { path = "../quicksearch-core" }
 # prompt, and best-effort scrubbing of password buffers. `vendored` links
 # libdbus statically, so neither the build machine nor the .deb needs a dbus
 # package.
-keyring = { version = "3", features = ["sync-secret-service", "vendored", "windows-native"] }
+keyring = { version = "3", features = ["sync-secret-service", "vendored", "windows-native"], optional = true }
 rpassword = "7"
 zeroize = "1"
 
-eframe = { version = "0.32", default-features = false, features = [
+eframe = { version = "0.32", default-features = false, optional = true, features = [
     "glow",
     "persistence",
 ] }
@@ -45,31 +76,31 @@ eframe = { version = "0.32", default-features = false, features = [
 # the faces we paint). eframe's `default-features = false` does not cover it:
 # feature resolution unions the declarations, so naming egui plainly would
 # switch it back on.
-egui = { version = "0.32", default-features = false }
+egui = { version = "0.32", default-features = false, optional = true }
 # Vets a system fallback font before epaint loads it, since epaint panics on
 # a face it cannot parse (`src/fonts.rs`). epaint's own font parser, with
 # its features, so nothing new compiles.
-ab_glyph = "0.2"
+ab_glyph = { version = "0.2", optional = true }
 # Maps those system fonts rather than reading them into the heap, so only the
 # pages their glyphs touch cost memory (`src/fonts.rs`). Already in the Linux
 # tree through winit and sctk.
-memmap2 = "0.9"
+memmap2 = { version = "0.9", optional = true }
 # Only `Column`/`TableBuilder` are used; the one default feature is an image
 # loader we never register.
-egui_extras = { version = "0.32", default-features = false }
-rfd = "0.15"
-open = "5"
+egui_extras = { version = "0.32", default-features = false, optional = true }
+rfd = { version = "0.15", optional = true }
+open = { version = "5", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # The shortcut QuickSearch claims while running: `RegisterHotKey` on Windows,
 # `XGrabKey` on X11. Wayland lets no application claim keys; there, and
 # whenever the app is not running, the desktop's binding of `--toggle` does it.
-global-hotkey = "0.8"
+global-hotkey = { version = "0.8", optional = true }
 
 # The window handle both native raise paths in `activate::raise` need (X11
 # `_NET_ACTIVE_WINDOW`, Win32 `SetForegroundWindow`). eframe depends on it on
 # every target, so it adds no crate.
-raw-window-handle = "0.6"
+raw-window-handle = { version = "0.6", optional = true }
 
 # Reads what `--json` prints in `tests/`: a parser this crate did not write,
 # for output it formats by hand. In the lockfile already (core's docx-rs).
@@ -80,22 +111,22 @@ serde_json = "1"
 # has to be repeated: feature resolution unions the two stanzas, so a single
 # permissive one would switch defaults back on for every target.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-eframe = { version = "0.32", default-features = false, features = [
+eframe = { version = "0.32", default-features = false, optional = true, features = [
     "wayland",
     "x11",
 ] }
 
 # Raises the window on X11, which winit cannot do (see `activate::raise`).
 # Already in the tree as winit's X11 backend.
-x11rb = "0.13"
+x11rb = { version = "0.13", optional = true }
 
 # The Wayland half of `activate::raise`: a guest connection over winit's
 # wl_display that hands the compositor an xdg-activation token for our
 # surface. winit and sctk already enable all three with these features, so
 # nothing new compiles.
-wayland-client = "0.31"
-wayland-backend = { version = "0.3", features = ["client_system"] }
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-client = { version = "0.31", optional = true }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 
 # NUL stdio for the GUI binary (which has no standard handles when launched
 # from Explorer) and VT mode for the CLI binary. 0.59 matches what eframe and
