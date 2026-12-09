@@ -88,9 +88,11 @@ folder from outside its text, so the bound holds whatever the text says. The
 folder is compared byte for byte, a range over the stored parents: `path:`'s
 `LIKE` folds ASCII case, and on a filesystem where case tells names apart a
 query bounded to one folder must not take results, or `--limit`'s places, from
-another whose name differs in case alone. A build without the `gui` feature
-is the terminal tool alone: no windowing toolkit, display backend or OS
-keychain.
+another whose name differs in case alone. `--status` reads what the index
+holds (its files, how many have text, when the last full run finished) as a
+search reads, read-only and without the lock. A build without the `gui`
+feature is the terminal tool alone: no windowing toolkit, display backend or
+OS keychain.
 
 ## Security
 

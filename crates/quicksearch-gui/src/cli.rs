@@ -26,7 +26,7 @@ use quicksearch_core::security::{derive_key, IndexKey};
 use quicksearch_core::textenc::{one_line, scrub_controls};
 use zeroize::Zeroizing;
 
-use crate::format::{fmt_mtime, human_size};
+use crate::format::{fmt_mtime, group_thousands, human_size};
 
 /// Scripting escape hatch. Caveat: other processes of the same user can read
 /// the environment, and exported variables end up in shell history.
@@ -42,6 +42,7 @@ USAGE:
                                          (Windows: quicksearch-cli)
     quicksearch --index                  index with no window, until
                                          SIGTERM or SIGINT
+    quicksearch --status [--json]        what the index holds
 
 FLAGS:
     --toggle        bring the running GUI forward with the search box
@@ -59,6 +60,10 @@ FLAGS:
     --index         run the indexer with no window: index the configured
                     folders and keep the index current until SIGTERM or
                     SIGINT. Takes no other argument.
+    --status        what the index holds: its size, its files, how many have
+                    searchable text, are waiting for it or failed it, and when
+                    the last full run finished. Takes only --json, which
+                    prints it as one JSON object. Reads the index only.
     --              every later argument is a query term, even one that
                     starts with '-'
     -h, --help      this help
@@ -87,6 +92,7 @@ pub fn maybe_run_cli(args: &[OsString]) -> Option<i32> {
     Some(match parse(args_from(args))? {
         Ok(Command::Query(cli)) => run_query(&cli),
         Ok(Command::Index) => run_indexer(),
+        Ok(Command::Status { json }) => run_status(json),
         Err((0, text)) => {
             let _ = writeln!(io::stdout(), "{}", text);
             0
@@ -125,6 +131,8 @@ enum Command {
     Query(Cli),
     /// `--index`: the indexer with no window.
     Index,
+    /// `--status`: what the index holds; `json` for one JSON object.
+    Status { json: bool },
 }
 
 /// What follows the first of `flag <value>` and `flag=<value>`: the value,
@@ -147,7 +155,8 @@ fn flag_value(
 /// appended. Flags lead: before the first term any other dash-argument is
 /// an error, `--` makes every later argument a term, and from the first
 /// term on dash-words are terms too. `--index` is a command of its own: it
-/// stands alone or is a usage error.
+/// stands alone or is a usage error. So is `--status`, which takes `--json`
+/// alone, before or after it.
 fn parse(args: Vec<String>) -> Option<Result<Command, (i32, String)>> {
     if args.is_empty() {
         return None;
@@ -159,6 +168,14 @@ fn parse(args: Vec<String>) -> Option<Result<Command, (i32, String)>> {
         } else {
             usage("--index takes no other argument")
         };
+    }
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--status"] => return Some(Ok(Command::Status { json: false })),
+        ["--status", "--json"] | ["--json", "--status"] => {
+            return Some(Ok(Command::Status { json: true }))
+        }
+        ["--status", ..] => return usage("--status takes no argument but --json"),
+        _ => {}
     }
     let mut fuzzy = false;
     let mut long = false;
@@ -184,6 +201,7 @@ fn parse(args: Vec<String>) -> Option<Result<Command, (i32, String)>> {
             "--long" => long = true,
             "--json" => json = true,
             "--index" => return usage("--index takes no other argument"),
+            "--status" => return usage("--status takes no argument but --json"),
             other if other == "--limit" || other.starts_with("--limit=") => {
                 // `NonZeroUsize` refuses 0 as well as anything past `usize::MAX`.
                 let value = flag_value(other, "--limit", &mut it).flatten();
@@ -434,6 +452,91 @@ fn run_indexer() -> i32 {
     loop {
         std::thread::park();
     }
+}
+
+/// `--status`: what the index holds, read without a lock or a write, so it
+/// runs beside an indexer and where it may only read the index's folder.
+fn run_status(json: bool) -> i32 {
+    let config = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "config: {}", e);
+            return 2;
+        }
+    };
+    let db_path = config.resolved_database_path();
+    let no_index = |e: &str| {
+        let _ = writeln!(
+            io::stderr(),
+            "No usable index at {}; run the GUI or `quicksearch --index` to build it.\n({})",
+            db_path.display(),
+            e
+        );
+        2
+    };
+    if config.security.password_protected {
+        if !db_path.exists() {
+            return no_index("there is no file there");
+        }
+        if let Err(e) = resolve_key_for_terminal(&config.security, &db_path.to_string_lossy()) {
+            let _ = writeln!(io::stderr(), "{}", e);
+            return 2;
+        }
+    }
+    let status = match quicksearch_core::cli::index_status(&db_path.to_string_lossy()) {
+        Ok(s) => s,
+        Err(e) => return no_index(&e),
+    };
+    // The index with its write-ahead log, which holds what a running indexer
+    // has written since its last checkpoint.
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let mut wal = db_path.clone().into_os_string();
+    wal.push("-wal");
+    let bytes = size(&db_path) + size(Path::new(&wal));
+    let printed = if json {
+        print_status_json(&mut io::stdout().lock(), &db_path.to_string_lossy(), bytes, &status)
+    } else {
+        print_status(&mut io::stdout().lock(), &db_path.to_string_lossy(), bytes, &status)
+    };
+    exit_code(&printed)
+}
+
+/// `--status` for a reader: one line a figure.
+fn print_status(
+    out: &mut impl Write,
+    db_path: &str,
+    bytes: u64,
+    s: &quicksearch_core::cli::IndexStatus,
+) -> io::Result<()> {
+    let count = |n: i64| group_thousands(n.max(0) as u64);
+    let last = s
+        .last_full_run
+        .map_or_else(|| "not yet".to_string(), |t| fmt_mtime(t as i64));
+    writeln!(out, "Index            {}", scrub_controls(db_path))?;
+    writeln!(out, "Size             {}", human_size(bytes))?;
+    writeln!(out, "Files            {}", count(s.files))?;
+    writeln!(out, "With text        {}", count(s.with_text))?;
+    writeln!(out, "Text to read     {}", count(s.text_pending))?;
+    writeln!(out, "Text failed      {}", count(s.text_failed))?;
+    writeln!(out, "Last full run    {}", last)
+}
+
+/// `--status --json`: one object on one line. `last_full_run` is Unix
+/// seconds, or null before the first.
+fn print_status_json(
+    out: &mut impl Write,
+    db_path: &str,
+    bytes: u64,
+    s: &quicksearch_core::cli::IndexStatus,
+) -> io::Result<()> {
+    let mut line = String::from("{\"index\":");
+    push_json_string(&mut line, db_path);
+    let last = s.last_full_run.map_or_else(|| "null".to_string(), |t| t.to_string());
+    line.push_str(&format!(
+        ",\"bytes\":{},\"files\":{},\"with_text\":{},\"text_pending\":{},\"text_failed\":{},\"last_full_run\":{}}}",
+        bytes, s.files, s.with_text, s.text_pending, s.text_failed, last
+    ));
+    writeln!(out, "{}", line)
 }
 
 fn run_query(cli: &Cli) -> i32 {
@@ -900,6 +1003,59 @@ mod tests {
         // From the first term on it is a word to search for.
         assert_eq!(query(&["notes", "--index"]).query, "notes --index");
         assert_eq!(query(&["--", "--index"]).query, "--index");
+    }
+
+    #[test]
+    fn status_takes_json_alone_on_either_side() {
+        assert_eq!(parse(argv(&["--status"])), Some(Ok(Command::Status { json: false })));
+        for args in [&["--status", "--json"][..], &["--json", "--status"]] {
+            assert_eq!(parse(argv(args)), Some(Ok(Command::Status { json: true })), "{args:?}");
+        }
+        for args in [
+            &["--status", "term"][..],
+            &["--status", "--long"],
+            &["--status", "--json", "--json"],
+            &["--status", "--"],
+            &["--long", "--status"],
+            &["--json", "--status", "term"],
+        ] {
+            assert!(
+                usage_error(args).starts_with("--status takes no argument but --json"),
+                "{args:?}"
+            );
+        }
+        // From the first term on it is a word to search for.
+        assert_eq!(query(&["notes", "--status"]).query, "notes --status");
+        assert_eq!(query(&["--", "--status"]).query, "--status");
+    }
+
+    #[test]
+    fn status_prints_one_line_a_figure_and_one_json_object() {
+        let s = quicksearch_core::cli::IndexStatus {
+            files: 12_345,
+            with_text: 3_456,
+            text_pending: 12,
+            text_failed: 3,
+            last_full_run: None,
+        };
+        let mut out = Vec::new();
+        print_status(&mut out, "/i/index.sqlite", 2048, &s).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 7, "{text}");
+        assert!(text.contains("Files            12,345"), "{text}");
+        assert!(text.contains("Last full run    not yet"), "{text}");
+        let mut out = Vec::new();
+        print_status_json(&mut out, "/i/\"q\"\n.sqlite", 2048, &s).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "{\"index\":\"/i/\\\"q\\\"\\u000a.sqlite\",\"bytes\":2048,\"files\":12345,\"with_text\":3456,\
+             \"text_pending\":12,\"text_failed\":3,\"last_full_run\":null}\n"
+        );
+        let s = quicksearch_core::cli::IndexStatus { last_full_run: Some(1_700_000_000), ..s };
+        let mut out = Vec::new();
+        print_status_json(&mut out, "/i", 0, &s).unwrap();
+        assert!(String::from_utf8(out).unwrap().ends_with(",\"last_full_run\":1700000000}\n"));
     }
 
     /// Both spellings, since only one of them goes through `it.next()`.

@@ -48,7 +48,9 @@ tracking: https://github.com/DataScienceDIY/quick_search
 - **Headless indexing**: `quicksearch --index` (Windows: `quicksearch-cli
   --index`) indexes the configured folders with no window and keeps the
   index current until it is told to stop, for a server or a container whose
-  index other programs search.
+  index other programs search. `--status` (`--json` for scripts) says what
+  the index holds: its size, its files, how many have searchable text, and
+  when the last full run finished.
 - **Portable mode**: keep the program, config and index in one folder that
   moves between devices.
 

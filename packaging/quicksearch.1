@@ -20,6 +20,9 @@ quicksearch, quicksearch\-cli \- fast full\-text search across your files
 .IR "query terms" ...
 .br
 .B quicksearch \-\-index
+.br
+.B quicksearch \-\-status
+.RB [ \-\-json ]
 .SH DESCRIPTION
 .B quicksearch
 maintains a SQLite/FTS5 index of the folders in its configuration and searches
@@ -133,6 +136,23 @@ or SIGINT stops it. It takes no other argument, logs to stderr, reads the
 configuration once at start, and refuses to start while the application or
 another indexer holds the same index. For a machine with no desktop, or an
 index other programs search.
+.TP
+.B \-\-status
+Print what the index holds: its path, its size with the write\-ahead log, its
+files, how many have searchable text, how many wait for their text or failed
+it, and when the last full run finished. It reads the index only and takes no
+lock, so it runs beside the indexer. With
+.BR \-\-json ,
+before or after it and its only companion, one JSON object on one line:
+.IR index ,
+.IR bytes ,
+.IR files ,
+.IR with_text ,
+.IR text_pending ,
+.IR text_failed ,
+and
+.I last_full_run
+(Unix seconds, or null before the first).
 .TP
 .B \-\-
 End the options: every later argument is a query term, even one that starts
