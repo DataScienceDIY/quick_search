@@ -112,8 +112,8 @@ fn json_prints_one_object_per_hit_with_its_snippet_ranges() {
     );
 }
 
-/// `--path` is the `path:` filter given apart from the query: it holds for a
-/// query whose own text could not carry it, an unbalanced quote among it.
+/// `--path` is given apart from the query: it holds for a query whose own
+/// text could not carry it, an unbalanced quote among it.
 #[test]
 fn path_holds_the_results_to_a_folder() {
     let (_dir, config_home) = seeded("cli-json-path");
@@ -182,6 +182,30 @@ fn path_holds_the_results_to_a_folder() {
     let out = search(&config_home, &["--json", "--path", "/elsewhere", NEEDLE]);
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());
+}
+
+/// `--path` is the folder spelled byte for byte: a folder whose name differs
+/// in case alone is another folder where case tells names apart, and none of
+/// its hits are the folder's, as the `path:` filter's `LIKE`, which folds
+/// ASCII case, had them.
+#[test]
+fn path_is_the_folder_spelled_byte_for_byte() {
+    let (_dir, config_home) = seeded("cli-json-path-case");
+    let everywhere = hits(&search(&config_home, &["--json", NEEDLE]));
+    let folder = &everywhere[0]["path"].as_str().unwrap()[..10];
+    assert!(folder.starts_with("/seed/"), "{folder}");
+    let held = hits(&search(&config_home, &["--json", "--path", folder, NEEDLE]));
+    assert!(!held.is_empty(), "{folder}");
+    for other in [folder.to_uppercase(), folder.replacen("seed", "Seed", 1)] {
+        let out = search(&config_home, &["--json", "--path", &other, NEEDLE]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(hits(&out).is_empty(), "{other}: {:?}", hits(&out));
+    }
 }
 
 /// Nothing but hits ever reaches stdout: a query that fails says so on

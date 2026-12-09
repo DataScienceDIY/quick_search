@@ -205,6 +205,35 @@ fn normalize_folder_value(value: &str) -> String {
     }
 }
 
+/// The bound `--path` sets: `dir`'s own files and everything beneath it,
+/// `dir` compared byte for byte once normalized as a `path:` value is. A range
+/// over the stored parents, never a `LIKE`: `LIKE` folds ASCII case, so a
+/// bound of `/r/Docs` took `/r/docs` too, another folder where case tells
+/// names apart, and a program holding results to a folder must get that
+/// folder's alone. Every stored parent ends in a separator, so the subtree is
+/// the parents from `dir` and a separator up to, and not including, `dir`
+/// and the character after the separator; nothing in `dir` is a wildcard.
+/// Compared as SQLite compares `parent`, by its bytes (it has no collation).
+pub fn exact_subtree_filter(dir: &str) -> FilterFragment {
+    use rusqlite::types::Value;
+    let base = normalize_folder_value(dir);
+    if base.is_empty() {
+        return FilterFragment {
+            sql: "1=1".to_string(),
+            params: Vec::new(),
+        };
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    let after = char::from(sep as u8 + 1);
+    FilterFragment {
+        sql: "f.parent >= ? AND f.parent < ?".to_string(),
+        params: vec![
+            Value::Text(format!("{base}{sep}")),
+            Value::Text(format!("{base}{after}")),
+        ],
+    }
+}
+
 /// A `LIKE ... ESCAPE '\'` pattern matching `dir`'s own files and everything
 /// beneath it. The separator is escaped along with the base, because on
 /// Windows the separator is the escape character. SQLite takes the character
@@ -759,6 +788,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(matched, 1, "`_` and `%` are literals, not wildcards");
+    }
+
+    /// `--path`'s bound against real SQLite: the folder spelled byte for byte
+    /// and what is below it, and nothing that only folds to it or matches it
+    /// as a pattern would, whatever metacharacters its name holds.
+    #[test]
+    fn exact_subtree_filter_is_the_folder_byte_for_byte() {
+        use std::path::MAIN_SEPARATOR as SEP;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE files (parent TEXT NOT NULL)", [])
+            .unwrap();
+        let matching = |dir: &str| -> Vec<String> {
+            let f = exact_subtree_filter(dir);
+            let sql = format!(
+                "SELECT parent FROM files f WHERE {} ORDER BY parent",
+                f.sql
+            );
+            let mut stmt = conn.prepare(&sql).unwrap();
+            stmt.query_map(rusqlite::params_from_iter(f.params), |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let p = |parts: &[&str]| {
+            let mut s = root_prefix();
+            for part in parts {
+                s.push_str(part);
+                s.push(SEP);
+            }
+            s
+        };
+        let docs = [
+            p(&["r", "Docs", "2024"]),
+            p(&["r", "Docs", "2024", "sub"]),
+            p(&["r", "Docs", "2024", "sub", "deep"]),
+        ];
+        let others = [
+            p(&["r", "docs", "2024"]),
+            p(&["r", "DOCS", "2024", "sub"]),
+            p(&["r", "Docs", "2024x"]),
+            p(&["r", "Docs", "2024 2"]),
+            p(&["r", "Docs", "202"]),
+            p(&["r", "Docs"]),
+            p(&["r", "Docs", "2024é"]),
+            format!("{}r{SEP}Docs{SEP}2024", root_prefix()),
+        ];
+        let odd = [
+            p(&["r", "a%b_c[d]*e?f"]),
+            p(&["r", "a%b_c[d]*e?f", "in"]),
+        ];
+        let odd_others = [
+            p(&["r", "aXbYc[d]*e?f"]),
+            p(&["r", "a%b_cd*eXf"]),
+            p(&["r", "A%B_C[D]*E?F"]),
+        ];
+        for r in docs.iter().chain(&others).chain(&odd).chain(&odd_others) {
+            conn.execute("INSERT INTO files (parent) VALUES (?1)", [r])
+                .unwrap();
+        }
+        let sorted = |rows: &[String]| {
+            let mut v = rows.to_vec();
+            v.sort();
+            v
+        };
+        let docs_dir = format!("{}r{SEP}Docs{SEP}2024", root_prefix());
+        assert_eq!(matching(&docs_dir), sorted(&docs));
+        // A trailing separator, as a folder is often spelled, is the same bound.
+        assert_eq!(matching(&format!("{docs_dir}{SEP}")), sorted(&docs));
+        let odd_dir = format!("{}r{SEP}a%b_c[d]*e?f", root_prefix());
+        assert_eq!(matching(&odd_dir), sorted(&odd), "metacharacters are themselves");
+        assert!(matching(&format!("{}r{SEP}docs{SEP}2024", root_prefix()))
+            .iter()
+            .all(|p| p.contains("docs")));
+        // Nothing for a folder nothing is indexed below.
+        assert!(matching(&format!("{}nowhere", root_prefix())).is_empty());
     }
 
     #[test]

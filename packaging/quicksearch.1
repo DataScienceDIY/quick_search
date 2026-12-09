@@ -117,9 +117,12 @@ reported on stderr with a non\-zero exit status. Not with
 .BI \-\-path " DIR"
 Return only results in
 .I DIR
-and below, as the
+and below, whatever the query's own text says.
+.I DIR
+is compared byte for byte with the folders as the index holds them: unlike the
 .B path:
-filter does, whatever the query's own text says.
+filter, which folds ASCII case, a folder whose name differs in case alone is
+another folder.
 .B \-\-path=DIR
 also works.
 .TP

@@ -84,7 +84,11 @@ app. It holds the instance lock, so it and the app never write one index. The
 config is read once, at start. Scripts read results with `--json`, one object
 per hit: the path, size, modified time, rank, which field matched, and the
 snippet with the byte ranges that matched in it. `--path` holds a query to a
-folder from outside its text, so the bound holds whatever the text says.
+folder from outside its text, so the bound holds whatever the text says. The
+folder is compared byte for byte, a range over the stored parents: `path:`'s
+`LIKE` folds ASCII case, and on a filesystem where case tells names apart a
+query bounded to one folder must not take results, or `--limit`'s places, from
+another whose name differs in case alone.
 
 ## Security
 

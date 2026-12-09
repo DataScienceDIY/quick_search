@@ -20,8 +20,7 @@ use quicksearch_core::coordinator::IndexCoordinator;
 use quicksearch_core::db;
 use quicksearch_core::platform::{IndexLock, LockError};
 use quicksearch_core::query::split::split_for_cascade;
-use quicksearch_core::query::translator::build_filter;
-use quicksearch_core::query::Op;
+use quicksearch_core::query::translator::exact_subtree_filter;
 use quicksearch_core::search::{cascade, MatchField, SearchHit, SearchOptions};
 use quicksearch_core::security::{derive_key, IndexKey};
 use quicksearch_core::textenc::{one_line, scrub_controls};
@@ -55,7 +54,8 @@ FLAGS:
     --json          one JSON object per result, one per line: path, size,
                     mtime, rank, the field that matched, and the snippet
                     with the byte ranges in it that matched
-    --path <DIR>    only results in DIR and below, as the path: filter
+    --path <DIR>    only results in DIR and below, DIR spelled byte for byte
+                    as the index holds it (path: folds ASCII case)
     --index         run the indexer with no window: index the configured
                     folders and keep the index current until SIGTERM or
                     SIGINT. Takes no other argument.
@@ -477,17 +477,18 @@ fn run_query(cli: &Cli) -> i32 {
         }
     };
 
-    let split = split_for_cascade(&cli.query).and_then(|mut split| {
-        // `--path` is the `path:` filter, given apart from the query so that
-        // it holds whatever the query's text does.
+    let split = split_for_cascade(&cli.query).map(|mut split| {
+        // `--path` holds the results to the folder, given apart from the query
+        // so that it holds whatever the query's text does: the folder spelled
+        // byte for byte, where the `path:` filter folds ASCII case.
         if let Some(dir) = &cli.path {
-            let filter = build_filter("path", Op::Contains, dir, false)?;
+            let filter = exact_subtree_filter(dir);
             split.filter_sql.push_str(" AND (");
             split.filter_sql.push_str(&filter.sql);
             split.filter_sql.push(')');
             split.filter_params.extend(filter.params);
         }
-        Ok(split)
+        split
     });
     let split = match split {
         Ok(s) => s,
