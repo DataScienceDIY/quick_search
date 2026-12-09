@@ -280,7 +280,8 @@ mod tests {
 
     #[test]
     fn utf16_bom_then_nul_unit_is_binary() {
-        let orders: [([u8; 2], fn(u16) -> [u8; 2]); 2] = [
+        type Order = ([u8; 2], fn(u16) -> [u8; 2]);
+        let orders: [Order; 2] = [
             ([0xFF, 0xFE], u16::to_le_bytes),
             ([0xFE, 0xFF], u16::to_be_bytes),
         ];

@@ -2067,7 +2067,7 @@ mod tests {
             pptx_slide("last"),
         );
         let mut bodies = vec![first.as_str()];
-        bodies.extend(std::iter::repeat(blank.as_str()).take(40));
+        bodies.extend(std::iter::repeat_n(blank.as_str(), 40));
         bodies.push(&last);
         let p = container("pptx-blank-budget", "pptx", &pairs(&names, &bodies));
         let out = extract_on_worker(&p, Parser::Pptx, budgeted(BUDGET))
@@ -2114,7 +2114,7 @@ mod tests {
             inline("last"),
         );
         let mut bodies = vec![first.as_str()];
-        bodies.extend(std::iter::repeat(blank.as_str()).take(40));
+        bodies.extend(std::iter::repeat_n(blank.as_str(), 40));
         bodies.push(&last);
         let p = container("xlsx-blank-budget", "xlsx", &pairs(&names, &bodies));
         let out = extract_on_worker(&p, Parser::Xlsx, budgeted(256 * 1024))

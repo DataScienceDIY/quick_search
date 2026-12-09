@@ -1216,7 +1216,7 @@ fn the_ignore_dialog_prefills_patterns_that_compile() {
     let ext = dialog.ext_pattern.clone().expect("x.[x has an extension");
     for pattern in [&ext, &dialog.name_pattern, &dialog.dir_pattern] {
         assert!(crate::ui_util::ignore_pattern_valid(pattern), "{pattern:?}");
-        let set = IgnoreSet::compile(&[pattern.clone()]).unwrap();
+        let set = IgnoreSet::compile(std::slice::from_ref(pattern)).unwrap();
         assert!(set.matches_path(Path::new(&hit.path)), "{pattern:?}");
     }
     let dir = IgnoreSet::compile(&[dialog.dir_pattern]).unwrap();

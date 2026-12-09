@@ -551,7 +551,7 @@ fn a_literal_glob_matches_exactly_its_name() {
     let names = [&names[..], &[r"a\b", r"x\", r"\", r"\*", r"[\]"][..]].concat();
     for name in names {
         let pattern = glob_literal(name);
-        let set = IgnoreSet::compile(&[pattern.clone()])
+        let set = IgnoreSet::compile(std::slice::from_ref(&pattern))
             .unwrap_or_else(|e| panic!("{name:?} as {pattern:?}: {e}"));
         assert!(set.matches_component(name), "{name:?} as {pattern:?}");
         let below = Path::new("/r").join(name).join("f");
@@ -620,7 +620,7 @@ fn an_invalid_ignore_glob_fails_the_load() {
 fn an_ignore_glob_past_the_regex_size_limit_fails_the_load() {
     let p = "*a".repeat(500_000);
     assert!(
-        IgnoreSet::compile(&[p.clone()]).is_err(),
+        IgnoreSet::compile(std::slice::from_ref(&p)).is_err(),
         "precondition: the pattern is past globset's regex size limit"
     );
     load_fails_untouched(ignore_section(&[&p]).as_bytes());
@@ -878,8 +878,10 @@ fn nested_roots_resolve_relative_roots_against_the_config_dir() {
     let dir = tmp_dir();
     fs::create_dir_all(dir.join("docs/inner")).unwrap();
     let docs = dir.join("docs").to_string_lossy().into_owned();
-    let mut cfg = Config::default();
-    cfg.source = Some(dir.join("config.toml"));
+    let mut cfg = Config {
+        source: Some(dir.join("config.toml")),
+        ..Config::default()
+    };
 
     cfg.paths.indexing_paths = vec![docs.clone(), "docs".into()];
     assert_eq!(
@@ -1474,8 +1476,12 @@ fn a_doubled_separator_after_the_tilde_stays_under_home() {
     assert_eq!(expand_tilde("~///x/y"), home.join("x").join("y"));
     assert_eq!(expand_tilde("~/x"), home.join("x"));
     assert_eq!(expand_tilde("~/"), home);
+    // On Unix a backslash is a name's character, not a separator.
     #[cfg(unix)]
-    assert_eq!(expand_tilde("~/\\x"), home.join("\\x"));
+    #[allow(clippy::join_absolute_paths)]
+    {
+        assert_eq!(expand_tilde("~/\\x"), home.join("\\x"));
+    }
     #[cfg(windows)]
     assert_eq!(expand_tilde("~\\/\\x"), home.join("x"));
 }
