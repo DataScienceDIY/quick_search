@@ -8,7 +8,8 @@ and its comments specify exact behavior.
 `quicksearch-core` is the library (indexing, storage, search), and
 `quicksearch-gui` is the app (an immediate-mode egui desktop). On Linux the
 app binary also searches from a terminal; on Windows the separate
-`quicksearch-cli` does. The backend is synchronous Rust: plain threads and
+`quicksearch-cli` does. Either runs the indexer with no window when asked
+(`--index`). The backend is synchronous Rust: plain threads and
 mpsc channels, no async runtime, because a small, fixed set of long-lived
 workers is simpler as threads.
 
@@ -28,6 +29,13 @@ of the filesystem, so rebuilding is always safe, and only the indexer may do
 it. Nothing deletes the file at the configured database path unless it is
 empty, recognisably an index, or indistinguishable from an encrypted one, and a
 file another program holds open is never deleted.
+A terminal search opens the index read-only and takes no lock, so it writes
+nothing and can run where it may only read the index's folder. SQLite reads a
+WAL-mode database only where its `-wal` and `-shm` files exist, and such a
+reader cannot make them: it reads the index while another process holds it
+open, and after the headless indexer, which leaves both in place between
+writes and when it exits. An index last closed by the app, in a folder the
+reader cannot write, is refused with the reason.
 FTS5 runs in trigram mode for full-text search and also speeds up regex
 and fuzzy searches. By default it records no word positions: every candidate
 is checked against the stored text anyway, so positions only narrow the
@@ -64,9 +72,19 @@ third-party parser's stack or allocate without bound fails alone.
 
 Filesystem watchers turn changes into small incremental updates. When roots
 are too large for watchers to scale, a full reindex on a configurable interval
-is the backstop. There is no background daemon and no "start with your
-session" option: QuickSearch starts and indexes in moments, and a search tool
-has no business running when it is not being used.
+is the backstop. On a desktop there is no background daemon and no "start
+with your session" option: QuickSearch starts and indexes in moments, and a
+search tool has no business running when it is not being used.
+
+On a machine with no desktop session (a headless box, a container, a script's
+schedule), `--index` runs the same coordinator with no window: the
+configured folders in automatic mode, whatever mode the app left the config
+in, until SIGTERM or SIGINT stops it the way closing the window stops the
+app. It holds the instance lock, so it and the app never write one index. The
+config is read once, at start. Scripts read results with `--json`, one object
+per hit: the path, size, modified time, rank, which field matched, and the
+snippet with the byte ranges that matched in it. `--path` holds a query to a
+folder from outside its text, so the bound holds whatever the text says.
 
 ## Security
 

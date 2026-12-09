@@ -14,8 +14,8 @@ pub mod repo;
 pub mod schema;
 
 pub use key::{
-    process_key_hex, set_hmac_mode_override, set_page_size_override, set_process_key,
-    set_search_cache_override,
+    keep_sidecars, process_key_hex, set_hmac_mode_override, set_page_size_override,
+    set_process_key, set_search_cache_override,
 };
 pub use open::{
     index_needs_rebuild, key_mismatch_parts, open_existing, open_or_recreate, remove_index_files,

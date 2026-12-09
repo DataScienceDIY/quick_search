@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use super::repo::get_info;
@@ -318,6 +319,12 @@ fn key_and_probe(
     key: Option<&IndexKey>,
     profile: Profile,
 ) -> Result<(), String> {
+    // Here, because every connection to the index passes here before it
+    // touches the file, and whichever closes last must be one that was told.
+    if super::key::keeps_sidecars() {
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(|e| format!("Failed to keep the write-ahead log on close: {}", e))?;
+    }
     if let Some(key) = key {
         // `cipher_log_level = NONE` mutes SQLCipher's stderr HMAC trace on
         // wrong-password attempts; it must follow `PRAGMA key`, which has to

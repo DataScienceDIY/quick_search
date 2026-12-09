@@ -3152,6 +3152,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "rpassword",
+ "serde_json",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

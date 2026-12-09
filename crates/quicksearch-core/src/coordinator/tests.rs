@@ -180,6 +180,25 @@ impl Fixture {
     }
 }
 
+/// A first start has no index to read a stamp from, and that is no warning:
+/// it would greet every new install, and every start of an indexer that has
+/// yet to run.
+#[test]
+fn a_first_start_with_no_index_warns_of_nothing() {
+    let f = Fixture::new(false);
+    let coord = start_coord(f.config.clone());
+    // The stamp is read before `start` returns.
+    let db = f.db.to_string_lossy().into_owned();
+    let warned: Vec<String> = crate::log::snapshot()
+        .into_iter()
+        .filter(|line| line.level == crate::log::Level::Warn && line.text.contains(&db))
+        .map(|line| line.text)
+        .collect();
+    coord.shutdown();
+    assert!(warned.is_empty(), "{warned:?}");
+    assert_eq!(coord.state().last_full_index, None);
+}
+
 #[test]
 fn manual_mode_starts_idle_and_reindex_now_round_trips() {
     let f = Fixture::new(false);

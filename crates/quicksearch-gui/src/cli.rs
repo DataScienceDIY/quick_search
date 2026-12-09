@@ -1,6 +1,8 @@
 //! Terminal query mode: `quicksearch [FLAGS] <query terms...>` runs the
 //! same ranked cascade the GUI uses and prints results to stdout. With no
-//! arguments the binary opens the GUI instead.
+//! arguments the binary opens the GUI instead. `--index` is the one mode
+//! here that is no query: it runs the indexer with no window, until a
+//! termination signal.
 //!
 //! Notes and errors go out through `writeln!` with the result dropped, never
 //! `eprintln!`, which panics when stderr is a closed pipe (`2>&1 | head -n1`):
@@ -9,12 +11,18 @@
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 use quicksearch_core::config::{Config, SecurityConfig};
+use quicksearch_core::coordinator::IndexCoordinator;
 use quicksearch_core::db;
+use quicksearch_core::platform::{IndexLock, LockError};
 use quicksearch_core::query::split::split_for_cascade;
-use quicksearch_core::search::{cascade, SearchHit, SearchOptions};
+use quicksearch_core::query::translator::build_filter;
+use quicksearch_core::query::Op;
+use quicksearch_core::search::{cascade, MatchField, SearchHit, SearchOptions};
 use quicksearch_core::security::{derive_key, IndexKey};
 use quicksearch_core::textenc::{one_line, scrub_controls};
 use zeroize::Zeroizing;
@@ -33,6 +41,8 @@ USAGE:
     quicksearch --toggle                 focus the running GUI, or start it
     quicksearch [FLAGS] <query terms>    search from the terminal
                                          (Windows: quicksearch-cli)
+    quicksearch --index                  index with no window, until
+                                         SIGTERM or SIGINT
 
 FLAGS:
     --toggle        bring the running GUI forward with the search box
@@ -42,6 +52,13 @@ FLAGS:
     --limit <N>     maximum results, a positive number
                     (default: [search].display_limit)
     --long          rank, size, mtime and snippets instead of bare paths
+    --json          one JSON object per result, one per line: path, size,
+                    mtime, rank, the field that matched, and the snippet
+                    with the byte ranges in it that matched
+    --path <DIR>    only results in DIR and below, as the path: filter
+    --index         run the indexer with no window: index the configured
+                    folders and keep the index current until SIGTERM or
+                    SIGINT. Takes no other argument.
     --              every later argument is a query term, even one that
                     starts with '-'
     -h, --help      this help
@@ -61,12 +78,15 @@ read environment variables.";
 
 /// Runs terminal mode on `args`, the arguments after the program name:
 /// `Some(exit_code)`, or `None` for an empty argv (open the GUI).
-/// Terminal mode never builds an `IndexCoordinator`: a one-shot query must
-/// not compete for the per-user inotify budget with a running GUI.
+/// A query never builds an `IndexCoordinator`: a one-shot query must not
+/// compete for the per-user inotify budget with a running GUI. `--index`
+/// builds the one its process is for, and returns only when it could not
+/// start.
 pub fn maybe_run_cli(args: &[OsString]) -> Option<i32> {
     // Write errors are ignored: there is no one left to tell.
     Some(match parse(args_from(args))? {
-        Ok(cli) => run_query(&cli),
+        Ok(Command::Query(cli)) => run_query(&cli),
+        Ok(Command::Index) => run_indexer(),
         Err((0, text)) => {
             let _ = writeln!(io::stdout(), "{}", text);
             0
@@ -94,21 +114,57 @@ struct Cli {
     fuzzy: bool,
     limit: Option<NonZeroUsize>,
     long: bool,
+    json: bool,
+    /// `--path`: the folder results are held to, with everything below it.
+    path: Option<String>,
+}
+
+/// What the arguments ask for.
+#[derive(Debug, PartialEq)]
+enum Command {
+    Query(Cli),
+    /// `--index`: the indexer with no window.
+    Index,
+}
+
+/// What follows the first of `flag <value>` and `flag=<value>`: the value,
+/// or `None` when `arg` is neither spelling of `flag`. A `flag` with nothing
+/// after it has the value `None`.
+fn flag_value(
+    arg: &str,
+    flag: &str,
+    rest: &mut impl Iterator<Item = String>,
+) -> Option<Option<String>> {
+    if arg == flag {
+        return Some(rest.next());
+    }
+    let value = arg.strip_prefix(flag)?.strip_prefix('=')?;
+    Some(Some(value.to_string()))
 }
 
 /// `None` only for an empty argv; `Err((0, text))` for --help and
 /// --version; `Err((2, message))` for a usage error, with the usage
 /// appended. Flags lead: before the first term any other dash-argument is
 /// an error, `--` makes every later argument a term, and from the first
-/// term on dash-words are terms too.
-fn parse(args: Vec<String>) -> Option<Result<Cli, (i32, String)>> {
+/// term on dash-words are terms too. `--index` is a command of its own: it
+/// stands alone or is a usage error.
+fn parse(args: Vec<String>) -> Option<Result<Command, (i32, String)>> {
     if args.is_empty() {
         return None;
     }
     let usage = |message: &str| Some(Err((2, format!("{}\n\n{}", message, USAGE))));
+    if args.first().is_some_and(|a| a == "--index") {
+        return if args.len() == 1 {
+            Some(Ok(Command::Index))
+        } else {
+            usage("--index takes no other argument")
+        };
+    }
     let mut fuzzy = false;
     let mut long = false;
+    let mut json = false;
     let mut limit = None;
+    let mut path = None;
 
     let mut it = args.into_iter();
     let terms: Vec<String> = loop {
@@ -126,16 +182,22 @@ fn parse(args: Vec<String>) -> Option<Result<Cli, (i32, String)>> {
             }
             "--fuzzy" => fuzzy = true,
             "--long" => long = true,
+            "--json" => json = true,
+            "--index" => return usage("--index takes no other argument"),
             other if other == "--limit" || other.starts_with("--limit=") => {
-                let value = match other.strip_prefix("--limit=") {
-                    Some(v) => Some(v.to_string()),
-                    None => it.next(),
-                };
                 // `NonZeroUsize` refuses 0 as well as anything past `usize::MAX`.
+                let value = flag_value(other, "--limit", &mut it).flatten();
                 let Some(n) = value.and_then(|v| v.parse().ok()) else {
                     return usage("--limit requires a positive number");
                 };
                 limit = Some(n);
+            }
+            other if other == "--path" || other.starts_with("--path=") => {
+                let value = flag_value(other, "--path", &mut it).flatten();
+                let Some(dir) = value.filter(|v| !v.is_empty()) else {
+                    return usage("--path requires a folder");
+                };
+                path = Some(dir);
             }
             other if other.starts_with('-') => {
                 return usage(&format!(
@@ -150,12 +212,17 @@ fn parse(args: Vec<String>) -> Option<Result<Cli, (i32, String)>> {
     if terms.is_empty() {
         return usage("nothing to search for");
     }
-    Some(Ok(Cli {
+    if json && long {
+        return usage("--json and --long are two forms of one output; give one");
+    }
+    Some(Ok(Command::Query(Cli {
         query: terms.join(" "),
         fuzzy,
         limit,
         long,
-    }))
+        json,
+        path,
+    })))
 }
 
 /// Unlocks a protected index: keychain → `QUICKSEARCH_PASSWORD` (an empty
@@ -261,7 +328,9 @@ fn attempt(
     })
 }
 
-/// [`resolve_key`] wired to the real terminal, environment and keychain.
+/// [`resolve_key`] wired to the real terminal, environment and keychain. With
+/// no index at `db_path` there is nothing to check a key against, and the
+/// first one offered is taken: the key the indexer builds the index under.
 fn resolve_key_for_terminal(security: &SecurityConfig, db_path: &str) -> Result<(), String> {
     let keychain = if security.use_keychain {
         crate::keychain::load_entry(db_path).unwrap_or_else(|e| {
@@ -283,9 +352,88 @@ fn resolve_key_for_terminal(security: &SecurityConfig, db_path: &str) -> Result<
         },
         |key| {
             db::set_process_key(Some(key));
-            db::verify_process_key(db_path)
+            if Path::new(db_path).exists() {
+                db::verify_process_key(db_path)
+            } else {
+                Ok(())
+            }
         },
     )
+}
+
+/// `--index`: the indexer with no window. Indexes the configured folders and
+/// keeps the index current, as the GUI does in automatic mode, until a
+/// termination signal stops it the way closing the window stops the GUI
+/// ([`quicksearch_core::shutdown`]). Returns only when it could not start.
+///
+/// The process is the index's one writer: it takes the instance lock, so it
+/// and a GUI never index the same file. It leaves SQLite's `-wal` and `-shm`
+/// files in place between writes and at exit ([`db::keep_sidecars`]), which a
+/// search needs when it runs where it cannot write the index's folder.
+fn run_indexer() -> i32 {
+    let mut config = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "config: {}", e);
+            return 2;
+        }
+    };
+    let db_path = config.resolved_database_path();
+    match IndexLock::hold(&db_path) {
+        Ok(()) => {}
+        Err(LockError::Held { pid }) => {
+            let holder = pid.map_or_else(String::new, |pid| format!(" (process {})", pid));
+            let _ = writeln!(
+                io::stderr(),
+                "QuickSearch is already running on the index at {}{}; only one process may write it.",
+                db_path.display(),
+                holder
+            );
+            return 1;
+        }
+        // As the GUI: a filesystem that cannot lock is no reason not to index.
+        Err(LockError::Unsupported(why)) => {
+            let _ = writeln!(
+                io::stderr(),
+                "warning: cannot lock the index ({}); starting anyway",
+                why
+            );
+        }
+    }
+    if config.security.password_protected {
+        if let Err(e) = resolve_key_for_terminal(&config.security, &db_path.to_string_lossy()) {
+            let _ = writeln!(io::stderr(), "{}", e);
+            return 2;
+        }
+    }
+    // Before the coordinator opens its first connection.
+    db::keep_sidecars();
+    // The process exists to index: a config left in manual mode by the GUI's
+    // Stop button indexes here all the same. Nothing writes the file back.
+    config.indexing.auto_index = true;
+    let folders = config.paths.indexing_paths.len();
+    let coordinator = match IndexCoordinator::start(config, Arc::new(|| {})) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "indexer: {}", e);
+            return 2;
+        }
+    };
+    // Without the handler a signal would end the process mid-write, with a
+    // sandbox child left running: that is no way to run unattended.
+    if let Err(e) = quicksearch_core::shutdown::install_signal_handler(coordinator) {
+        let _ = writeln!(io::stderr(), "indexer: {}", e);
+        return 2;
+    }
+    quicksearch_core::log_info!(
+        "Indexing {} folder(s) into {}; SIGTERM or SIGINT stops it",
+        folders,
+        db_path.display()
+    );
+    // The coordinator's threads do the work; the handler ends the process.
+    loop {
+        std::thread::park();
+    }
 }
 
 fn run_query(cli: &Cli) -> i32 {
@@ -311,14 +459,17 @@ fn run_query(cli: &Cli) -> i32 {
             return 2;
         }
     }
-    // Read-write purely so SQLite may create the WAL shared-memory file;
-    // nothing is written.
-    let conn = match db::open_existing(&db_path.to_string_lossy(), true) {
+    // Read-only: a search writes nothing to the index, and takes no instance
+    // lock, so it runs beside an indexer and in a folder it cannot write.
+    // There SQLite can create neither of its `-wal` and `-shm` files, and
+    // reads the index only while both exist: while a process holds it open,
+    // or after `--index`, which leaves them.
+    let conn = match db::open_existing(&db_path.to_string_lossy(), false) {
         Ok(c) => c,
         Err(e) => {
             let _ = writeln!(
                 io::stderr(),
-                "No usable index at {}; run the GUI once to build it.\n({})",
+                "No usable index at {}; run the GUI or `quicksearch --index` to build it.\n({})",
                 db_path.display(),
                 e
             );
@@ -326,7 +477,19 @@ fn run_query(cli: &Cli) -> i32 {
         }
     };
 
-    let split = match split_for_cascade(&cli.query) {
+    let split = split_for_cascade(&cli.query).and_then(|mut split| {
+        // `--path` is the `path:` filter, given apart from the query so that
+        // it holds whatever the query's text does.
+        if let Some(dir) = &cli.path {
+            let filter = build_filter("path", Op::Contains, dir, false)?;
+            split.filter_sql.push_str(" AND (");
+            split.filter_sql.push_str(&filter.sql);
+            split.filter_sql.push(')');
+            split.filter_params.extend(filter.params);
+        }
+        Ok(split)
+    });
+    let split = match split {
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(io::stderr(), "query: {}", e);
@@ -356,8 +519,12 @@ fn run_query(cli: &Cli) -> i32 {
 
     match outcome {
         Ok(Some(outcome)) => {
-            let tty = io::stdout().is_terminal();
-            let printed = print_hits(&mut io::stdout().lock(), &hits, cli.long, tty);
+            let printed = if cli.json {
+                print_json(&mut io::stdout().lock(), &hits)
+            } else {
+                let tty = io::stdout().is_terminal();
+                print_hits(&mut io::stdout().lock(), &hits, cli.long, tty)
+            };
             let code = exit_code(&printed);
             if printed.is_ok() && outcome.limited {
                 let _ = writeln!(
@@ -407,6 +574,74 @@ fn print_hits(out: &mut impl Write, hits: &[SearchHit], long: bool, tty: bool) -
         }
     }
     out.flush()
+}
+
+/// Writes one JSON object per hit, one per line, for a program to read:
+///
+/// ```text
+/// {"path":"/d/a.txt","size":42,"mtime":1700000000,"rank":5.25,"field":"contents",
+///  "snippet":{"text":"a needle here","ranges":[[2,8]],"truncated_start":false,"truncated_end":true}}
+/// ```
+///
+/// `mtime` is Unix seconds. `field` says what matched, and so what the
+/// snippet excerpts: `name`, `contents` or `path`. `ranges` are byte ranges
+/// into `text`'s UTF-8, each `[start, end)`, sorted, apart, on character
+/// boundaries. `snippet` is `null` where no window could be cut. Text is
+/// byte-exact, as piped paths are: nothing is scrubbed or flattened, and a
+/// line break inside it is escaped, so a line is always one hit.
+fn print_json(out: &mut impl Write, hits: &[SearchHit]) -> io::Result<()> {
+    let mut line = String::new();
+    for hit in hits {
+        line.clear();
+        line.push_str("{\"path\":");
+        push_json_string(&mut line, &hit.path);
+        // A rank is finite by construction; JSON has no spelling for one
+        // that is not.
+        let rank = if hit.rank.is_finite() { hit.rank } else { 0.0 };
+        let field = match hit.match_field() {
+            MatchField::Name => "name",
+            MatchField::Contents => "contents",
+            MatchField::Path => "path",
+        };
+        line.push_str(&format!(
+            ",\"size\":{},\"mtime\":{},\"rank\":{},\"field\":\"{}\",\"snippet\":",
+            hit.size, hit.mtime, rank, field
+        ));
+        match &hit.snippet {
+            None => line.push_str("null"),
+            Some(snip) => {
+                line.push_str("{\"text\":");
+                push_json_string(&mut line, &snip.window);
+                line.push_str(",\"ranges\":[");
+                for (i, (start, end)) in snip.ranges.iter().enumerate() {
+                    let comma = if i == 0 { "" } else { "," };
+                    line.push_str(&format!("{}[{},{}]", comma, start, end));
+                }
+                line.push_str(&format!(
+                    "],\"truncated_start\":{},\"truncated_end\":{}}}",
+                    snip.truncated_start, snip.truncated_end
+                ));
+            }
+        }
+        line.push('}');
+        writeln!(out, "{}", line)?;
+    }
+    out.flush()
+}
+
+/// Append `text` as a JSON string: quotes and backslashes escaped, every
+/// control character as `\u00XX`, everything else as it is.
+fn push_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// What a print ends in. A reader that stops early (`| head`) closed the
@@ -515,7 +750,7 @@ mod tests {
     /// The query `args` parse to.
     fn query(args: &[&str]) -> Cli {
         match parse(argv(args)) {
-            Some(Ok(cli)) => cli,
+            Some(Ok(Command::Query(cli))) => cli,
             other => panic!("{args:?} should be a query, got {other:?}"),
         }
     }
@@ -598,10 +833,72 @@ mod tests {
                 fuzzy: false,
                 limit: None,
                 long: true,
+                json: false,
+                path: None,
             }
         );
         // Only the first one is the separator.
         assert_eq!(query(&["--", "--"]).query, "--");
+    }
+
+    #[test]
+    fn json_is_an_output_form_of_its_own() {
+        let cli = query(&["--json", "--limit", "3", "--", "-draft"]);
+        assert!(cli.json && !cli.long);
+        assert_eq!(cli.query, "-draft");
+        assert_eq!(query(&["notes", "--json"]).query, "notes --json");
+        for args in [
+            &["--json", "--long", "term"][..],
+            &["--long", "--json", "term"],
+        ] {
+            assert!(
+                usage_error(args).starts_with("--json and --long"),
+                "{args:?}"
+            );
+        }
+    }
+
+    /// Both spellings; the folder is taken as given, dashes and spaces and all.
+    #[test]
+    fn path_takes_a_folder() {
+        assert_eq!(
+            query(&["--path", "/d/a b", "term"]).path.as_deref(),
+            Some("/d/a b")
+        );
+        assert_eq!(query(&["--path=/d", "term"]).path.as_deref(), Some("/d"));
+        assert_eq!(
+            query(&["--path", "--json", "term"]).path.as_deref(),
+            Some("--json")
+        );
+        assert_eq!(query(&["term"]).path, None);
+        for args in [
+            &["--path"][..],
+            &["--path=", "term"],
+            &["--path", "", "term"],
+        ] {
+            assert!(usage_error(args).starts_with("--path requires"), "{args:?}");
+        }
+        // Not a prefix match: another flag that only begins like it.
+        usage_error(&["--pathological", "term"]);
+    }
+
+    #[test]
+    fn index_stands_alone() {
+        assert_eq!(parse(argv(&["--index"])), Some(Ok(Command::Index)));
+        for args in [
+            &["--index", "term"][..],
+            &["--index", "--json"],
+            &["--fuzzy", "--index"],
+            &["--index", "--"],
+        ] {
+            assert!(
+                usage_error(args).starts_with("--index takes no"),
+                "{args:?}"
+            );
+        }
+        // From the first term on it is a word to search for.
+        assert_eq!(query(&["notes", "--index"]).query, "notes --index");
+        assert_eq!(query(&["--", "--index"]).query, "--index");
     }
 
     /// Both spellings, since only one of them goes through `it.next()`.
@@ -654,10 +951,10 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let args = args_from(&[OsString::from_vec(vec![b'a', 0xff])]);
         assert_eq!(args, ["a\u{FFFD}"]);
-        assert_eq!(
-            parse(args).map(|r| r.map(|c| c.query)),
-            Some(Ok("a\u{FFFD}".to_string()))
-        );
+        let Some(Ok(Command::Query(cli))) = parse(args) else {
+            panic!("a term that is not Unicode should be a query");
+        };
+        assert_eq!(cli.query, "a\u{FFFD}");
     }
 
     /// A writer whose reader has gone, as `| head` leaves stdout.
@@ -709,6 +1006,62 @@ mod tests {
         let mut out = Vec::new();
         print_hits(&mut out, &hits, false, false).unwrap();
         assert_eq!(out, b"/d/a.txt\n/d/b\x1b[2Jc.txt\n");
+    }
+
+    /// One object a line, whatever the text holds: a line break, a quote, a
+    /// backslash and an escape sequence are all inside their string.
+    #[test]
+    fn json_hits_print_one_object_per_line() {
+        let mut named = hit("/d/a \"b\"\\c\n.txt");
+        named.rank = 3.25;
+        let mut found = hit("/d/é.txt");
+        found.stage = 5;
+        found.rank = f64::NAN;
+        found.snippet = Some(quicksearch_core::snippet::Snippet {
+            window: "x\r\né\x1b[2J\ty".to_string(),
+            ranges: vec![(3, 5), (10, 11)],
+            truncated_start: true,
+            truncated_end: false,
+        });
+        let mut path_hit = hit("/d/sub/z");
+        path_hit.stage = 9;
+        let mut out = Vec::new();
+        print_json(&mut out, &[named, found, path_hit]).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                r#"{"path":"/d/a \"b\"\\c\u000a.txt","size":42,"mtime":0,"rank":3.25,"field":"name","snippet":null}"#,
+                concat!(
+                    r#"{"path":"/d/é.txt","size":42,"mtime":0,"rank":0,"field":"contents","#,
+                    r#""snippet":{"text":"x\u000d\u000aé\u001b[2J\u0009y","ranges":[[3,5],[10,11]],"#,
+                    r#""truncated_start":true,"truncated_end":false}}"#
+                ),
+                r#"{"path":"/d/sub/z","size":42,"mtime":0,"rank":1,"field":"path","snippet":null}"#,
+            ]
+        );
+        assert!(out.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_json_string_escapes_what_json_must() {
+        let mut out = String::new();
+        push_json_string(&mut out, "a\"b\\c\0\x1f\x7f é\u{2028}😀");
+        assert_eq!(out, "\"a\\\"b\\\\c\\u0000\\u001f\x7f é\u{2028}😀\"");
+        let mut empty = String::new();
+        push_json_string(&mut empty, "");
+        assert_eq!(empty, "\"\"");
+    }
+
+    #[test]
+    fn a_closed_pipe_under_json_is_a_broken_pipe() {
+        let printed = print_json(&mut ClosedPipe, &[hit("/d/a.txt")]);
+        assert_eq!(
+            printed.as_ref().map_err(|e| e.kind()),
+            Err(io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(exit_code(&printed), 0);
     }
 
     /// Breaks print as spaces piped or not; a terminal also gets the OSC 52

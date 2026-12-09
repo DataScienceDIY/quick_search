@@ -18,6 +18,8 @@ quicksearch, quicksearch\-cli \- fast full\-text search across your files
 .RI [ FLAGS ]
 .RB [ \-\- ]
 .IR "query terms" ...
+.br
+.B quicksearch \-\-index
 .SH DESCRIPTION
 .B quicksearch
 maintains a SQLite/FTS5 index of the folders in its configuration and searches
@@ -31,12 +33,17 @@ With one or more query terms it runs the application's ranked search, prints
 the results and exits. Terminal mode never starts the indexer, the file watcher
 or any background thread, so a one\-shot query leaves nothing running and does
 not compete with a running application for inotify watches. It needs an
-existing index; run the application once to build one.
+existing index; run the application, or
+.BR \-\-index ,
+to build one. A search opens the index read\-only and takes no lock: it can
+run beside the indexer, and where it may only read the index's folder,
+provided a process holds the index open or
+.B \-\-index
+built it.
 .PP
 .B quicksearch\-cli
-is terminal search only: it takes the same flags and query syntax, never opens
-a window, and exits 2 with usage when given no query. On Linux it is equivalent
-to giving
+never opens a window: it takes the same flags and query syntax, and exits 2
+with usage when given no query. On Linux it is equivalent to giving
 .B quicksearch
 a query; on Windows it is required, because one executable cannot be both a
 GUI and a console program.
@@ -78,6 +85,51 @@ also works.
 .B \-\-long
 Print rank, size, modification time and a matching snippet for each hit instead
 of bare paths, with the match in bold when stdout is a terminal.
+.TP
+.B \-\-json
+Print each hit as one JSON object on a line of its own, for another program to
+read:
+.IR path ,
+.IR size ,
+.I mtime
+(Unix seconds),
+.IR rank ,
+.I field
+(what matched:
+.IR name ,
+.I contents
+or
+.IR path )
+and
+.IR snippet ,
+which holds the excerpt as
+.IR text ,
+the byte ranges in it that matched as
+.I ranges
+(each
+.RI [ start ", " end ]),
+and whether the text goes on before and after it; or
+.I null
+where there is no excerpt. Nothing else is written to stdout; an error is
+reported on stderr with a non\-zero exit status. Not with
+.BR \-\-long .
+.TP
+.BI \-\-path " DIR"
+Return only results in
+.I DIR
+and below, as the
+.B path:
+filter does, whatever the query's own text says.
+.B \-\-path=DIR
+also works.
+.TP
+.B \-\-index
+Run the indexer with no window: index the configured folders, watch them and
+reindex periodically, as the application does in automatic mode, until SIGTERM
+or SIGINT stops it. It takes no other argument, logs to stderr, reads the
+configuration once at start, and refuses to start while the application or
+another indexer holds the same index. For a machine with no desktop, or an
+index other programs search.
 .TP
 .B \-\-
 End the options: every later argument is a query term, even one that starts

@@ -71,6 +71,11 @@ global-hotkey = "0.8"
 # every target, so it adds no crate.
 raw-window-handle = "0.6"
 
+# Reads what `--json` prints in `tests/`: a parser this crate did not write,
+# for output it formats by hand. In the lockfile already (core's docx-rs).
+[dev-dependencies]
+serde_json = "1"
+
 # Display backends, which only exist on Linux/BSD. `default-features = false`
 # has to be repeated: feature resolution unions the two stanzas, so a single
 # permissive one would switch defaults back on for every target.

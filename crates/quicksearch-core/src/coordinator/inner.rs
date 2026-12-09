@@ -1153,8 +1153,16 @@ impl Inner {
     /// `database_path` is the exception, and is reset first
     /// ([`Inner::forget_published_index`]): the old file's stamp would put the
     /// new one's first run off by a whole interval.
+    ///
+    /// No index at the path is no failure: a first start has none, and
+    /// whatever deleted one has said so already. What is published stands,
+    /// and nothing is logged.
     pub(super) fn refresh_last_full_index(&self) {
-        let read = db::open_existing(&self.db_path(), false).and_then(|conn| {
+        let db_path = self.db_path();
+        if !std::path::Path::new(&db_path).exists() {
+            return;
+        }
+        let read = db::open_existing(&db_path, false).and_then(|conn| {
             let last = db::repo::get_last_full_index(&conn)?;
             Ok((last, self.read_root_counts(&conn)))
         });

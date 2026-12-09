@@ -1,7 +1,7 @@
 //! Process-global state every later database open reads: the SQLCipher key
 //! and the layout and cache overrides.
 
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::RwLock;
 
 use super::schema::{HmacMode, Profile};
@@ -97,4 +97,26 @@ pub(crate) fn search_cache_override() -> Option<i64> {
         0 => None,
         mib => Some(mib),
     }
+}
+
+static KEEP_SIDECARS: AtomicBool = AtomicBool::new(false);
+
+/// From now on, no connection this process opens removes SQLite's `-wal` and
+/// `-shm` files when it closes: closing the last one otherwise checkpoints
+/// the log and deletes both. For the indexer that runs with no window
+/// (`quicksearch --index`), whose index is searched by processes that cannot
+/// write its folder. Such a reader cannot create either file, and SQLite
+/// reads a WAL-mode database only where both exist, so an index whose writer
+/// had closed, or sat idle with no connection, would not open for it.
+///
+/// What the log holds at the last close stays in it and is read from there;
+/// the next writer checkpoints it. Never undone: it is a property of the
+/// process.
+pub fn keep_sidecars() {
+    KEEP_SIDECARS.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`keep_sidecars`] was called.
+pub(crate) fn keeps_sidecars() -> bool {
+    KEEP_SIDECARS.load(Ordering::Relaxed)
 }

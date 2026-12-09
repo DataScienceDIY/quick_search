@@ -43,7 +43,12 @@ tracking: https://github.com/DataScienceDIY/quick_search
   click on KDE and GNOME; elsewhere, bind `quicksearch --toggle` in your
   desktop's keyboard settings.
 - **Terminal search**: `quicksearch <query>` prints ranked, pipe-friendly
-  paths; `--long` adds sizes, dates and highlighted snippets.
+  paths; `--long` adds sizes, dates and highlighted snippets, and `--json`
+  prints each result as one line of JSON for another program to read.
+- **Headless indexing**: `quicksearch --index` (Windows: `quicksearch-cli
+  --index`) indexes the configured folders with no window and keeps the
+  index current until it is told to stop, for a server or a container whose
+  index other programs search.
 - **Portable mode**: keep the program, config and index in one folder that
   moves between devices.
 
