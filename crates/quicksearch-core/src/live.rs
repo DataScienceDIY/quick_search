@@ -601,7 +601,7 @@ fn read_head(path: &Path, limit: usize) -> Option<Vec<u8>> {
     // The earlier `stat` said file, but by now it may be a FIFO: a blocking
     // open here would stall every live row for the rest of the session, and
     // `LiveWatcher::stop` would give up on this thread.
-    let (file, _) = crate::platform::open_regular_file(path).ok()?;
+    let (file, _) = crate::platform::open_indexed_file(path).ok()?;
     let mut head = Vec::new();
     file.take(limit as u64).read_to_end(&mut head).ok()?;
     Some(head)

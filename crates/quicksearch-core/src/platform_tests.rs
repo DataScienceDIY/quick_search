@@ -645,6 +645,41 @@ fn open_regular_file_returns_the_handle_and_its_stat() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A file inside an indexed folder opens through no link: one at the file is
+/// refused on every Unix, and on Linux one at any folder of its path too; what
+/// is no regular file is refused as by `open_regular_file`.
+#[test]
+#[cfg(unix)]
+fn open_indexed_file_follows_no_link() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = crate::testutil::scratch_dir_canonical("open-indexed");
+    let real = dir.join("real");
+    crate::testutil::touch(&real.join("a.txt"), b"twelve bytes");
+    let (_, meta) = open_indexed_file(&real.join("a.txt")).unwrap();
+    assert_eq!(meta.len(), 12);
+    std::os::unix::fs::symlink(real.join("a.txt"), dir.join("file-link")).unwrap();
+    assert!(
+        open_indexed_file(&dir.join("file-link")).is_err(),
+        "a link at the file"
+    );
+    std::os::unix::fs::symlink(&real, dir.join("dir-link")).unwrap();
+    let through = open_indexed_file(&dir.join("dir-link").join("a.txt"));
+    if cfg!(target_os = "linux") {
+        assert!(through.is_err(), "a link at a folder of its path");
+    }
+    assert!(open_indexed_file(&real).is_err(), "a folder");
+    let fifo = dir.join("fifo");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        open_indexed_file(&fifo).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput,
+        "a FIFO, without blocking"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A file that left reads as gone; a `stat` that could not look does not.
 #[test]
 fn presence_distinguishes_gone_from_unknown() {

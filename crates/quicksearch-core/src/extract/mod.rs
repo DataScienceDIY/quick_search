@@ -192,10 +192,11 @@ fn contain_panic<T>(path: &Path, f: impl FnOnce() -> T) -> Result<T, ExtractErro
 /// ([`Limits::read`]), or an error before a byte is read. A FIFO, a device,
 /// or a link to one is refused without blocking
 /// ([`crate::platform::open_regular_file`]), so a pending file swapped for a
-/// link to `/dev/zero` cannot hold a worker. The `Metadata` is the opened
+/// link to `/dev/zero` cannot hold a worker; and no link is followed
+/// ([`crate::platform::open_indexed_file`]). The `Metadata` is the opened
 /// file's own.
 pub(crate) fn open_for_extract(path: &Path, read: usize) -> Result<(File, Metadata), ExtractError> {
-    let (file, meta) = crate::platform::open_regular_file(path)
+    let (file, meta) = crate::platform::open_indexed_file(path)
         .map_err(|e| format!("open {}: {}", path.display(), e))?;
     if meta.len() > read as u64 {
         return Err(format!(
@@ -498,6 +499,32 @@ fn padded_deflate(body: &[u8], padding: usize) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// An extractor opens its file through no link: one swapped in since the file was
+    /// listed, at the file itself or (on Linux) at a folder of its path, leads to another
+    /// file, whose text would be indexed under this one's name.
+    #[test]
+    #[cfg(unix)]
+    fn a_file_is_opened_for_extraction_through_no_link() {
+        let dir = crate::testutil::scratch_dir_canonical("extract-link");
+        crate::testutil::touch(&dir.join("other").join("theirs.txt"), b"their words");
+        std::os::unix::fs::symlink(dir.join("other").join("theirs.txt"), dir.join("mine.txt"))
+            .unwrap();
+        assert!(
+            open_for_extract(&dir.join("mine.txt"), 1 << 20).is_err(),
+            "a link at the file"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            std::os::unix::fs::symlink(dir.join("other"), dir.join("sub")).unwrap();
+            assert!(
+                open_for_extract(&dir.join("sub").join("theirs.txt"), 1 << 20).is_err(),
+                "a link at a folder of its path"
+            );
+        }
+        assert!(open_for_extract(&dir.join("other").join("theirs.txt"), 1 << 20).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn complete_head_extraction_dispatches_only_to_extractors_that_opt_in() {
         let r = Registry::default_set();
@@ -648,7 +675,7 @@ mod tests {
     }
 
     /// A pending PDF swapped for a link to `/dev/zero`: lopdf would read it
-    /// forever.
+    /// forever. The link is refused at the open, before a byte is read.
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_device_fails_fast() {
@@ -657,7 +684,10 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
         let err = extract_watched(&link, "application/pdf", crate::config::Config::default())
             .expect_err("a device is not a document");
-        assert!(err.contains("not a regular file"), "{err}");
+        assert!(
+            err.starts_with(&format!("open {}: ", link.display())),
+            "{err}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

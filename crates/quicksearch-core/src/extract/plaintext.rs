@@ -249,7 +249,9 @@ mod tests {
 
     #[test]
     fn a_file_reporting_zero_size_is_still_read_to_eof() {
-        let p = Path::new("/proc/self/status");
+        // Spelled as stored, through no link (`/proc/self` is one).
+        let status = format!("/proc/{}/status", std::process::id());
+        let p = Path::new(&status);
         if !p.exists() {
             return; // not Linux; the guard is only reachable there
         }

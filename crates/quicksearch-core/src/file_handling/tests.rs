@@ -872,3 +872,45 @@ fn a_stopped_stale_cleanup_deletes_nothing_and_leaves_the_burst() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A file is recorded only as reached through no link. A link swapped in since the file
+/// was listed, at the file itself or (on Linux) at a folder of its path, leads to another
+/// file, whose text would be indexed under this one's name.
+#[test]
+#[cfg(unix)]
+fn a_file_reached_through_a_link_is_not_recorded() {
+    let base = tmp_tree().canonicalize().unwrap();
+    let root = base.join("root");
+    touch(&root.join("mine.txt"), b"my own words");
+    let other = base.join("other");
+    touch(&other.join("theirs.txt"), b"their words");
+    let config = crate::config::Config::default();
+    let registry = crate::extract::Registry::default_set();
+    let mut scratch = crate::extract::Scratch::new(&config);
+    let mut record = |path: &Path| {
+        let meta = std::fs::metadata(path).unwrap();
+        prepare_file_record(
+            path.to_str().unwrap(),
+            &meta,
+            &config,
+            &registry,
+            &mut scratch,
+        )
+    };
+    assert!(record(&root.join("mine.txt")).is_some());
+    std::fs::remove_file(root.join("mine.txt")).unwrap();
+    std::os::unix::fs::symlink(other.join("theirs.txt"), root.join("mine.txt")).unwrap();
+    assert!(
+        record(&root.join("mine.txt")).is_none(),
+        "a link at the file"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        std::os::unix::fs::symlink(&other, root.join("sub")).unwrap();
+        assert!(
+            record(&root.join("sub").join("theirs.txt")).is_none(),
+            "a link at a folder of its path"
+        );
+    }
+    std::fs::remove_dir_all(&base).ok();
+}

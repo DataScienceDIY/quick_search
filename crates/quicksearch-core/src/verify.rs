@@ -97,11 +97,11 @@ pub fn verify_identical(paths: &[PathBuf], cancel: &AtomicBool, on: &mut dyn FnM
     // The reference is the first path that opens: one unreadable member must
     // not cost the answer about all the others. Its handle stays open for
     // the whole run, and the length its `fstat` gave is the one every member
-    // must have. `open_regular_file`, here and per batch: a member replaced
+    // must have. `open_indexed_file`, here and per batch: a member replaced
     // by a FIFO since the walk would strand this worker on a blocking open.
     let mut reference = None;
     for (i, path) in paths.iter().enumerate() {
-        match crate::platform::open_regular_file(path) {
+        match crate::platform::open_indexed_file(path) {
             Ok((file, meta)) => {
                 reference = Some((i, file, meta.len()));
                 break;
@@ -140,7 +140,7 @@ pub fn verify_identical(paths: &[PathBuf], cancel: &AtomicBool, on: &mut dyn FnM
         // read, and its handle is closed at once.
         let mut live: Vec<Live> = Vec::with_capacity(end - start);
         for i in start..end {
-            match crate::platform::open_regular_file(&paths[i]) {
+            match crate::platform::open_indexed_file(&paths[i]) {
                 Ok((_, meta)) if meta.len() != reference_len => {
                     verdicts[i] = MemberVerdict::LengthDiffers {
                         len: meta.len(),

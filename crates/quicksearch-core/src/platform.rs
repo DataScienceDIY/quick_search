@@ -785,7 +785,64 @@ pub fn open_regular_file(path: &Path) -> std::io::Result<(std::fs::File, std::fs
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = opts.open(path)?;
+    regular(opts.open(path)?)
+}
+
+/// [`open_regular_file`] for a file inside an indexed folder, named by its
+/// stored path, through no link. A stored path is canonical, holding no link,
+/// so a link along it is one swapped in since the file was listed, and
+/// following it would index another file's bytes under this one's name: the
+/// walk follows no link, and neither does this. On Linux no component may be
+/// a link (`openat2`'s `RESOLVE_NO_SYMLINKS`); on a kernel without `openat2`
+/// (before 5.6, or one that refuses it) and on other Unixes, the file itself
+/// may not be (`O_NOFOLLOW`). Windows opens as [`open_regular_file`] does.
+pub fn open_indexed_file(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: plain integers, for which all zeros is a valid value.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: a NUL-terminated path and an `open_how` of the size passed,
+        // both outliving the call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: a descriptor `openat2` just returned, owned by nothing else.
+            return regular(unsafe { std::fs::File::from_raw_fd(fd as std::os::fd::RawFd) });
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
+            return Err(err);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        regular(opts.open(path)?)
+    }
+    #[cfg(not(unix))]
+    {
+        open_regular_file(path)
+    }
+}
+
+/// `file` with its `fstat`, refused unless it is a regular file.
+fn regular(file: std::fs::File) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(std::io::Error::new(

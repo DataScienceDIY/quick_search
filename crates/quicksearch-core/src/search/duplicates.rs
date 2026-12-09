@@ -327,7 +327,7 @@ fn tail_digest(
     }
     // Non-blocking, so a FIFO renamed over a member is refused rather than
     // waited on; the size comes from the handle, so it is the file read.
-    let (mut file, meta) = crate::platform::open_regular_file(path)?;
+    let (mut file, meta) = crate::platform::open_indexed_file(path)?;
     if meta.len() != size {
         return Ok(None);
     }

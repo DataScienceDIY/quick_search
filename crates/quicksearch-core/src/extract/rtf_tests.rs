@@ -180,7 +180,9 @@ fn a_file_over_the_cap_is_refused() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_read_whose_fstat_says_zero_stops_at_the_cap() {
-    let maps = Path::new("/proc/self/maps");
+    // Spelled as stored, through no link (`/proc/self` is one).
+    let maps = format!("/proc/{}/maps", std::process::id());
+    let maps = Path::new(&maps);
     assert_eq!(std::fs::metadata(maps).unwrap().len(), 0);
     assert_eq!(read_capped_to_vec(maps, 100).unwrap().len(), 100);
 }

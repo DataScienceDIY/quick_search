@@ -120,7 +120,11 @@ readable with the old password.
   not justify UI.
 - Symbolic links and junctions inside an indexed folder are not followed. To
   index what one points at, add the target as its own folder; a folder chosen
-  as a root may itself be a link.
+  as a root may itself be a link. A link swapped in after a file was listed is
+  not followed either: a file is opened by its stored path, which holds no
+  link, and on Linux the open fails if any folder along it has become one
+  (`openat2`'s `RESOLVE_NO_SYMLINKS`). Other Unixes, and Linux kernels before
+  5.6, check the file itself only.
 - A file counts as unchanged while its size and its modified time, to the
   whole second, match the index. A same-size rewrite within one second, or a
   same-size replacement that keeps the old time, is missed until the file

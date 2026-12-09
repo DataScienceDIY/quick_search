@@ -124,8 +124,9 @@ pub fn get_file_hash(
     // The caller's `is_file()` came from a `stat` taken before this open; a
     // FIFO renamed over the name in between would block this walk worker
     // forever and park the pool behind it. See `platform::open_regular_file`,
-    // whose `fstat` also answers for the size.
-    let (mut f, meta): (File, _) = crate::platform::open_regular_file(path)?;
+    // whose `fstat` also answers for the size; and no link is followed
+    // (`platform::open_indexed_file`).
+    let (mut f, meta): (File, _) = crate::platform::open_indexed_file(path)?;
     let size = meta.len();
     head.clear();
     head.resize(size.min(hash_length as u64) as usize, 0);
