@@ -35,6 +35,12 @@ database_path = "~/.local/share/quicksearch/index.sqlite"
 # ask. The Manage Index tab's Stop and Return to Automatic buttons write this,
 # so the app starts in the mode you left it in.
 auto_index = true
+# In automatic mode, whether filesystem watchers apply changes as they
+# happen. false: no folder is watched, and the full reindex every
+# reindex_interval_minutes alone keeps the index current. For trees too large
+# to watch (one watch per folder), or network shares whose other writers no
+# watcher sees anyway.
+watch = true
 reindex_interval_minutes = 60
 # Index hidden files and directories: dot-files everywhere, plus anything with
 # the Hidden attribute on Windows (AppData, $RECYCLE.BIN, System Volume

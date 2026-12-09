@@ -52,6 +52,12 @@ pub struct IndexingConfig {
     /// `true`: watchers apply changes live and a full reindex runs every
     /// `reindex_interval_minutes`. `false`: nothing runs until the user asks.
     pub auto_index: bool,
+    /// In automatic mode, whether filesystem watchers apply changes as they
+    /// happen. `false`: no watch is registered, and the full reindex every
+    /// `reindex_interval_minutes` alone keeps the index current, as when a
+    /// tree outgrows the watch limit. For trees too large to watch, or on
+    /// filesystems whose other writers no watch would report anyway.
+    pub watch: bool,
     pub reindex_interval_minutes: u64,
     pub include_hidden: bool,
     /// Empty = extract text from every supported format; otherwise only these
@@ -238,6 +244,7 @@ impl Default for IndexingConfig {
     fn default() -> Self {
         IndexingConfig {
             auto_index: true,
+            watch: true,
             reindex_interval_minutes: 60,
             include_hidden: false,
             content_extensions: Vec::new(),

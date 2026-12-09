@@ -1126,6 +1126,42 @@ fn removing_an_offline_linked_root_keeps_its_target_recorded() {
     coord.shutdown();
 }
 
+/// `watch = false` keeps automatic mode's schedule and registers no watch:
+/// the initial run indexes, the watcher stays off, and a write is found only
+/// by a run. Turning it on starts the watcher; off again stops it.
+#[test]
+fn not_watching_indexes_on_schedule_and_registers_no_watch() {
+    let f = Fixture::new(true);
+    std::fs::write(f.dir.join("seed.txt"), "initial content").unwrap();
+    let mut unwatched = f.config.clone();
+    unwatched.indexing.watch = false;
+    let coord = start_coord_watching(unwatched.clone(), fast_watcher());
+    wait_for("initial auto index", Duration::from_secs(20), || {
+        coord.state().last_full_index.is_some() && f.file_count() == 1
+    });
+    assert_eq!(coord.watcher_starts(), 0, "no watch registered");
+    assert!(matches!(coord.state().watcher, WatcherStatus::Off), "{:?}", coord.state().watcher);
+    // A write the watcher would have reported waits for a run.
+    std::fs::write(f.dir.join("later.txt"), "written while unwatched").unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(f.file_count(), 1, "nothing watches the folder");
+    coord.reindex_now();
+    wait_for("the run finds it", Duration::from_secs(20), || f.file_count() == 2);
+
+    let mut watched = unwatched.clone();
+    watched.indexing.watch = true;
+    coord.apply_config(watched);
+    wait_for("the watcher started", Duration::from_secs(20), || {
+        coord.watcher_starts() == 1 && matches!(coord.state().watcher, WatcherStatus::Active { .. })
+    });
+    coord.apply_config(unwatched);
+    wait_for("the watcher stopped", Duration::from_secs(20), || {
+        matches!(coord.state().watcher, WatcherStatus::Off)
+    });
+    assert_eq!(coord.watcher_starts(), 1);
+    coord.shutdown();
+}
+
 /// A live edit whose glob does not compile leaves the last good patterns in
 /// force, and the queue keeps applying.
 #[test]

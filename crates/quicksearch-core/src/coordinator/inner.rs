@@ -140,6 +140,7 @@ impl Backoff {
 /// re-register its watch, and misses whatever changes in the gap.
 pub(super) fn watch_inputs_differ(old: &Config, new: &Config) -> bool {
     old.resolved_indexing_paths() != new.resolved_indexing_paths()
+        || old.indexing.watch != new.indexing.watch
         || old.indexing.include_hidden != new.indexing.include_hidden
         || old.indexing.ignore_patterns != new.indexing.ignore_patterns
 }
@@ -975,6 +976,12 @@ impl Inner {
     /// run closes (an overflow's restart schedules a run of its own).
     fn start_watcher(&mut self) {
         self.stop_watcher();
+        // Not watching is a choice the config made: the periodic run is the
+        // only one, as where the watcher is disabled.
+        if !self.config.indexing.watch {
+            self.set_watcher_status(WatcherStatus::Off);
+            return;
+        }
         let roots = self.config.resolved_indexing_paths();
         if roots.is_empty() {
             return;
