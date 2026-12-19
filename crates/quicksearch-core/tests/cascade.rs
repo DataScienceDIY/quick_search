@@ -10,6 +10,7 @@ use quicksearch_core::db::open_or_recreate;
 use quicksearch_core::db::repo::{insert_file, store_pending_text, NewFile};
 use quicksearch_core::mime::FileType;
 use quicksearch_core::query::split::split_for_cascade;
+use quicksearch_core::search::rank;
 use quicksearch_core::search::{
     cascade, MatchField, SearchHit, SearchOptions, SearchService, SearchUpdate,
 };
@@ -375,24 +376,95 @@ fn dedup_keeps_best_rank() {
     assert_eq!(hits[0].stage, 1);
 }
 
+/// Three bodies for the full-text order tests: one mention in a short
+/// text, three in a short text, and two in a long one. Returns their ids in
+/// that order, each with its mention count and length, and the index's mean
+/// text length.
+fn ranked_bodies(s: &mut Seeder) -> (Vec<(i64, usize, usize)>, f64) {
+    let long = format!("zebra zebra {}", "filler ".repeat(1000));
+    let bodies = [
+        ("one.txt", "zebra".to_string(), 1),
+        ("three.txt", "zebra zebra zebra".into(), 3),
+        ("long.txt", long, 2),
+    ];
+    let mean = bodies.iter().map(|(_, b, _)| b.len()).sum::<usize>() as f64 / 3.0;
+    let rows = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, (name, body, tf))| (s.add(name, "/d", i as u64 + 1, Some(body)), *tf, body.len()))
+        .collect();
+    (rows, mean)
+}
+
+/// Full-text hits order within their stage by BM25 on the mention count and
+/// the text's length, against the index's mean text length: more mentions
+/// first at a like length, and a long text's two lose to a short text's one.
 #[test]
-fn occurrence_counts_order_within_rank() {
+fn full_text_hits_order_by_mentions_for_their_length() {
     let (_dir, p) = Scratch::db("frac");
     let mut s = Seeder::new(&p);
-    let one = s.add("one.txt", "/d", 1, Some("zebra"));
-    let three = s.add("three.txt", "/d", 2, Some("zebra zebra zebra"));
-    let thousand = s.add("thousand.txt", "/d", 3, Some(&"zebra ".repeat(1500)));
+    let (rows, mean) = ranked_bodies(&mut s);
     let conn = s.done();
+    let [one, three, long] = [rows[0], rows[1], rows[2]];
 
-    let (hits, _) = run_collect(&conn, "zebra", &SearchOptions::default());
-    assert_eq!(
-        ids(&hits),
-        vec![thousand, three, one],
-        "more occurrences sorts earlier within the rank"
+    // Stage 5 (pass B), stage 6 (the regex content pass), stage 8 (pass D):
+    // every full-text rank orders the same way.
+    for (query, options, stage) in [
+        ("zebra", SearchOptions::default(), 5u8),
+        ("regex:zebr[a]", SearchOptions::default(), 6),
+        ("zebrq", fuzzy_options(), 8),
+    ] {
+        let (hits, _) = run_collect(&conn, query, &options);
+        let body: Vec<&SearchHit> = hits.iter().filter(|h| h.stage == stage).collect();
+        assert_eq!(
+            body.iter().map(|h| h.file_id).collect::<Vec<_>>(),
+            vec![three.0, one.0, long.0],
+            "{}: three mentions, then one, then two in a long text",
+            query
+        );
+        for (hit, (_, tf, len)) in body.iter().zip([three, one, long]) {
+            let want = stage as f64 + rank::rank_frac(tf, len, mean);
+            assert!(
+                (hit.rank - want).abs() < 1e-9,
+                "{}: rank {} for {} mentions in {} bytes, want {}",
+                query,
+                hit.rank,
+                tf,
+                len,
+                want
+            );
+        }
+    }
+}
+
+/// Each search ranks against the index's mean text length as it is then:
+/// a text added between two searches moves the next one's ranks.
+#[test]
+fn full_text_ranks_follow_the_index_mean_text_length() {
+    let (_dir, p) = Scratch::db("mean");
+    let mut s = Seeder::new(&p);
+    let (rows, mean) = ranked_bodies(&mut s);
+    let (one, tf, len) = rows[0];
+    let rank_of_one = |conn: &rusqlite::Connection| {
+        let (hits, _) = run_collect(conn, "zebra", &SearchOptions::default());
+        hits.iter()
+            .find(|h| h.file_id == one)
+            .expect("one.txt")
+            .rank
+    };
+    let before = rank_of_one(&s.conn);
+    assert!((before - (5.0 + rank::rank_frac(tf, len, mean))).abs() < 1e-9);
+
+    // A long text without the term moves the mean a long way.
+    let huge = "nothing ".repeat(100_000);
+    s.add("huge.txt", "/e", 9, Some(&huge));
+    let total = mean * 3.0 + huge.len() as f64;
+    let after = rank_of_one(&s.conn);
+    assert!((after - (5.0 + rank::rank_frac(tf, len, total / 4.0))).abs() < 1e-9);
+    assert!(
+        after < before,
+        "one mention weighs more against a longer mean"
     );
-    assert_eq!(hits[0].rank, 5.0, "1000+ occurrences adds zero");
-    assert!((hits[1].rank - 5.997).abs() < 1e-9);
-    assert!((hits[2].rank - 5.999).abs() < 1e-9);
 }
 
 #[test]

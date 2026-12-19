@@ -23,7 +23,9 @@ use crate::search::prefilter::Required;
 /// Keeps a hostile pattern (`a{1000000}{1000}`) from ballooning the program.
 const REGEX_SIZE_LIMIT: usize = 4 << 20;
 
-/// Occurrence counts saturate here, matching `count_frac` in the cascade.
+/// Occurrence counts stop here: past it a further match adds little to the
+/// full-text rank ([`crate::search::rank::bm25`] saturates), and counting
+/// on costs a sweep of the rest of the text.
 const COUNT_CAP: usize = 1000;
 
 /// The cascade term, compiled once at split time.
@@ -86,8 +88,8 @@ impl WildcardPattern {
         }
     }
 
-    /// Non-overlapping occurrences in `text`, stopping at 1000 where the
-    /// cascade's `count_frac` saturates, and the first of them, in one sweep.
+    /// Non-overlapping occurrences in `text`, stopping at [`COUNT_CAP`], and
+    /// the first of them, in one sweep.
     pub fn count_and_first(
         &self,
         text: &str,

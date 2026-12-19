@@ -75,8 +75,9 @@ impl SearchTab {
                 ));
                 ui.label(hint(
                     "Ranking: exact filename matches, then filename substrings, then \
-                     full-text matches (ordered by occurrences), then fuzzy matches \
-                     when enabled, and finally matches on the rest of the file path.",
+                     full-text matches (ordered by mentions for the file's length), then \
+                     fuzzy matches when enabled, and finally matches on the rest of the \
+                     file path.",
                 ));
                 ui.label(hint(
                     "The Help tab explains ranking in full. On Linux, man quicksearch \

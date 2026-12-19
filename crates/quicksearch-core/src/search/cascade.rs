@@ -242,11 +242,6 @@ enum DeferSlot {
     FuzzyPath,
 }
 
-/// More occurrences → smaller fraction → sorts earlier within a rank base; 1000+ adds zero.
-fn count_frac(count: usize) -> f64 {
-    (1000usize.saturating_sub(count.min(1000))) as f64 / 1000.0
-}
-
 fn col<T: rusqlite::types::FromSql>(row: &rusqlite::Row<'_>, idx: usize) -> Result<T, String> {
     row.get(idx).map_err(|e| e.to_string())
 }
@@ -325,6 +320,11 @@ struct Cx<'a> {
     /// search: it decides how every `MATCH` is phrased
     /// ([`prefilter::fts_literal`]).
     positions: bool,
+    /// The index's mean text length, for the full-text ranks
+    /// ([`super::rank::rank_frac`]), as this search read it at its first
+    /// full-text hit: each pass reads its own snapshot, and one search must
+    /// rank against one value. See [`Cx::full_text_rank`].
+    mean: Option<f64>,
     generation: u64,
     latest_gen: &'a AtomicU64,
     ignore: IgnoreSet,
@@ -380,6 +380,7 @@ impl<'a> Cx<'a> {
             query,
             options,
             positions: crate::db::repo::fts_positions(conn),
+            mean: None,
             generation,
             latest_gen,
             ignore,
@@ -395,6 +396,20 @@ impl<'a> Cx<'a> {
             limited: false,
             sink,
         })
+    }
+
+    /// A full-text hit's rank: its stage, plus BM25's fraction for `tf`
+    /// occurrences in a text of `len` bytes, against the mean text length
+    /// the index keeps ([`crate::db::repo::mean_text_len`], one row).
+    fn full_text_rank(&mut self, stage: u8, tf: usize, len: usize) -> Result<f64, String> {
+        let mean = match self.mean {
+            Some(mean) => mean,
+            None => {
+                let mean = crate::db::repo::mean_text_len(self.conn).map_err(|e| e.to_string())?;
+                *self.mean.insert(mean)
+            }
+        };
+        Ok(stage as f64 + super::rank::rank_frac(tf, len, mean))
     }
 
     fn cancelled(&self) -> bool {

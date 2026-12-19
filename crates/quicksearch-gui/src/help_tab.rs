@@ -204,7 +204,7 @@ const RANKING: [(u8, &str, &str); 5] = [
     (
         5,
         "Text inside",
-        "the words are in the file's contents, most mentions first",
+        "the words are in the file's contents, most mentions for its length first",
     ),
     (
         7,
@@ -227,8 +227,9 @@ fn ranking_section(ui: &mut egui::Ui) {
     ui.label(
         "Each result falls in a tier by where it matched, and tiers come out in \
          this order. Within a tier, a match in the case you typed beats one \
-         that ignores case, and a file that mentions your words more often \
-         comes first.",
+         that ignores case, and a file that mentions your words more often for \
+         its length comes first: one mention in a short note can beat several \
+         in a long manual.",
     );
     ui.add_space(6.0);
     let prose = prose_width(ui.available_width());

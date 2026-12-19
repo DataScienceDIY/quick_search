@@ -177,23 +177,16 @@ pub fn index_size_breakdown(db_path: &str) -> Result<SizeReport, String> {
         conn.query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |r| r.get(0))
             .map_err(|e| format!("count {}: {}", table, e))
     };
-    let dt_row_count: i64 = count("documents_text")?;
-    // The uncompressed length lives in each zstd frame header (at most 18
-    // bytes), so nothing is decompressed.
-    let mut stmt = conn
-        .prepare("SELECT substr(text_zstd, 1, 18), LENGTH(text_zstd) FROM documents_text")
-        .map_err(|e| format!("documents_text size sum prepare: {}", e))?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
-        .map_err(|e| format!("documents_text size sum: {}", e))?;
-    let (mut dt_raw, mut dt_compressed) = (0i64, 0i64);
-    for row in rows {
-        let (header, compressed) = row.map_err(|e| format!("documents_text size row: {}", e))?;
-        // A frame with no recorded content size contributes nothing.
-        dt_raw += crate::db::repo::raw_text_len(&header).unwrap_or(0) as i64;
-        dt_compressed += compressed;
-    }
-    drop(stmt);
+    // One row holds the count and the decoded total (`db::repo` keeps it).
+    let (dt_row_count, dt_raw) =
+        crate::db::repo::text_totals(&conn).map_err(|e| format!("documents_text totals: {}", e))?;
+    let dt_compressed: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(text_zstd)), 0) FROM documents_text",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("documents_text compressed size: {}", e))?;
 
     Ok(SizeReport {
         file_size_bytes,

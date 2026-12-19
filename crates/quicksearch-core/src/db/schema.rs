@@ -179,9 +179,24 @@ pub const PRAGMAS_WALK_READER: &str = "
 ///
 /// `documents_text` holds a row only when the extractor produced text (an
 /// audio file with empty tags is done but has none), so `files.content_state`
-/// is the authority on "content indexed". The uncompressed length is not
-/// stored: zstd records it in the frame header, where
-/// [`crate::db::repo::raw_text_len`] reads it.
+/// is the authority on "content indexed". `text_len` is the decoded length
+/// in bytes, ahead of the blob so that reading it never walks the blob's
+/// overflow pages.
+///
+/// `text_stats` is one row: how many `documents_text` rows there are and
+/// their total `text_len`, so full-text ranking reads the mean text length
+/// in O(1) ([`crate::db::repo::mean_text_len`]). Every write to
+/// `documents_text` goes through `db::repo`, which keeps the row in the same
+/// transaction: [`crate::db::repo::store_pending_text`] adds each text, and
+/// each delete path removes its texts itself, before any `files` row whose
+/// `ON DELETE CASCADE` would take them unseen. Measured instead at search
+/// time, a sample of 1,000 frame headers cost 4–6 ms CPU per measurement on
+/// 82k–1M files (2026-12-19).
+///
+/// Not by triggers: a trigger makes each insert and delete a multi-row
+/// write, which SQLite wraps in a statement savepoint, and FTS5 flushes its
+/// pending index at every savepoint. Storing one text went from 5 to
+/// 19–24 µs, and seeding 10k texts from 0.33 to 0.86 s (2026-12-19).
 pub const SCHEMA_CURRENT: &str = r#"
 CREATE TABLE schema_info (
     key   TEXT PRIMARY KEY,
@@ -213,8 +228,16 @@ CREATE TABLE failed_files (
 
 CREATE TABLE documents_text (
     file_id    INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    text_len   INTEGER NOT NULL,
     text_zstd  BLOB    NOT NULL
 );
+
+CREATE TABLE text_stats (
+    id    INTEGER PRIMARY KEY CHECK (id = 0),
+    texts INTEGER NOT NULL,
+    bytes INTEGER NOT NULL
+);
+INSERT INTO text_stats(id, texts, bytes) VALUES (0, 0, 0);
 
 CREATE TABLE config_validation (
     key   TEXT PRIMARY KEY,

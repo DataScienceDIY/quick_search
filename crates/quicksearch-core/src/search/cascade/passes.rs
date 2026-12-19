@@ -292,7 +292,8 @@ impl<'a> Cx<'a> {
     }
 
     /// Pass B: ranks 5–6 from one FTS MATCH, verified and counted in the
-    /// decompressed text.
+    /// decompressed text, and ranked within each by BM25 on that count and
+    /// the text's length ([`crate::search::rank`]).
     pub(super) fn pass_fulltext(&mut self) -> Result<bool, String> {
         let query = self.query;
         let pattern = &query.pattern;
@@ -326,10 +327,10 @@ impl<'a> Cx<'a> {
             let Some(m) = super::body_match(pattern, text, &mut lower) else {
                 return Ok(RowHit::Skip);
             };
-            let rank = m.stage as f64 + count_frac(m.count);
             if !cx.regex_accepts(file_id, path, Some(text))? {
                 return Ok(RowHit::Skip);
             }
+            let rank = cx.full_text_rank(m.stage, m.count, text.len())?;
 
             row_hit(
                 row,
@@ -432,16 +433,8 @@ impl<'a> Cx<'a> {
             if !cx.regex_accepts(file_id, path, Some(text))? {
                 return Ok(RowHit::Skip);
             }
-            row_hit(
-                row,
-                file_id,
-                path,
-                name,
-                8.0 + count_frac(count),
-                8,
-                Some(snip),
-                false,
-            )
+            let rank = cx.full_text_rank(8, count, text.len())?;
+            row_hit(row, file_id, path, name, rank, 8, Some(snip), false)
         })
     }
 
@@ -502,7 +495,7 @@ impl<'a> Cx<'a> {
         let (sql, params) = self.body_scan(expr);
         let mut doc = crate::db::repo::DocDecoder::new()?;
         // Decompression dominates: check cancellation every row.
-        self.scan_pass(&sql, params, 1, None, |_cx, row, file_id, path, name| {
+        self.scan_pass(&sql, params, 1, None, |cx, row, file_id, path, name| {
             let Some(text) = stored_text(row, &mut doc)? else {
                 return Ok(RowHit::Skip);
             };
@@ -512,16 +505,8 @@ impl<'a> Cx<'a> {
             // A greedy user regex can match megabytes; clamp before the window.
             let r = clamp_match_range(text, first, SNIPPET_WINDOW_BYTES);
             let snip = snippet::window_around(text, (r.start, r.end), SNIPPET_WINDOW_BYTES);
-            row_hit(
-                row,
-                file_id,
-                path,
-                name,
-                6.0 + count_frac(count),
-                6,
-                Some(snip),
-                false,
-            )
+            let rank = cx.full_text_rank(6, count, text.len())?;
+            row_hit(row, file_id, path, name, rank, 6, Some(snip), false)
         })
     }
 }

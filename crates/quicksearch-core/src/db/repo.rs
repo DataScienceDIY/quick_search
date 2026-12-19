@@ -213,10 +213,11 @@ pub fn store_pending_text(
     if let Some(compressed) = text_zstd {
         exec(
             tx,
-            "INSERT INTO documents_text(file_id, text_zstd) VALUES (?1, ?2)",
-            params![file_id, compressed],
+            "INSERT INTO documents_text(file_id, text_len, text_zstd) VALUES (?1, ?2, ?3)",
+            params![file_id, text.len() as i64, compressed],
             || format!("insert documents_text {}", file_id),
         )?;
+        add_to_text_totals(tx, 1, text.len() as i64)?;
     }
     Ok(true)
 }
@@ -326,10 +327,61 @@ pub fn encode_one(text: &str) -> Result<Option<Vec<u8>>, String> {
     DocEncoder::new()?.encode(text).map(Some)
 }
 
-/// The uncompressed size of a stored `documents_text` blob, from the zstd
-/// frame header. Only the *header* is read, so `blob` may be a prefix.
-pub fn raw_text_len(blob: &[u8]) -> Option<u64> {
-    zstd::zstd_safe::get_frame_content_size(blob).ok().flatten()
+/// How many texts `documents_text` holds and their total decoded length in
+/// bytes: one row, which this module's write paths keep (see
+/// [`crate::db::schema::SCHEMA_CURRENT`]).
+pub fn text_totals(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
+    conn.prepare_cached("SELECT texts, bytes FROM text_stats")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+}
+
+/// Move the `text_stats` row by `texts` texts of `bytes` decoded bytes in
+/// all, negative to take them off. One row by its key, so the statement
+/// opens no savepoint (see [`crate::db::schema::SCHEMA_CURRENT`]).
+fn add_to_text_totals(tx: &Transaction<'_>, texts: i64, bytes: i64) -> Result<(), String> {
+    exec(
+        tx,
+        "UPDATE text_stats SET texts = texts + ?1, bytes = bytes + ?2 WHERE id = 0",
+        params![texts, bytes],
+        || "update text_stats".to_string(),
+    )
+    .map(|_| ())
+}
+
+/// Delete the `documents_text` rows `filter` selects and take them off the
+/// `text_stats` row. Every path that removes stored text comes here, before
+/// any `files` delete whose cascade would take the rows unseen.
+fn delete_texts(
+    tx: &Transaction<'_>,
+    filter: &str,
+    params: impl rusqlite::Params,
+    what: impl FnOnce() -> String,
+) -> Result<(), String> {
+    let sql = format!(
+        "DELETE FROM documents_text WHERE {} RETURNING text_len",
+        filter
+    );
+    let (texts, bytes) = tx
+        .prepare_cached(&sql)
+        .and_then(|mut stmt| {
+            stmt.query_map(params, |r| r.get::<_, i64>(0))?
+                .try_fold((0i64, 0i64), |(n, total), len| Ok((n + 1, total + len?)))
+        })
+        .map_err(|e| format!("{}: {}", what(), e))?;
+    if texts > 0 {
+        add_to_text_totals(tx, -texts, -bytes)?;
+    }
+    Ok(())
+}
+
+/// The mean decoded length, in bytes, of the stored texts; 0 with none.
+pub fn mean_text_len(conn: &Connection) -> rusqlite::Result<f64> {
+    let (texts, bytes) = text_totals(conn)?;
+    Ok(if texts > 0 {
+        bytes as f64 / texts as f64
+    } else {
+        0.0
+    })
 }
 
 /// Delete a file row by path, keeping FTS in sync; returns whether a row went.
@@ -338,14 +390,18 @@ pub fn delete_file_by_path(tx: &Transaction<'_>, path: &str) -> Result<bool, Str
         return Ok(false);
     };
     let id: Option<i64> = tx
-        .prepare_cached("DELETE FROM files WHERE parent = ?1 AND name = ?2 RETURNING id")
+        .prepare_cached("SELECT id FROM files WHERE parent = ?1 AND name = ?2")
         .and_then(|mut stmt| {
             stmt.query_row(params![parent, name], |r| r.get(0))
                 .optional()
         })
-        .map_err(|e| format!("delete file {}: {}", path, e))?;
+        .map_err(|e| format!("find file {}: {}", path, e))?;
     let Some(id) = id else { return Ok(false) };
+    // The content first: the row's cascade would take the text unseen.
     remove_content_for_id(tx, id)?;
+    exec(tx, "DELETE FROM files WHERE id = ?1", params![id], || {
+        format!("delete file {}", path)
+    })?;
     Ok(true)
 }
 
@@ -377,9 +433,10 @@ pub fn delete_subtree(tx: &Transaction<'_>, range: &RootRange) -> Result<usize, 
 /// Delete the `files` rows matching `files_where`, tombstoning their
 /// `searchabletext` rows first; returns how many `files` rows went.
 ///
-/// `documents_text` and `failed_files` go by `ON DELETE CASCADE` (every
-/// profile sets `foreign_keys = ON`); FTS5 cannot cascade, so that delete
-/// stays explicit. Not narrowed to [`STATE_DONE`] as [`delete_ids`] is: from
+/// `failed_files` goes by `ON DELETE CASCADE` (every profile sets
+/// `foreign_keys = ON`). FTS5 cannot cascade, so that delete stays explicit,
+/// and so does `documents_text`'s, which [`delete_texts`] counts off
+/// `text_stats`. Not narrowed to [`STATE_DONE`] as [`delete_ids`] is: from
 /// a range, reading `content_state` would mean a second pass over every
 /// candidate to save one small `%_docsize` seek each. Re-measure with
 /// `examples/pruneprobe.rs` before changing this.
@@ -396,6 +453,12 @@ fn delete_files_matching(
     exec(tx, &sql, params_from_iter(params.iter()), || {
         format!("delete searchabletext {}", what)
     })?;
+    delete_texts(
+        tx,
+        &format!("file_id IN (SELECT id FROM files WHERE {})", files_where),
+        params_from_iter(params.iter()),
+        || format!("delete documents_text {}", what),
+    )?;
     let sql = format!("DELETE FROM files WHERE {}", files_where);
     exec(tx, &sql, params_from_iter(params.iter()), || {
         format!("delete files {}", what)
@@ -432,11 +495,12 @@ fn exec_chunked(
 /// went.
 ///
 /// `with_postings` must be the subset of `ids` whose stored state is
-/// [`STATE_DONE`], the only rows with an FTS entry to tombstone. The caller
-/// already knows `content_state` from the page it read; looking it up here
-/// would cost a row fetch per id, and tombstoning every id a `%_docsize` seek
-/// per id. An id missing from `with_postings` keeps its posting, so the
-/// deleted file keeps appearing in results.
+/// [`STATE_DONE`], the only rows with an FTS entry to tombstone or stored
+/// text to delete. The caller already knows `content_state` from the page it
+/// read; looking it up here would cost a row fetch per id, and tombstoning
+/// every id a `%_docsize` seek per id. An id missing from `with_postings`
+/// keeps its posting, so the deleted file keeps appearing in results, and
+/// its text goes by cascade without leaving `text_stats`.
 pub fn delete_ids(
     tx: &Transaction<'_>,
     ids: &[i64],
@@ -448,6 +512,14 @@ pub fn delete_ids(
         with_postings,
         |n| format!("delete searchabletext for {} ids", n),
     )?;
+    for chunk in with_postings.chunks(DELETE_IDS_CHUNK) {
+        delete_texts(
+            tx,
+            &format!("file_id IN ({})", placeholders(chunk.len())),
+            params_from_iter(chunk.iter()),
+            || format!("delete documents_text for {} ids", chunk.len()),
+        )?;
+    }
     exec_chunked(tx, "DELETE FROM files WHERE id IN (", ids, |n| {
         format!("delete {} file rows", n)
     })
@@ -483,20 +555,18 @@ pub fn set_content_state(tx: &Transaction<'_>, ids: &[i64], state: i64) -> Resul
 pub fn clear_content_for_ids(tx: &Transaction<'_>, ids: &[i64]) -> Result<(), String> {
     for chunk in ids.chunks(DELETE_IDS_CHUNK) {
         let list = placeholders(chunk.len());
-        for (what, sql) in [
-            (
-                "searchabletext",
-                format!("DELETE FROM searchabletext WHERE rowid IN ({})", list),
-            ),
-            (
-                "documents_text",
-                format!("DELETE FROM documents_text WHERE file_id IN ({})", list),
-            ),
-        ] {
-            exec(tx, &sql, params_from_iter(chunk.iter()), || {
-                format!("clear {} for {} ids", what, chunk.len())
-            })?;
-        }
+        exec(
+            tx,
+            &format!("DELETE FROM searchabletext WHERE rowid IN ({})", list),
+            params_from_iter(chunk.iter()),
+            || format!("clear searchabletext for {} ids", chunk.len()),
+        )?;
+        delete_texts(
+            tx,
+            &format!("file_id IN ({})", list),
+            params_from_iter(chunk.iter()),
+            || format!("clear documents_text for {} ids", chunk.len()),
+        )?;
     }
     Ok(())
 }
@@ -797,21 +867,15 @@ pub fn paths_in_dir(conn: &Connection, parent: &str) -> Result<Vec<String>, Stri
 /// leaving the `files` row. Idempotent: a missing row is fine.
 pub fn remove_content_for_id(tx: &Transaction<'_>, file_id: i64) -> Result<(), String> {
     // `contentless_delete=1` tombstones the rowid without the old text.
-    for (what, sql) in [
-        (
-            "searchabletext",
-            "DELETE FROM searchabletext WHERE rowid = ?1",
-        ),
-        (
-            "documents_text",
-            "DELETE FROM documents_text WHERE file_id = ?1",
-        ),
-    ] {
-        exec(tx, sql, params![file_id], || {
-            format!("delete {} for {}", what, file_id)
-        })?;
-    }
-    Ok(())
+    exec(
+        tx,
+        "DELETE FROM searchabletext WHERE rowid = ?1",
+        params![file_id],
+        || format!("delete searchabletext for {}", file_id),
+    )?;
+    delete_texts(tx, "file_id = ?1", params![file_id], || {
+        format!("delete documents_text for {}", file_id)
+    })
 }
 
 /// Free pages, as a percentage of the file, that make a [`maintain`] VACUUM

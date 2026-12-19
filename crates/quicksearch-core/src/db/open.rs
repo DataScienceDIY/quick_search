@@ -39,10 +39,14 @@ pub const KEY_MISMATCH_PREFIX: &str = "KEY_MISMATCH: ";
 /// one, so `schema_info` no longer records it), and carries the release's
 /// extractor and MIME fixes to rows already indexed.
 ///
+/// v13 added `documents_text.text_len` and the `text_stats` row that keeps
+/// their count and total, the mean text length full-text ranking weighs
+/// counts against.
+///
 /// [`get_file_hash`]: crate::file_handling::get_file_hash
 /// [`schema::HMAC_MODE`]: super::schema::HMAC_MODE
 /// [`schema::SCHEMA_CURRENT`]: super::schema::SCHEMA_CURRENT
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
 
 /// Open `db_path`; on a schema mismatch, a full-text layout other than
 /// `processing` asks for (positions or none), or hashes recorded under

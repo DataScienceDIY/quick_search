@@ -214,9 +214,15 @@ fn an_outcome_for_a_row_deleted_in_flight_writes_nothing() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM failed_files"), 0);
 }
 
-/// The size report reads each body's length out of its zstd frame header,
-/// which works only because [`DocEncoder`] is handed the whole input up
-/// front. A streaming encoder would zero that figure.
+/// The uncompressed size a zstd frame header records, if any.
+fn frame_len(blob: &[u8]) -> Option<u64> {
+    zstd::zstd_safe::get_frame_content_size(blob).ok().flatten()
+}
+
+/// [`DocDecoder`] sizes its buffer from each body's zstd frame header, which
+/// records the length only because [`DocEncoder`] is handed the whole input
+/// up front. A streaming encoder would leave it out, and every decode would
+/// grow its buffer by doubling.
 #[test]
 fn a_compressed_body_carries_its_uncompressed_length() {
     let mut enc = DocEncoder::new().unwrap();
@@ -224,17 +230,10 @@ fn a_compressed_body_carries_its_uncompressed_length() {
     for text in ["", "hello world", &long] {
         let blob = enc.encode(text).unwrap();
         assert_eq!(
-            raw_text_len(&blob),
+            frame_len(&blob),
             Some(text.len() as u64),
             "frame header lost the content size for a {}-byte body",
             text.len()
-        );
-        // The size report projects only a prefix, never the whole body.
-        let prefix = &blob[..blob.len().min(18)];
-        assert_eq!(
-            raw_text_len(prefix),
-            Some(text.len() as u64),
-            "the first 18 bytes must be enough to read the length"
         );
     }
 }
@@ -252,7 +251,7 @@ fn one_encoder_serves_every_row_it_is_given() {
             continue;
         };
         assert_eq!(
-            raw_text_len(blob),
+            frame_len(blob),
             Some(text.len() as u64),
             "a row's frame does not describe its own body"
         );
@@ -262,6 +261,136 @@ fn one_encoder_serves_every_row_it_is_given() {
             "a row did not survive the reused buffer"
         );
     }
+}
+
+/// The totals the triggers keep, checked against a count over the rows.
+fn totals_agree(conn: &Connection) -> (i64, i64) {
+    let kept = text_totals(conn).unwrap();
+    let counted = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(text_len), 0) FROM documents_text",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kept, counted, "text_stats drifted from documents_text");
+    kept
+}
+
+/// Only stored text counts: not an empty body (it gets no row), a pending
+/// row, a failed one, or one no extractor claims. Lengths are decoded bytes,
+/// not characters, as a search measures a hit.
+#[test]
+fn text_totals_count_each_stored_text_in_decoded_bytes() {
+    let (_dir, _path, mut conn) = fresh();
+    assert_eq!(totals_agree(&conn), (0, 0));
+    assert_eq!(mean_text_len(&conn).unwrap(), 0.0);
+    with_tx(&mut conn, |tx| {
+        for (name, body) in [("a", "ab"), ("b", "abcdef"), ("e", ""), ("u", "\u{e9}")] {
+            let id = insert_at(tx, &format!("/m/{}.txt", name), true);
+            done(tx, id, body);
+        }
+        insert_at(tx, "/m/pending.txt", true);
+        let failed = insert_at(tx, "/m/failed.txt", true);
+        fail(tx, failed, "unreadable");
+        insert_file(tx, &na_row("/m/", "na.bin")).unwrap();
+    });
+    // U+00E9 is one character in two bytes.
+    assert_eq!(totals_agree(&conn), (3, 10));
+    assert!((mean_text_len(&conn).unwrap() - 10.0 / 3.0).abs() < 1e-12);
+
+    let mut dec = DocDecoder::new().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT text_zstd, text_len FROM documents_text")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
+        .unwrap();
+    for row in rows {
+        let (blob, len) = row.unwrap();
+        assert_eq!(dec.decode(&blob).unwrap().len() as i64, len);
+    }
+}
+
+/// Every way text leaves the index moves the totals: clearing one row's
+/// content or many, deleting the file by path, by id or by subtree (those
+/// three through `ON DELETE CASCADE`), and a changed file going back to
+/// pending. Its new text then counts at its new length.
+#[test]
+fn text_totals_follow_every_way_text_leaves() {
+    let (_dir, _path, mut conn) = fresh();
+    let ids = seeded(
+        &mut conn,
+        &[
+            "/t/a.txt",
+            "/t/b.txt",
+            "/t/c.txt",
+            "/t/d.txt",
+            "/t/e.txt",
+            "/t/sub/f.txt",
+            "/t/sub/g.txt",
+            "/t/h.txt",
+        ],
+    );
+    // Each body is "body text", 9 bytes.
+    assert_eq!(totals_agree(&conn), (8, 72));
+
+    with_tx(&mut conn, |tx| {
+        remove_content_for_id(tx, ids["/t/a.txt"]).unwrap()
+    });
+    assert_eq!(totals_agree(&conn), (7, 63));
+    // A second removal finds no row and takes nothing off.
+    with_tx(&mut conn, |tx| {
+        remove_content_for_id(tx, ids["/t/a.txt"]).unwrap()
+    });
+    assert_eq!(totals_agree(&conn), (7, 63));
+
+    with_tx(&mut conn, |tx| {
+        clear_content_for_ids(tx, &[ids["/t/b.txt"], ids["/t/c.txt"]]).unwrap()
+    });
+    assert_eq!(totals_agree(&conn), (5, 45));
+
+    assert!(with_tx(&mut conn, |tx| {
+        delete_file_by_path(tx, "/t/d.txt").unwrap()
+    }));
+    assert_eq!(totals_agree(&conn), (4, 36));
+
+    let e = [ids["/t/e.txt"]];
+    assert_eq!(with_tx(&mut conn, |tx| delete_ids(tx, &e, &e).unwrap()), 1);
+    assert_eq!(totals_agree(&conn), (3, 27));
+
+    let sub = RootRange::for_root("/t/sub");
+    assert_eq!(
+        with_tx(&mut conn, |tx| delete_subtree(tx, &sub).unwrap()),
+        2
+    );
+    assert_eq!(totals_agree(&conn), (1, 9));
+
+    let changed = NewFile {
+        size: 9,
+        mtime: 9,
+        ..text_row("/t/", "h.txt")
+    };
+    assert_eq!(update(&mut conn, &changed), Some(ids["/t/h.txt"]));
+    assert_eq!(totals_agree(&conn), (0, 0));
+    with_tx(&mut conn, |tx| {
+        done(tx, ids["/t/h.txt"], "a longer body text")
+    });
+    assert_eq!(totals_agree(&conn), (1, 18));
+}
+
+/// The totals are part of the transaction: a write rolled back leaves them
+/// as they were.
+#[test]
+fn a_rolled_back_text_leaves_the_totals_unchanged() {
+    let (_dir, _path, mut conn) = fresh();
+    {
+        let tx = conn.transaction().unwrap();
+        let id = insert_at(&tx, "/m/a.txt", true);
+        done(&tx, id, "never committed");
+        assert_eq!(text_totals(&tx).unwrap(), (1, 15));
+    }
+    assert_eq!(totals_agree(&conn), (0, 0));
 }
 
 #[test]

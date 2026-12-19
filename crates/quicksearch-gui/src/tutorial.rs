@@ -136,8 +136,8 @@ const PAGES: &[Page] = &[
         body: &[
             "The best matches come first, with the lowest rank: exact file \
              names, then names containing what you typed, then files whose \
-             contents contain it (most mentions first), and last, files matched \
-             only by a folder in their path.",
+             contents contain it (most mentions for their length first), and \
+             last, files matched only by a folder in their path.",
             "The coloured number in the [Rank] column shows a result's tier: \
              blue is a close match, red a distant one. Click a column heading \
              to sort by something else.",
