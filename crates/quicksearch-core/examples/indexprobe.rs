@@ -24,6 +24,13 @@
 //! `QSB_HASH_LENGTH` overrides `[processing] hash_length` for a run, pricing
 //! the read cost [`hashprobe`](hashprobe.rs) leaves out.
 //!
+//! `QSB_WORKERS=<n>` sets the tree's walker count (`indexing.root_workers`),
+//! in place of the count picked from its mount (4 local, 16 network).
+//!
+//! `QSB_JSON=1` also prints the run's summary as one JSON object on stdout
+//! (mode, seconds, files, hash_length, workers, the phase lines, syscall and
+//! byte counts), for a harness to read; the report on stderr is unchanged.
+//!
 //! `QSB_KEY=<64 hex digits>` measures an encrypted index; a `warm` run over
 //! one needs the same key (see `probe_open`).
 //!
@@ -352,6 +359,31 @@ fn hash_length_override() -> Option<usize> {
         .and_then(|v| v.parse().ok())
 }
 
+/// The tree's walker count for this run, from `QSB_WORKERS`: what
+/// `indexing.root_workers` sets (clamped there to 1..=64).
+fn workers_override() -> Option<usize> {
+    std::env::var("QSB_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n >= 1)
+}
+
+/// `s` as a JSON string, quotes included.
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Install `QSB_KEY` (64 hex digits) process-wide before any connection
 /// exists, as the GUI does after an unlock; returns whether it did. Raw hex
 /// rather than a password keeps Argon2id derivation out of the timed run.
@@ -388,6 +420,14 @@ fn run(mode: &str, tree: &Path, db: &Path) {
         config.processing.hash_length = n;
     }
     let hash_length = config.processing.hash_length;
+    let workers = workers_override();
+    if let Some(n) = workers {
+        // Keyed by the root as `paths.indexing_paths` spells it, so the tree is
+        // listed there too.
+        let root = tree.to_string_lossy().into_owned();
+        config.paths.indexing_paths = vec![root.clone()];
+        config.indexing.root_workers.insert(root, n);
+    }
     let keyed = install_key();
     if let Some(exe) = std::env::var_os("QSB_SANDBOX") {
         quicksearch_core::extract::sandbox::enable_sandbox(PathBuf::from(exe));
@@ -480,6 +520,7 @@ fn run(mode: &str, tree: &Path, db: &Path) {
     );
 
     // One log line per root per phase: the walk/extract split without `perf`.
+    let mut phases = Vec::new();
     for line in quicksearch_core::log::snapshot() {
         let m = &line.text;
         if m.contains("walk done")
@@ -489,6 +530,7 @@ fn run(mode: &str, tree: &Path, db: &Path) {
             || m.contains("indexing complete")
         {
             eprintln!("  phase   {}", m);
+            phases.push(m.clone());
         }
     }
 
@@ -527,6 +569,23 @@ fn run(mode: &str, tree: &Path, db: &Path) {
         mib(io.rchar),
         mib(io.wchar),
     );
+    if std::env::var_os("QSB_JSON").is_some() {
+        let phases: Vec<String> = phases.iter().map(|p| json_string(p)).collect();
+        println!(
+            "{{\"mode\":{},\"seconds\":{:.6},\"files\":{},\"hash_length\":{},\"workers\":{},\"phases\":[{}],\"syscr\":{},\"syscw\":{},\"rchar\":{},\"wchar\":{},\"vm_hwm\":{}}}",
+            json_string(mode),
+            elapsed.as_secs_f64(),
+            total,
+            hash_length,
+            workers.map_or("null".to_string(), |n| n.to_string()),
+            phases.join(","),
+            io.syscr,
+            io.syscw,
+            io.rchar,
+            io.wchar,
+            common::vm_hwm().unwrap_or(0),
+        );
+    }
     if io.read_bytes == 0 && io.write_bytes == 0 {
         eprintln!(
             "  disk    not reported for this filesystem (virtiofs/tmpfs); \
