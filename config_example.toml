@@ -69,9 +69,11 @@ ignore_patterns = [".git", "node_modules", "*.tmp", ".venv", "venv"]
 
 # Walker threads per root, keyed by the exact root string from
 # indexing_paths. Absent or 0 = auto (4 on local storage, 16 on network
-# mounts, detected per root). Applies from the next run. Set it for a share
-# that auto reads as local: on Linux, WebDAV (davfs2), rclone, GVfs, Ceph and
-# GlusterFS mounts, and a root that is an automount point not yet mounted.
+# mounts, detected per root; on Linux a FUSE mount counts as network when its
+# source is a URL or host:path). Applies from the next run. Set it for a share
+# that auto reads as local: on Linux, WebDAV (davfs2), GVfs and Ceph mounts,
+# a FUSE client whose source names no remote place, and a root that is an
+# automount point not yet mounted.
 # root_workers = { "/media/share" = 24 }
 
 [processing]

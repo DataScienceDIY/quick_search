@@ -279,16 +279,17 @@ pub(crate) fn is_unc_string(s: &str) -> bool {
     s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\"))
 }
 
-/// `/proc/mounts` types whose every read is a round trip. A FUSE mount is
-/// matched by its subtype (`fuse.sshfs`): bare `fuse` and `fuseblk` are any
-/// userspace filesystem, local ones included. davfs2 mounts as bare `fuse`,
-/// so a WebDAV share is undetectable; `indexing.root_workers` covers it.
+/// `/proc/mounts` types whose every read is a round trip. Bare `fuse` and
+/// `fuseblk` are any userspace filesystem, local ones included. davfs2 mounts
+/// as bare `fuse`, so a WebDAV share is undetectable; `indexing.root_workers`
+/// covers it.
 ///
-/// Not listed: `fuse.rclone`, `fuse.gvfsd-fuse`, `ceph` and
-/// `fuse.glusterfs`. The worker count is only a speed choice, so a type joins
-/// once `walkprobe` shows 16 workers beating 4 on it, and none has been
-/// measured (2026-10-11: no such mount on the dev box). gvfs also serves
-/// local phones and cameras from the same mount.
+/// Any other `fuse.<subtype>` mount counts as network when its source names a
+/// remote place (`fuse_source_is_remote`: a URL or `host:path`), as rclone,
+/// sshfs and HTTP-backed FUSE clients mount; a FUSE filesystem of local
+/// things (squashfuse, gvfs's `gvfsd-fuse`, lxcfs) names a path or a plain
+/// word and stays local. `fuse.sshfs` stays listed for an sshfs mounted with
+/// a source of its own choosing. Not listed: `ceph` (no mount measured).
 #[cfg(target_os = "linux")]
 const NETWORK_FS_TYPES: [&str; 8] = [
     "cifs",
@@ -322,7 +323,7 @@ fn mounts_say_network(mounts: &str, target: &Path) -> bool {
     let mut best: Option<(usize, bool)> = None;
     for line in mounts.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(_dev), Some(point), Some(fstype)) = (fields.next(), fields.next(), fields.next())
+        let (Some(dev), Some(point), Some(fstype)) = (fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
@@ -332,12 +333,34 @@ fn mounts_say_network(mounts: &str, target: &Path) -> bool {
             continue;
         }
         let depth = point.components().count();
-        let is_network = NETWORK_FS_TYPES.contains(&fstype);
+        let is_network = NETWORK_FS_TYPES.contains(&fstype)
+            || (fstype.starts_with("fuse.") && fuse_source_is_remote(&unescape_mount_field(dev)));
         if best.is_none_or(|(d, _)| depth >= d) {
             best = Some((depth, is_network));
         }
     }
     best.is_some_and(|(_, is_network)| is_network)
+}
+
+/// Whether a FUSE mount's source (`/proc/mounts` field 1, unescaped) names a
+/// remote place: a URL (`scheme://…`), or `host:path` as sshfs and rclone
+/// write it (`user@host:/dir`, `remote:`, `remote:dir`): a `:` with no `/`
+/// before it. A single letter before the `:` is a drive, not a host.
+#[cfg(target_os = "linux")]
+fn fuse_source_is_remote(source: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let s = source.as_bytes();
+    let Some(colon) = s.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let before = &s[..colon];
+    if s[colon..].starts_with(b"://") {
+        return before.first().is_some_and(u8::is_ascii_alphabetic)
+            && before
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'));
+    }
+    !before.is_empty() && !before.contains(&b'/') && before.len() > 1
 }
 
 /// A `/proc/mounts` field with every `\ooo` escape decoded to its byte. The

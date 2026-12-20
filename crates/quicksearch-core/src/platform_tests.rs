@@ -1012,3 +1012,71 @@ fn launched_exe_child() {
         launched_exe().expect("an executable").display()
     );
 }
+
+/// A FUSE client of a remote place names it as its source: a URL, or
+/// `host:path` as sshfs and rclone write it. Those walk with the network
+/// pool; FUSE filesystems of local things stay local.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fuse_mount_of_a_remote_source_is_network() {
+    for remote in [
+        "https://files.example:8443 /mnt/r fuse.webfs rw,nosuid,nodev,user_id=1000 0 0",
+        "http://192.0.2.7/r/3/ /mnt/r fuse.webfs rw 0 0",
+        "me@host.example:/srv/data /mnt/r fuse.sshfs2 rw 0 0",
+        "gdrive: /mnt/r fuse.rclone rw,nosuid,nodev 0 0",
+        "s3remote:bucket/dir /mnt/r fuse.rclone rw 0 0",
+        "[2001:db8::1]:/export /mnt/r fuse.client rw 0 0",
+    ] {
+        let mounts = format!("/dev/sda2 / ext4 rw 0 0\n{remote}\n");
+        assert_eq!(walkers(&mounts, "/mnt/r/a/b"), NETWORK_THREADS, "{remote}");
+        assert_eq!(walkers(&mounts, "/home/me"), LOCAL_THREADS, "{remote}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fuse_mount_of_local_things_stays_local() {
+    for local in [
+        "/home/me/app.AppImage /tmp/.mount_app fuse.squashfuse ro 0 0",
+        "gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0",
+        "lxcfs /var/lib/lxcfs fuse.lxcfs rw 0 0",
+        "/dev/sdb1 /mnt/r fuseblk rw 0 0",
+        "https://files.example /mnt/r fuse rw 0 0",
+        "C:stuff /mnt/r fuse.odd rw 0 0",
+        "/home/a:b /mnt/r fuse.bindfs rw 0 0",
+        ":nohost /mnt/r fuse.odd rw 0 0",
+        "://x /mnt/r fuse.odd rw 0 0",
+        "1http://x /mnt/r fuse.odd rw 0 0",
+    ] {
+        let target = local.split_whitespace().nth(1).unwrap();
+        let mounts = format!("/dev/sda2 / ext4 rw 0 0\n{local}\n");
+        assert_eq!(
+            walkers(&mounts, &format!("{target}/x")),
+            LOCAL_THREADS,
+            "{local}"
+        );
+    }
+}
+
+/// The source field is escaped as the mount point is: a space in a URL's
+/// path or a mount point does not hide the mount.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_escaped_fuse_source_and_mount_point_are_read() {
+    let mounts = "/dev/sda2 / ext4 rw 0 0\n\
+                  https://files.example/my\\040share /mnt/my\\040share fuse.webfs rw 0 0\n";
+    assert_eq!(walkers(mounts, "/mnt/my share/docs"), NETWORK_THREADS);
+    let mounts = "/dev/sda2 / ext4 rw 0 0\n\
+                  /home/me/a\\072b /mnt/x fuse.bindfs rw 0 0\n";
+    assert_eq!(walkers(mounts, "/mnt/x"), LOCAL_THREADS);
+}
+
+/// A remote FUSE mount on an automount point, listed after its trigger.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_remote_fuse_mount_on_its_automount_point_is_network() {
+    let mounts = "/dev/sda2 / ext4 rw 0 0\n\
+                  systemd-1 /mnt/r autofs rw,relatime,fd=52,direct 0 0\n\
+                  me@host.example:/srv /mnt/r fuse.sshfs2 rw 0 0\n";
+    assert_eq!(walkers(mounts, "/mnt/r/x"), NETWORK_THREADS);
+}
