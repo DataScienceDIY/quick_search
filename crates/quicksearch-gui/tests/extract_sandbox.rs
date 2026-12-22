@@ -24,7 +24,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use quicksearch_core::config::Config;
-use quicksearch_core::extract::{sandbox, Registry, Scratch, CANCELLED};
+use quicksearch_core::extract::{self, sandbox, Scratch, CANCELLED};
 use quicksearch_core::file_handling::{decide_content, ContentOutcome};
 
 // ---------------------------------------------------------------------------
@@ -66,18 +66,14 @@ fn sandboxed() {
 /// [`extract_file`] through `scratch`, for a caller holding [`SERIAL`].
 fn extract_with(path: &Path, mime: &str, scratch: &mut Scratch) -> Result<String, String> {
     sandboxed();
-    let mut out = String::new();
-    let claimed = Registry::default_set().extract(path, mime, &mut out, scratch)?;
-    assert!(claimed, "nothing claims {mime}");
-    Ok(out)
+    let text = extract::extract(path, mime, scratch)?;
+    Ok(text.unwrap_or_else(|| panic!("nothing claims {mime}")))
 }
 
 /// `path` as `mime` in this process, as core's own tests extract it.
 fn extract_in_process(path: &Path, mime: &str) -> Result<String, String> {
-    let mut out = String::new();
-    let mut scratch = Scratch::new(&Config::default());
-    Registry::default_set().extract_in_process(path, mime, &mut out, &mut scratch)?;
-    Ok(out)
+    let text = extract::extract_in_process(path, mime, &mut Scratch::new(&Config::default()))?;
+    Ok(text.unwrap_or_else(|| panic!("nothing claims {mime}")))
 }
 
 fn write_file(tag: &str, name: &str, bytes: &[u8]) -> PathBuf {
@@ -91,7 +87,7 @@ fn write_pdf(tag: &str, pdf: &[u8]) -> PathBuf {
     write_file(tag, "fixture.pdf", pdf)
 }
 
-/// A crash, a limit kill or a signal, as the registry reports a child's.
+/// A crash, a limit kill or a signal, as core reports a child's.
 fn assert_crashed(outcome: Result<String, String>) {
     let reason = outcome.expect_err("the file must fail");
     assert_crash_reason(&reason);
@@ -569,14 +565,7 @@ fn a_stop_kills_a_running_child() {
     let extracting = std::thread::spawn(move || {
         let config = Config::default();
         let path = path.to_str().expect("a UTF-8 scratch path");
-        let registry = Registry::default_set();
-        decide_content(
-            path,
-            Some(PDF),
-            &registry,
-            &config,
-            &mut Scratch::new(&config),
-        )
+        decide_content(path, Some(PDF), &config, &mut Scratch::new(&config))
     });
     // Repeated, so a child spawned after one kill is killed by the next; a
     // kill also pre-empts one not yet spawned, so this cannot miss.

@@ -247,7 +247,7 @@ fn every_color_clears_wcag_aa_on_its_own_background() {
 /// One call has to reach both themes: the live one alone is thrown away the
 /// moment the color scheme is switched.
 #[test]
-fn the_text_greys_land_on_both_themes() {
+fn the_text_grays_land_on_both_themes() {
     let ctx = egui::Context::default();
     apply_text_contrast(&ctx);
     for (theme, stock) in [
@@ -320,7 +320,7 @@ fn dark_text_lightens_and_light_text_darkens() {
     }
 }
 
-/// The floors the greys were picked to clear, each on the fills it is
+/// The floors the grays were picked to clear, each on the fills it is
 /// actually painted over.
 #[test]
 fn plain_text_clears_its_backgrounds() {

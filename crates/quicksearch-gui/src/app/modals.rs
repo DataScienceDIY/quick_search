@@ -17,7 +17,6 @@ impl QuickSearchApp {
         let Some(changes) = &self.rebuild_prompt else {
             return;
         };
-        let changes = changes.clone();
         let db_path = self.cfg.resolved_database_path();
         let mut close = false;
         // Not `centered_modal`: the columns below need `default_width`.
@@ -32,7 +31,7 @@ impl QuickSearchApp {
                 if changes.is_empty() {
                     ui.monospace("the index cannot be read with the new settings");
                 }
-                for change in &changes {
+                for change in changes {
                     ui.strong(format!("{}:", change.key));
                     ui.columns(2, |cols| {
                         cols[0].label(hint("index was built with"));
@@ -51,7 +50,7 @@ impl QuickSearchApp {
                 ui.monospace(db_path.display().to_string());
                 ui.horizontal(|ui| {
                     if ui.button("Rebuild now").clicked() {
-                        self.backend.rebuild_index();
+                        self.backend.coordinator.rebuild_index();
                         close = true;
                     }
                     if ui.button("Later").clicked() {
@@ -68,13 +67,12 @@ impl QuickSearchApp {
         let Some(pairs) = &self.nested_prompt else {
             return;
         };
-        let pairs = pairs.clone();
         let close = centered_modal(ctx, "Indexed folders may not be nested", |ui| {
             ui.label(
                 "Each indexed folder is indexed on its own, so one may not \
                  contain another. These overlap:",
             );
-            for (child, parent) in &pairs {
+            for (child, parent) in pairs {
                 ui.monospace(format!("{}  ⊂  {}", child, parent));
             }
             ui.label(hint(
@@ -102,7 +100,7 @@ impl QuickSearchApp {
         if stale_index_window(ctx, self.key_source, command) {
             self.stale_index_prompt = false;
             if command {
-                self.backend.rebuild_index();
+                self.backend.coordinator.rebuild_index();
             }
             // Either way the index is being replaced under the tab.
             self.drop_duplicates();
@@ -144,10 +142,9 @@ impl QuickSearchApp {
         let Some(reason) = &self.watch_cap_prompt else {
             return;
         };
-        let reason = reason.clone();
         let close = centered_modal(ctx, "Live index updating is disabled", |ui| {
             ui.set_max_width(420.0);
-            match &reason {
+            match reason {
                 WatchError::TooManyDirectories { cap, .. } => {
                     ui.label(format!(
                         "Your indexed folders contain more than {} directories, more \
@@ -204,9 +201,12 @@ impl QuickSearchApp {
         let Some(tour) = &mut self.tutorial else {
             return;
         };
-        let roots = self.cfg.paths.indexing_paths.clone();
-        let hotkey = self.cfg.ui.search_hotkey.clone();
-        let actions = tour.ui(ctx, &roots, &hotkey, &self.search.query);
+        let actions = tour.ui(
+            ctx,
+            &self.cfg.paths.indexing_paths,
+            &self.cfg.ui.search_hotkey,
+            &self.search.query,
+        );
         // Through the same path a keystroke takes: `seed` arms the debounce,
         // so the demonstration search runs once the typing stops.
         if let Some(query) = actions.set_query {
@@ -265,7 +265,7 @@ impl QuickSearchApp {
                     // Manual first, and persisted: automatic mode must not
                     // resurrect what was just deleted.
                     self.set_index_mode(false);
-                    self.backend.clear_index();
+                    self.backend.coordinator.clear_index();
                     self.drop_duplicates();
                     return true;
                 }

@@ -14,7 +14,7 @@ const HASH_LENGTH: usize = 8192;
 
 fn group(paths: &[&str]) -> DuplicateGroup {
     DuplicateGroup {
-        hash: vec![0xab; 32],
+        hash: vec![0xab; 16],
         tail: [0xcd; 32],
         members: paths
             .iter()
@@ -79,7 +79,7 @@ fn expand(ctx: &egui::Context, tab: &mut DuplicatesTab) {
     frame(ctx, tab, false, click_at(pos));
 }
 
-/// Click the menu entry labelled `label`, which the caller has already opened.
+/// Click the menu entry labeled `label`, which the caller has already opened.
 fn click_menu_entry(
     ctx: &egui::Context,
     tab: &mut DuplicatesTab,
@@ -688,7 +688,7 @@ fn sharing_a_head(dir: &std::path::Path) -> Vec<DuplicateGroup> {
         })
         .collect();
     let head = HeadGroup {
-        hash: vec![0xab; 32],
+        hash: vec![0xab; 16],
         members,
     };
     split_by_tail(vec![head], TAIL, |_| false, &AtomicBool::new(false))

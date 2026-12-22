@@ -2,40 +2,14 @@
 //! each, all driven through [`Cx::scan_pass`]'s shared skeleton.
 
 use super::*;
+use crate::snippet::{whole_field, Snippet};
 
-enum RowHit {
-    Skip,
-    Emit(SearchHit),
-    Defer(SearchHit),
-}
-
-#[allow(clippy::too_many_arguments)]
-fn row_hit(
-    row: &rusqlite::Row<'_>,
-    file_id: i64,
-    path: &str,
-    name: &str,
-    rank: f64,
-    stage: u8,
-    snippet: Option<snippet::Snippet>,
-    defer: bool,
-) -> Result<RowHit, String> {
-    let (size, mtime) = size_and_mtime(row)?;
-    let hit = SearchHit {
-        file_id,
-        name: name.to_string(),
-        path: path.to_string(),
-        size,
-        mtime,
-        rank,
-        stage,
-        snippet,
-    };
-    Ok(if defer {
-        RowHit::Defer(hit)
-    } else {
-        RowHit::Emit(hit)
-    })
+/// What a row matched on, for its snippet.
+enum Matched {
+    /// This range of the name, or of the path for a path tier.
+    Field((usize, usize)),
+    /// The body, around this window.
+    Body(Snippet),
 }
 
 /// The row's decompressed document body (column 5), or `None` where no text
@@ -84,19 +58,6 @@ fn fts_match_sql(filter_sql: &str) -> String {
     )
 }
 
-/// The segment pass A's path-tier prefilter runs on: the longest one
-/// containing no path separator, or `None` when every segment has one. Any
-/// single segment is a superset test, and a separator-free one cannot span
-/// the `parent`/`name` join (see `search/prefilter.rs`).
-fn anchor_segment(pattern: &crate::query::pattern::TermPattern) -> Option<&str> {
-    pattern
-        .segments()
-        .iter()
-        .filter(|s| !s.contains(std::path::MAIN_SEPARATOR))
-        .max_by_key(|s| s.len())
-        .map(String::as_str)
-}
-
 impl<'a> Cx<'a> {
     /// The SQL and parameters for a scan over document bodies: an FTS MATCH on
     /// `expr` when there is one, else every stored document.
@@ -121,25 +82,23 @@ impl<'a> Cx<'a> {
         matcher_for(self.query, self.options.fuzzy_max_edits)
     }
 
-    /// One scan pass: prepare `sql`, stream rows, classify each into
-    /// emit/defer/skip, and flush; only the prelude and `classify` differ per
-    /// pass. Returns Ok(false) on cancellation. A `Defer`red hit lands in
-    /// `defer_slot` at the end of the scan, because path-tier ranks sort below
-    /// stages that have not run yet. `classify` receives the reassembled path
-    /// and the name as a borrowed slice of it.
+    /// One scan pass: prepare `sql`, stream rows, and emit each one `classify`
+    /// matches, or defer it when the match is in the path; only the prelude
+    /// and `classify` differ per pass. Returns Ok(false) on cancellation.
+    /// `classify` receives the reassembled path and the name as a borrowed
+    /// slice of it, and returns the rank, whose integer part is the stage,
+    /// and what matched.
     fn scan_pass(
         &mut self,
         sql: &str,
         params: Vec<Value>,
-        cancel_every: usize,
-        defer_slot: Option<DeferSlot>,
         mut classify: impl FnMut(
             &mut Self,
             &rusqlite::Row<'_>,
             i64,
             &str,
             &str,
-        ) -> Result<RowHit, String>,
+        ) -> Result<Option<(f64, Matched)>, String>,
     ) -> Result<bool, String> {
         let conn = self.conn;
         // Cached: the same statements re-run on every keystroke.
@@ -149,14 +108,13 @@ impl<'a> Cx<'a> {
             .map_err(|e| e.to_string())?;
 
         let mut buf: Vec<SearchHit> = Vec::new();
-        let mut deferred = Deferred::default();
-        let mut scanned = 0usize;
         let mut clock = FlushClock::new();
         // One path buffer per scan; a local because classifiers take `&mut Self`.
         let mut path = String::new();
+        // The worst path hit still held once the buffer has been cut.
+        let mut cutoff: Option<usize> = None;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            scanned += 1;
-            if scanned.is_multiple_of(cancel_every) && self.cancelled() {
+            if self.cancelled() {
                 return Ok(false);
             }
             let file_id: i64 = col(row, 0)?;
@@ -175,37 +133,56 @@ impl<'a> Cx<'a> {
             if self.skip(file_id, &path) {
                 continue;
             }
-            match classify(self, row, file_id, &path, &path[name_at..])? {
-                RowHit::Skip => {}
-                RowHit::Emit(hit) => {
-                    // No cap here: `flush_if_due` hands the buffer over at
-                    // every `batch` rows, so only deferred hits accumulate.
-                    buf.push(hit);
-                    self.flush_if_due(&mut buf, &mut clock);
-                    // Stop once the display limit is full, with rows left
-                    // unexamined, so the set may be cut. What it keeps is the
-                    // first `limit` found, not the best: the known exception
-                    // on [`Cx::flush_pass`].
-                    if self.remaining() == 0 {
-                        self.limited = true;
-                        break;
+            let name = &path[name_at..];
+            let Some((rank, matched)) = classify(self, row, file_id, &path, name)? else {
+                continue;
+            };
+            let stage = rank as u8;
+            // The path tiers rank below stages that have not run yet.
+            let held_back = stage >= 9;
+            if let Some(worst) = cutoff.filter(|_| held_back) {
+                if key_order((rank, name, &path), &self.held(stage)[worst]).is_gt() {
+                    continue;
+                }
+            }
+            let hit = SearchHit {
+                file_id,
+                name: name.to_string(),
+                path: path.clone(),
+                // Signed in SQLite; without the clamp a corrupt `-1` would
+                // become 18 exabytes on the way to `u64`.
+                size: col::<i64>(row, 3)?.max(0) as u64,
+                mtime: col(row, 4)?,
+                rank,
+                stage,
+                snippet: Some(match matched {
+                    Matched::Field(range) => {
+                        whole_field(if held_back { &path } else { name }, range)
                     }
-                }
-                RowHit::Defer(hit) => {
-                    deferred.hits.push(hit);
-                    deferred.overflowed |= self.enforce_cap(&mut deferred.hits);
-                }
+                    Matched::Body(window) => window,
+                }),
+            };
+            if held_back {
+                cutoff = self.defer(hit).or(cutoff);
+                continue;
+            }
+            // No cap here: `flush_if_due` hands the buffer over at every
+            // `batch` rows, so only deferred hits accumulate.
+            buf.push(hit);
+            self.flush_if_due(&mut buf, &mut clock);
+            // Stop once the display limit is full, with rows left unexamined,
+            // so the set may be cut. What it keeps is the first `limit` found,
+            // not the best: the known exception on [`Cx::flush_pass`].
+            if self.remaining() == 0 {
+                self.limited = true;
+                break;
             }
         }
         drop(rows);
         if self.cancelled() {
             return Ok(false);
         }
-        match defer_slot {
-            Some(slot) => *self.deferred_mut(slot) = deferred,
-            None => debug_assert!(deferred.hits.is_empty(), "deferred hits with no slot"),
-        }
-        self.flush_pass(buf, false);
+        self.flush_pass(buf);
         Ok(true)
     }
 
@@ -216,79 +193,35 @@ impl<'a> Cx<'a> {
         let pattern = &query.pattern;
         let with_paths = path_tiers_enabled(pattern);
         // The prefilter must stay a superset of what the classifier accepts
-        // (see `search/prefilter.rs`). With the path tiers on it checks both
-        // columns for the [`anchor_segment`], which is the whole term unless
-        // the term straddles a separator or a star; a straddling pattern
-        // (`rep*rt` is ordinary typing) must not fall back to `1=1`. A
-        // wildcard's classifier folds Unicode case, so its text gets
-        // [`prefilter::like_text`]'s `_`s; a literal's folds ASCII only, as
-        // `LIKE` does.
-        let unicode_case = pattern.is_wildcard();
-        let (predicate, terms) = if with_paths {
-            anchor_segment(pattern)
-                .and_then(|anchor| prefilter::Required::new(vec![anchor.to_string()]))
-                .and_then(|required| required.like_predicate(unicode_case))
-                .unwrap_or_else(|| ("1=1".to_string(), Vec::new()))
+        // (see `search/prefilter.rs`): the pattern with each star an unescaped
+        // `%`, on the path when it may match there. A wildcard's classifier
+        // folds Unicode case, so its text gets [`prefilter::like_text`]'s
+        // `_`s; a literal's folds ASCII only, as `LIKE` does.
+        let like = pattern
+            .segments()
+            .iter()
+            .map(|s| prefilter::like_text(s, pattern.is_wildcard()))
+            .collect::<Vec<_>>()
+            .join("%");
+        let predicate = if with_paths {
+            prefilter::PATH_LIKE
         } else {
-            // Each star becomes an unescaped `%`; user `%`/`_` stay escaped.
-            let like = pattern
-                .segments()
-                .iter()
-                .map(|s| prefilter::like_text(s, unicode_case))
-                .collect::<Vec<_>>()
-                .join("%");
-            (
-                "f.name LIKE ? ESCAPE '\\'".to_string(),
-                vec![Value::Text(format!("%{}%", like))],
-            )
+            "f.name LIKE ? ESCAPE '\\'"
         };
-        let sql = files_scan_sql(&predicate, &query.filter_sql);
-        let params = self.params_with_filters(terms);
-        self.scan_pass(
-            &sql,
-            params,
-            CANCEL_CHECK_ROWS,
-            Some(DeferSlot::Path),
-            |cx, row, file_id, path, name| {
-                // For wildcards, tiers 1/2 mean "the whole name matches".
-                let (rank, match_range) = if pattern.whole_match(name, false) {
-                    (1.0, (0, name.len()))
-                } else if pattern.whole_match(name, true) {
-                    (2.0, (0, name.len()))
-                } else if let Some(r) = pattern.find_first(name, false) {
-                    (3.0, (r.start, r.end))
-                } else if let Some(r) = pattern.find_first(name, true) {
-                    (4.0, (r.start, r.end))
-                } else if !with_paths {
-                    return Ok(RowHit::Skip);
-                } else if let Some(r) = pattern.find_first(path, false) {
-                    (9.0, (r.start, r.end))
-                } else if let Some(r) = pattern.find_first(path, true) {
-                    (10.0, (r.start, r.end))
-                } else {
-                    // A near-miss the superset prefilter let through: the
-                    // anchor segment occurs, the pattern does not.
-                    return Ok(RowHit::Skip);
-                };
-                if !cx.regex_accepts(file_id, path, None)? {
-                    return Ok(RowHit::Skip);
-                }
-                let is_path_tier = rank >= 9.0;
-                // A name/path hit's snippet is the field itself, span marked.
-                let snip =
-                    snippet::whole_field(if is_path_tier { path } else { name }, match_range);
-                row_hit(
-                    row,
-                    file_id,
-                    path,
-                    name,
-                    rank,
-                    rank as u8,
-                    Some(snip),
-                    is_path_tier,
-                )
-            },
-        )
+        let sql = files_scan_sql(predicate, &query.filter_sql);
+        let params = self.params_with_filters(vec![prefilter::like_containing(&like)]);
+        self.scan_pass(&sql, params, |cx, _, file_id, path, name| {
+            // None is a near-miss the superset prefilter let through: a `_`
+            // that stood for another character, a star across a line break.
+            let path_tiers = with_paths.then_some(path);
+            let Some((rank, r)) = pattern.file_rank(name, path_tiers) else {
+                return Ok(None);
+            };
+            if !cx.regex_accepts(file_id, path, None)? {
+                return Ok(None);
+            }
+            Ok(Some((rank.into(), Matched::Field((r.start, r.end)))))
+        })
     }
 
     /// Pass B: ranks 5–6 from one FTS MATCH, verified and counted in the
@@ -318,30 +251,19 @@ impl<'a> Cx<'a> {
         let (sql, params) = self.body_scan(match_expr);
         let mut doc = crate::db::repo::DocDecoder::new()?;
         let mut lower = String::new();
-        // Decompression dominates: check cancellation every row.
-        self.scan_pass(&sql, params, 1, None, |cx, row, file_id, path, name| {
+        self.scan_pass(&sql, params, |cx, row, file_id, path, _| {
             // A body that will not decode cannot be verified.
             let Some(text) = stored_text(row, &mut doc)? else {
-                return Ok(RowHit::Skip);
+                return Ok(None);
             };
             let Some(m) = super::body_match(pattern, text, &mut lower) else {
-                return Ok(RowHit::Skip);
+                return Ok(None);
             };
             if !cx.regex_accepts(file_id, path, Some(text))? {
-                return Ok(RowHit::Skip);
+                return Ok(None);
             }
             let rank = cx.full_text_rank(m.stage, m.count, text.len())?;
-
-            row_hit(
-                row,
-                file_id,
-                path,
-                name,
-                rank,
-                m.stage,
-                Some(m.snippet),
-                false,
-            )
+            Ok(Some((rank, Matched::Body(m.snippet))))
         })
     }
 
@@ -349,12 +271,11 @@ impl<'a> Cx<'a> {
     /// falling back to the full path when the name misses.
     ///
     /// Prefiltered with pass D's pigeonhole split: one of the `k+1` chunks
-    /// survives `≤k` edits verbatim ([`pigeonhole_chunks`]), and a
-    /// separator-free chunk cannot span `parent‖name`, so
-    /// `(name LIKE OR parent LIKE)` per chunk is a superset of both tiers
+    /// survives `≤k` edits verbatim ([`pigeonhole_chunks`]), so "the path
+    /// holds one of them" is a superset of both tiers
     /// ([`prefilter::Required::like_predicate`]); `LIKE` folds ASCII case,
-    /// as the matcher does. Terms too short to split (under 9
-    /// characters at the default `k = 2`) scan the whole table.
+    /// as the matcher does. Terms too short to split (under 9 characters at
+    /// the default `k = 2`) scan the whole table.
     ///
     /// Measured (`benches/search_perf.rs`, fuzzy pairing, 200k rows, warm):
     /// `quartzite` 113 → 62 ms plain and 113 → 59 keyed; `quartzites`
@@ -371,41 +292,30 @@ impl<'a> Cx<'a> {
             .and_then(|chunks| {
                 prefilter::Required::new(chunks.iter().map(|c| c.to_string()).collect())
             })
-            .and_then(|req| req.like_predicate(false))
+            .map(|req| req.like_predicate(false))
             .unwrap_or_else(|| ("1=1".to_string(), Vec::new()));
 
         let sql = files_scan_sql(&predicate, &query.filter_sql);
         let params = self.params_with_filters(terms);
-        self.scan_pass(
-            &sql,
-            params,
-            CANCEL_CHECK_ROWS,
-            Some(DeferSlot::FuzzyPath),
-            |cx, row, file_id, path, name| {
-                // The name wins when both fire. Fields are read as stored: the
-                // matcher folds in its mask table.
-                let (rank, field, range) = match bitap.best_distance_and_first(name.as_bytes()) {
-                    Some((distance, range)) => (7.0 + 0.1 * distance as f64, name, range),
-                    None if with_paths => match bitap.best_distance_and_first(path.as_bytes()) {
-                        Some((distance, range)) => (11.0 + 0.1 * distance as f64, path, range),
-                        None => return Ok(RowHit::Skip),
-                    },
-                    None => return Ok(RowHit::Skip),
-                };
-                if !cx.regex_accepts(file_id, path, None)? {
-                    return Ok(RowHit::Skip);
-                }
-                // The matched field itself, span marked; a window would break
-                // the contract that ranges index the field.
-                let snip = Some(snippet::whole_field(field, range));
-                let is_path_tier = rank >= 11.0;
-                let stage = rank as u8;
-                row_hit(row, file_id, path, name, rank, stage, snip, is_path_tier)
-            },
-        )
+        self.scan_pass(&sql, params, |cx, _, file_id, path, name| {
+            // The name wins when both fire. Fields are read as stored: the
+            // matcher folds in its mask table.
+            let (rank, range) = match bitap.best_distance_and_first(name.as_bytes()) {
+                Some((distance, range)) => (7.0 + 0.1 * distance as f64, range),
+                None if with_paths => match bitap.best_distance_and_first(path.as_bytes()) {
+                    Some((distance, range)) => (11.0 + 0.1 * distance as f64, range),
+                    None => return Ok(None),
+                },
+                None => return Ok(None),
+            };
+            if !cx.regex_accepts(file_id, path, None)? {
+                return Ok(None);
+            }
+            Ok(Some((rank, Matched::Field(range))))
+        })
     }
 
-    /// Pass D: rank 8, bitap over every stored document text.
+    /// Pass D: rank 8, bitap over the stored document texts.
     pub(super) fn pass_fuzzy_fulltext(&mut self) -> Result<bool, String> {
         let Some((k, bitap)) = self.fuzzy_matcher() else {
             return Ok(true);
@@ -422,19 +332,18 @@ impl<'a> Cx<'a> {
         let (sql, params) = self.body_scan(expr);
         // No fold buffer: the matcher folds in its mask table.
         let mut doc = crate::db::repo::DocDecoder::new()?;
-        // Decompression dominates: check cancellation every row.
-        self.scan_pass(&sql, params, 1, None, |cx, row, file_id, path, name| {
+        self.scan_pass(&sql, params, |cx, row, file_id, path, _| {
             let Some(text) = stored_text(row, &mut doc)? else {
-                return Ok(RowHit::Skip);
+                return Ok(None);
             };
-            let Some((count, snip)) = super::fuzzy_snippet(&bitap, text) else {
-                return Ok(RowHit::Skip);
+            let Some((count, snippet)) = super::fuzzy_snippet(&bitap, text) else {
+                return Ok(None);
             };
             if !cx.regex_accepts(file_id, path, Some(text))? {
-                return Ok(RowHit::Skip);
+                return Ok(None);
             }
             let rank = cx.full_text_rank(8, count, text.len())?;
-            row_hit(row, file_id, path, name, rank, 8, Some(snip), false)
+            Ok(Some((rank, Matched::Body(snippet))))
         })
     }
 
@@ -451,37 +360,20 @@ impl<'a> Cx<'a> {
         let re = query.regex.as_ref().expect("regex-only pass list");
         let (predicate, terms) = re
             .required()
-            .and_then(|r| r.like_predicate(true))
+            .map(|r| r.like_predicate(true))
             .unwrap_or_else(|| ("1=1".to_string(), Vec::new()));
         let sql = files_scan_sql(&predicate, &query.filter_sql);
         let params = self.params_with_filters(terms);
-        self.scan_pass(
-            &sql,
-            params,
-            CANCEL_CHECK_ROWS,
-            Some(DeferSlot::Path),
-            |_cx, row, file_id, path, name| {
-                let (rank, match_range, is_path_tier) = match re.find_first(name) {
-                    Some(r) => (4.0, (r.start, r.end), false),
-                    None => match re.find_first(path) {
-                        Some(r) => (10.0, (r.start, r.end), true),
-                        None => return Ok(RowHit::Skip),
-                    },
-                };
-                let snip =
-                    snippet::whole_field(if is_path_tier { path } else { name }, match_range);
-                row_hit(
-                    row,
-                    file_id,
-                    path,
-                    name,
-                    rank,
-                    rank as u8,
-                    Some(snip),
-                    is_path_tier,
-                )
-            },
-        )
+        self.scan_pass(&sql, params, |_, _, _, path, name| {
+            let (rank, r) = if let Some(r) = re.find_first(name) {
+                (4.0, r)
+            } else if let Some(r) = re.find_first(path) {
+                (10.0, r)
+            } else {
+                return Ok(None);
+            };
+            Ok(Some((rank, Matched::Field((r.start, r.end)))))
+        })
     }
 
     /// Regex-only pass over every stored document text, reusing rank 6.
@@ -494,19 +386,18 @@ impl<'a> Cx<'a> {
         let expr = re.required().and_then(|r| r.fts_expr(self.positions));
         let (sql, params) = self.body_scan(expr);
         let mut doc = crate::db::repo::DocDecoder::new()?;
-        // Decompression dominates: check cancellation every row.
-        self.scan_pass(&sql, params, 1, None, |cx, row, file_id, path, name| {
+        self.scan_pass(&sql, params, |cx, row, _, _, _| {
             let Some(text) = stored_text(row, &mut doc)? else {
-                return Ok(RowHit::Skip);
+                return Ok(None);
             };
             let (count, Some(first)) = re.count_and_first(text) else {
-                return Ok(RowHit::Skip);
+                return Ok(None);
             };
             // A greedy user regex can match megabytes; clamp before the window.
             let r = clamp_match_range(text, first, SNIPPET_WINDOW_BYTES);
-            let snip = snippet::window_around(text, (r.start, r.end), SNIPPET_WINDOW_BYTES);
+            let snippet = snippet::window_around(text, (r.start, r.end), SNIPPET_WINDOW_BYTES);
             let rank = cx.full_text_rank(6, count, text.len())?;
-            row_hit(row, file_id, path, name, rank, 6, Some(snip), false)
+            Ok(Some((rank, Matched::Body(snippet))))
         })
     }
 }

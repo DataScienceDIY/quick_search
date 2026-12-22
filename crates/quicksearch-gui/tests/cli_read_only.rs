@@ -5,16 +5,17 @@
 //! be read at all, and the search says so instead of making them.
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::time::SystemTime;
 
 use quicksearch_core::db;
 use quicksearch_core::db::repo::{insert_file, store_pending_text, NewFile};
-use quicksearch_core::mime::FileType;
-use quicksearch_core::testutil::{seed_index, zstd_of, Scratch, SeedSpec};
+use quicksearch_core::testutil::{self, seed_index, zstd_of, Scratch, SeedSpec};
 
 /// A folder made unwritable, with every file in it, until dropped: the
 /// scratch guard could not remove it otherwise.
@@ -79,22 +80,13 @@ fn seeded(tag: &str) -> (Scratch, PathBuf, PathBuf, PathBuf) {
             ..SeedSpec::default()
         },
     );
-    let config_home = dir.join("config");
-    std::fs::create_dir_all(config_home.join("quicksearch")).unwrap();
-    std::fs::write(
-        config_home.join("quicksearch").join("config.toml"),
-        format!("[paths]\ndatabase_path = '{}'\n", db.display()),
-    )
-    .unwrap();
+    let config_home = common::config_for(&dir, &db);
     (dir, index_dir, db, config_home)
 }
 
 fn search(config_home: &Path, term: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_quicksearch-cli"))
+    common::cli(config_home)
         .args(["--json", term])
-        .env("XDG_CONFIG_HOME", config_home)
-        .env("APPDATA", config_home)
-        .stdin(Stdio::null())
         .output()
         .unwrap()
 }
@@ -114,14 +106,8 @@ fn paths(out: &Output) -> Vec<String> {
 /// `/seed/000/<name>`, a text file whose content is still to be stored.
 fn text_row(name: &str) -> NewFile<'_> {
     NewFile {
-        name,
-        parent: "/seed/000/",
-        size: 1,
         mtime: 1_700_000_000,
-        mime: Some("text/plain"),
-        ftype: FileType::TEXT,
-        hash: None,
-        needs_content: true,
+        ..testutil::text_row("/seed/000/", name)
     }
 }
 

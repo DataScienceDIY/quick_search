@@ -56,7 +56,7 @@ readonly RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/downloa
 # name therefore carries no version, while the AppImage it points at does; zsync
 # resolves that from the sidecar's own headers, relative to this URL.
 #
-# Both are the forge's behaviour, which neither this script nor CI checks, and
+# Both are the forge's behavior, which neither this script nor CI checks, and
 # which cannot be checked offline: after publishing a release,
 # `curl -fsSIL -o /dev/null "$UPDATE_URL"` must succeed. Nor may a tag ever be
 # named `latest`: the lookup would then hinge on which of the two the forge
@@ -153,7 +153,7 @@ install_metainfo "$appdir"
 # the substituted file rather than the @VERSION@ template. build-deb.sh ships
 # the identical file, so this covers both packages. appimagetool would run its
 # own check, but against whatever appstreamcli happens to be in PATH at the
-# time; --no-appstream below turns that off in favour of this one.
+# time; --no-appstream below turns that off in favor of this one.
 say "Validating AppStream metainfo"
 appstreamcli validate --no-net --explain "$appdir/usr/share/metainfo/$METAINFO"
 

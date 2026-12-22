@@ -3,7 +3,7 @@
   AppStream metadata for QuickSearch.
 
   @VERSION@ and @DATE@ are substituted at package time by build-deb.sh and
-  build-appimage.sh, the same way build-deb.sh rewrites the man page .TH version.
+  build-appimage.sh, the same way build-deb.sh rewrites the man page .TH line.
   [workspace.package] version in Cargo.toml stays the single source of truth, so
   nothing here needs a hand-edit at release time.
 

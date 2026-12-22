@@ -171,7 +171,7 @@ fn usable(bytes: &[u8], index: u32, probe: char) -> Option<FontRef<'_>> {
     (font.units_per_em().is_some() && draws(&font, probe)).then_some(font)
 }
 
-/// Whether `font` has an outline for `c`. A colour bitmap face (Noto Color
+/// Whether `font` has an outline for `c`. A color bitmap face (Noto Color
 /// Emoji) maps characters to glyphs with no outline, which egui cannot draw.
 fn draws(font: &FontRef<'_>, c: char) -> bool {
     let glyph = font.glyph_id(c);
@@ -224,7 +224,7 @@ const WINDOWS_FACES: [(&str, char); 8] = [
     ("segoeui.ttf", 'ع'),   // Segoe UI: Arabic and Hebrew
     ("LeelawUI.ttf", 'ก'),  // Leelawadee UI: Thai
     ("Nirmala.ttf", 'अ'),   // Nirmala UI: Indic scripts
-    ("seguiemj.ttf", '😀'), // Segoe UI Emoji, drawn in one colour
+    ("seguiemj.ttf", '😀'), // Segoe UI Emoji, drawn in one color
     ("seguisym.ttf", '♫'),  // Segoe UI Symbol
 ];
 
@@ -270,7 +270,7 @@ mod fontconfig {
         (":lang=he", 'א'),
         (":lang=th", 'ก'),
         (":lang=hi", 'अ'),
-        // A colour emoji face is a bitmap egui cannot draw: ask for another.
+        // A color emoji face is a bitmap egui cannot draw: ask for another.
         (":charset=1f600:color=false", '😀'),
         (":charset=266b", '♫'),
     ];
@@ -549,7 +549,7 @@ mod tests {
     }
 
     /// A space maps to a glyph with nothing to draw, as every glyph of a
-    /// colour bitmap face does for egui.
+    /// color bitmap face does for egui.
     #[test]
     fn drawing_needs_an_outline_not_just_a_glyph() {
         let hack = FontRef::try_from_slice(HACK_REGULAR).expect("Hack parses");

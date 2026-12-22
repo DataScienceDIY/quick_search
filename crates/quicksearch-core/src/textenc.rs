@@ -18,8 +18,9 @@ const DETECT_PREFIX: usize = 64 * 1024;
 
 use std::path::Path;
 
-enum TextClass {
-    Utf8,
+enum TextClass<'a> {
+    /// The bytes as text, less a final character a truncated read cut.
+    Utf8(&'a str),
     Bom(&'static encoding_rs::Encoding),
     /// Not UTF-8 but passes the binary guard: decoded lossily as UTF-8 when
     /// mostly valid UTF-8 ([`mostly_utf8`]), otherwise by charset detection.
@@ -34,7 +35,7 @@ fn is_benign_control(b: u8) -> bool {
 
 /// Classify `bytes` as text or binary. `truncated` marks a buffer that may
 /// be a prefix of the file rather than its entirety.
-fn classify(bytes: &[u8], truncated: bool) -> TextClass {
+fn classify(bytes: &[u8], truncated: bool) -> TextClass<'_> {
     let (bom, body) = match encoding_rs::Encoding::for_bom(bytes) {
         Some((enc, bom_len)) => (Some(enc), &bytes[bom_len..]),
         None => (None, bytes),
@@ -51,15 +52,13 @@ fn classify(bytes: &[u8], truncated: bool) -> TextClass {
 
     // Binary guard: NUL never appears in text of any other supported
     // encoding (UTF-16 was handled above, by BOM or not at all).
-    let mut suspect = 0usize;
-    for &b in body {
-        if b == 0 {
-            return TextClass::Binary;
-        }
-        if (b < 0x20 && !is_benign_control(b)) || b == 0x7F {
-            suspect += 1;
-        }
+    if body.contains(&0) {
+        return TextClass::Binary;
     }
+    let suspect = body
+        .iter()
+        .filter(|&&b| (b < 0x20 && !is_benign_control(b)) || b == 0x7F)
+        .count();
     if suspect * 10 > body.len() {
         return TextClass::Binary;
     }
@@ -68,11 +67,14 @@ fn classify(bytes: &[u8], truncated: bool) -> TextClass {
     }
 
     match std::str::from_utf8(bytes) {
-        Ok(_) => TextClass::Utf8,
+        Ok(text) => TextClass::Utf8(text),
         // `error_len() == None` means the only defect is a multibyte
         // sequence running off the end of the buffer; for a truncated head
         // that is the buffer boundary's fault, not the file's.
-        Err(e) if truncated && e.error_len().is_none() => TextClass::Utf8,
+        Err(e) if truncated && e.error_len().is_none() => {
+            let text = std::str::from_utf8(&bytes[..e.valid_up_to()]);
+            TextClass::Utf8(text.expect("valid up to there"))
+        }
         Err(_) => TextClass::Legacy,
     }
 }
@@ -99,7 +101,7 @@ fn mostly_utf8(bytes: &[u8]) -> bool {
 /// An empty head proves nothing and answers `false`; without that guard
 /// every zero-size procfs file would become `text/plain`.
 pub fn looks_like_text(head: &[u8]) -> bool {
-    !head.is_empty() && matches!(classify(head, true), TextClass::Utf8 | TextClass::Bom(_))
+    !head.is_empty() && matches!(classify(head, true), TextClass::Utf8(_) | TextClass::Bom(_))
 }
 
 /// Decode a complete file's bytes to UTF-8 for storage. Accepts `Legacy`
@@ -119,11 +121,9 @@ pub fn decode_text(mut bytes: Vec<u8>, path: &Path, truncated: bool) -> Result<S
         return Ok(String::new());
     }
     match classify(&bytes, truncated) {
-        TextClass::Utf8 => {
-            // `classify` forgave only a cut final character; drop its stub.
-            if let Err(e) = std::str::from_utf8(&bytes) {
-                bytes.truncate(e.valid_up_to());
-            }
+        TextClass::Utf8(text) => {
+            let len = text.len();
+            bytes.truncate(len);
             Ok(String::from_utf8(bytes).expect("classified as UTF-8"))
         }
         _ => decode_borrowed_text(&bytes, path),
@@ -138,10 +138,7 @@ pub fn decode_borrowed_text(bytes: &[u8], path: &Path) -> Result<String, String>
         return Ok(String::new());
     }
     match classify(bytes, false) {
-        // Cannot fail: classify ran strict validation with truncated=false.
-        TextClass::Utf8 => Ok(std::str::from_utf8(bytes)
-            .expect("classified as UTF-8")
-            .to_string()),
+        TextClass::Utf8(text) => Ok(text.to_string()),
         TextClass::Bom(enc) => {
             // Strips the BOM, replaces malformed sequences with U+FFFD.
             let (text, _, _) = enc.decode(bytes);
@@ -178,19 +175,16 @@ pub fn decode_borrowed_text(bytes: &[u8], path: &Path) -> Result<String, String>
 /// Filenames and extracted text can carry terminal escape sequences; printed
 /// raw they rewrite the line, retitle the window, or via OSC 52 put text of
 /// the writer's choosing on the user's clipboard. Tab survives, as does
-/// everything above C1: this is not a general sanitiser.
+/// everything above C1: this is not a general sanitizer.
 pub fn scrub_controls(s: &str) -> std::borrow::Cow<'_, str> {
+    // C0, DEL and C1.
     fn dangerous(c: char) -> bool {
-        (c.is_control() && c != '\t') || ('\u{80}'..='\u{9f}').contains(&c)
+        c.is_control() && c != '\t'
     }
-    if !s.chars().any(dangerous) {
+    if !s.contains(dangerous) {
         return std::borrow::Cow::Borrowed(s);
     }
-    std::borrow::Cow::Owned(
-        s.chars()
-            .map(|c| if dangerous(c) { '\u{fffd}' } else { c })
-            .collect(),
-    )
+    std::borrow::Cow::Owned(s.replace(dangerous, "\u{fffd}"))
 }
 
 /// `s` on one line: LF, CR and TAB become spaces, byte for byte, so byte

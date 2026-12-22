@@ -424,7 +424,7 @@ mod tests {
     /// Every override must land on a type the plaintext extractor accepts.
     #[test]
     fn windows_script_types_reach_the_plaintext_extractor() {
-        use crate::extract::{plaintext::PlaintextExtractor, Extractor};
+        use crate::extract::{format_of, Format};
 
         for name in [
             "deploy.ps1",
@@ -436,8 +436,9 @@ mod tests {
             "bookmark.url",
         ] {
             let mime = guess(name, b"").unwrap_or_else(|| panic!("{} has no MIME", name));
-            assert!(
-                PlaintextExtractor.supports(mime),
+            assert_eq!(
+                format_of(mime),
+                Some(Format::Plaintext),
                 "{} -> {} is not extractable as text",
                 name,
                 mime
@@ -451,7 +452,7 @@ mod tests {
         assert_eq!(guess("Build.Bat", b""), Some("text/plain"));
     }
 
-    /// A `.ps1` holding something `infer` would recognise is still a script.
+    /// A `.ps1` holding something `infer` would recognize is still a script.
     #[test]
     fn extension_overrides_beat_magic_bytes() {
         assert_eq!(guess("a.ps1", b"Write-Host hi"), Some("text/plain"));
@@ -460,13 +461,13 @@ mod tests {
 
     #[test]
     fn sql_dumps_are_extractable() {
-        use crate::extract::{plaintext::PlaintextExtractor, Extractor};
+        use crate::extract::{format_of, Format};
         let mime = guess("schema.sql", b"").unwrap();
-        assert!(PlaintextExtractor.supports(mime), "{}", mime);
+        assert_eq!(format_of(mime), Some(Format::Plaintext), "{}", mime);
     }
 
     /// The content pass trusts the stored MIME and never reopens the file,
-    /// which is sound only if a `hash_length`-sized head recognises a format
+    /// which is sound only if a `hash_length`-sized head recognizes a format
     /// from its magic bytes. Pinned for extensionless files, where bytes are
     /// all there is.
     #[test]
@@ -538,12 +539,9 @@ mod tests {
     }
 
     /// Real dispatch (`extract_complete_head`, not `supports`), so the
-    /// svg/m3u/pls cases prove the plaintext-first registration order.
+    /// m3u/pls cases prove that plaintext is tried before audio.
     #[test]
     fn newly_claimed_extensions_reach_the_plaintext_extractor() {
-        use crate::extract::Registry;
-
-        let registry = Registry::default_set();
         let samples: &[(&str, &[u8])] = &[
             ("deploy.sh", b"echo hi"),
             ("env.csh", b"setenv X 1"),
@@ -568,8 +566,7 @@ mod tests {
         ];
         for (name, head) in samples {
             let mime = guess(name, head).unwrap_or_else(|| panic!("{} has no MIME", name));
-            let extracted = registry
-                .extract_head_to_string(Path::new(name), mime, head)
+            let extracted = crate::extract::extract_complete_head(Path::new(name), mime, head)
                 .unwrap_or_else(|| {
                     panic!(
                         "{} -> {} not claimed by a head-capable extractor",

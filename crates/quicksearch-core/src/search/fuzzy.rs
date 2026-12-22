@@ -8,6 +8,7 @@
 
 use std::ops::ControlFlow;
 
+use super::prefilter::TRIGRAM_FLOOR;
 use crate::query::split::CascadeQuery;
 
 /// Registers: one per error count `0..=k`; [`Bitap::new`] rejects more. Room
@@ -116,6 +117,8 @@ impl Bitap {
         }
     }
 
+    /// Measured and rejected: registers of its own, which `hit` cannot reach
+    /// and the compiler may keep out of memory (2%, within the noise).
     fn scan<const K: usize>(
         &self,
         hay: &[u8],
@@ -220,19 +223,17 @@ impl Bitap {
     }
 }
 
-/// Re-exported: the trigram floor is a property of the index; see
-/// [`crate::search::prefilter`].
-pub use super::prefilter::TRIGRAM_FLOOR;
-
 /// Split `term` into `k + 1` consecutive chunks of at least [`TRIGRAM_FLOOR`]
-/// characters each, for the fuzzy full-text pass's candidate prefilter.
-/// `None` when the term is too short to divide that way.
+/// characters each, the candidate prefilter of both fuzzy passes (names and
+/// paths, and full text). `None` when the term is too short to divide that
+/// way.
 ///
 /// Sound because the chunks partition the term: `k` edits touch at most `k`
 /// of the `k + 1` chunks, so one survives verbatim and "any chunk present" is
-/// a superset of what the pass accepts. Overlap or gaps would break that
-/// silently. The floor exists because a sub-trigram chunk matches no token;
-/// the split is by characters, not bytes, so no chunk breaks a UTF-8 sequence.
+/// a superset of what either pass accepts. Overlap or gaps would break that
+/// silently. The floor is the full-text index's, where a shorter chunk
+/// matches no token; the split is by characters, not bytes, so no chunk
+/// breaks a UTF-8 sequence.
 pub fn pigeonhole_chunks(term: &str, k: usize) -> Option<Vec<&str>> {
     let chunks = k + 1;
     let total = term.chars().count();

@@ -1,10 +1,9 @@
-//! The extraction sandbox. A binary that calls [`enable_sandbox`] parses
+//! The extraction sandbox. A binary that calls [`run_child_or_enable`] parses
 //! every file of a sandboxed format in a child process of its own, under CPU
-//! and memory limits; [`sandbox_child_main`] is the child's side, and the
-//! [`super::Registry`] decides which formats go there. They are the ones
-//! parsed mostly by third-party code that can recurse or allocate without
-//! bound on crafted input, and a stack overflow or a failed allocation aborts
-//! the process past `catch_unwind`:
+//! and memory limits. The sandboxed formats (`Format::sandboxed` in the
+//! parent module) are the ones parsed mostly by third-party code that can
+//! recurse or allocate without bound on crafted input, and a stack overflow
+//! or a failed allocation aborts the process past `catch_unwind`:
 //! - PDF: lopdf's loader recurses without bound (an indirect `/Length`
 //!   naming a stream whose own `/Length` is indirect, thousands deep; an
 //!   object stream whose `/Length` lives inside it), so does the Type1 font
@@ -15,8 +14,13 @@
 //! - Legacy Office (doc, xls, ppt): cfb's compound-file reader, over sector
 //!   tables the file chooses.
 //!
-//! In the child, each of these fails the one file. Without `enable_sandbox`
-//! (core's tests, the examples), every format parses in-process.
+//! In the child, each of these fails the one file. A binary that enables no
+//! sandbox (core's tests, the examples) parses every format in-process.
+//!
+//! One child per file. Starting it costs about 1.5 ms of CPU, so reading an
+//! MP3's tags takes about 1.6 ms in all. A child reused for many files would
+//! save most of that, but one file's parse could then reach the next one's:
+//! considered, and declined for the isolation.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -26,16 +30,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::{ExtractError, Limits, Registry, Scratch};
+use super::{ExtractError, Limits, Scratch};
 
-/// `argv[1]` of a sandbox child:
-/// `<exe> --qs-extract-child <mime> <read limit> <text limit> <path>`.
-pub const SANDBOX_FLAG: &str = "--qs-extract-child";
+/// `argv[1]` of a sandbox child: `<exe> --qs-extract-child <parent's pid>
+/// <mime> <read limit> <text limit> <path>`.
+const SANDBOX_FLAG: &str = "--qs-extract-child";
 
 /// The child's exit status for a file that failed to parse; its stdout
-/// carries the reason. 0 carries the text; any other status, a signal
-/// included, reads as a crash, or after a stop's kill as cancelled.
+/// carries the reason. 0 carries the text; any status but these and
+/// [`EXIT_UNLIMITED`], a signal included, reads as a crash, or after a stop's
+/// kill as cancelled.
 const EXIT_FAILED: i32 = 2;
+
+/// The child's exit status when it could not limit itself, and so read nothing.
+const EXIT_UNLIMITED: i32 = 3;
 
 /// CPU time one child may spend. PDF's work budget ends rendering within a
 /// few seconds; the rest is for loading, which nothing else bounds. Tags and
@@ -57,9 +65,32 @@ const OUTPUT_SLACK: usize = 64 * 1024;
 /// The binary run as the sandbox child, once [`enable_sandbox`] names it.
 static SANDBOX: OnceLock<PathBuf> = OnceLock::new();
 
+/// The first statement of every binary's `main`. In a sandbox child it parses
+/// the one file and exits: the child's stdout is its parent's pipe, so
+/// nothing may print, redirect stdio or parse the arguments before it.
+/// Otherwise it enables the sandbox, with this binary as the child.
+pub fn run_child_or_enable() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == SANDBOX_FLAG) {
+        std::process::exit(child_main(args));
+    }
+    // /proc/self/exe names this image even once an upgrade has replaced the
+    // file on disk. In an AppImage that is the binary inside the mounted
+    // image, and deliberately not $APPIMAGE (`platform::launched_exe`):
+    // running the .AppImage would mount the image again for every file. The
+    // mount lasts as long as this process, which no child outlives.
+    #[cfg(target_os = "linux")]
+    enable_sandbox(PathBuf::from("/proc/self/exe"));
+    #[cfg(not(target_os = "linux"))]
+    if let Ok(exe) = std::env::current_exe() {
+        enable_sandbox(exe);
+    }
+}
+
 /// Parse every file of a sandboxed format in a child process of `exe` from
-/// now on. `exe` must hand an `argv[1]` of [`SANDBOX_FLAG`] to
-/// [`sandbox_child_main`] before doing anything else. The first call wins.
+/// now on: a binary whose `main` starts with [`run_child_or_enable`], which
+/// calls this. The first call wins. Public for the tests and probes that
+/// name another binary than their own.
 pub fn enable_sandbox(exe: PathBuf) {
     let _ = SANDBOX.set(exe);
 }
@@ -135,20 +166,25 @@ impl Drop for Running {
     }
 }
 
-/// The sandbox child's `main`; `args` follow [`SANDBOX_FLAG`]: the MIME, the
-/// read limit, the text limit, then the path. Runs the registry's extractor
-/// for that MIME in-process ([`Registry::extract_in_process`]), writes the
-/// text to stdout and returns 0, or writes the reason and returns
-/// [`EXIT_FAILED`]. Parses on a [`crate::platform::spawn_worker`] thread, the
-/// stack the indexer parses on in-process, so the recursion bounds tested
-/// there hold here.
-pub fn sandbox_child_main(mut args: impl Iterator<Item = OsString>) -> i32 {
-    // Nothing before the parent has applied its limits: on Windows the
-    // child exists before it can be put in its job, and the parent closes
-    // this handle once it is (`platform::spawn_limited`). On Unix the limits
-    // are in force before this image runs at all, and stdin is closed.
+/// The sandbox child's `main`; `args` follow [`SANDBOX_FLAG`]: the parent's
+/// pid, the MIME, the read limit, the text limit, then the path. Runs
+/// [`super::extract_in_process`], writes the text to stdout and returns 0,
+/// or writes the reason and returns [`EXIT_FAILED`]. Parses on a
+/// [`crate::platform::spawn_worker`] thread, the stack the indexer parses on
+/// in-process, so the recursion bounds tested there hold here.
+fn child_main(mut args: impl Iterator<Item = OsString>) -> i32 {
+    // No input before the limits are in force. On Windows the child exists
+    // before it can be put in its job, and the parent closes this handle once
+    // it is (`platform::spawn_limited`); on Unix the child limits itself, and
+    // stdin is closed.
     #[cfg(windows)]
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    let Some(parent) = args.next().and_then(|p| p.to_str()?.parse().ok()) else {
+        return 1;
+    };
+    if crate::platform::limit_self(CHILD_CPU, CHILD_MEMORY, parent).is_err() {
+        return EXIT_UNLIMITED;
+    }
     let Some(mime) = args.next().and_then(|m| m.into_string().ok()) else {
         return 1;
     };
@@ -161,17 +197,14 @@ pub fn sandbox_child_main(mut args: impl Iterator<Item = OsString>) -> i32 {
     };
     let path = PathBuf::from(path);
     let parsed = crate::platform::spawn_worker("qs-extract-child", move || {
-        let mut out = String::new();
         let mut scratch = Scratch::with_limits(Limits::new(read, text), KillMark::now());
-        Registry::default_set()
-            .extract_in_process(&path, &mime, &mut out, &mut scratch)
-            .map(|claimed| claimed.then_some(out))
+        super::extract_in_process(&path, &mime, &mut scratch)
     })
     .join();
     let (code, output) = match parsed {
         Ok(Ok(Some(text))) => (0, text),
         Ok(Err(reason)) => (EXIT_FAILED, reason),
-        // A MIME no extractor claims is a caller's mistake, as bad arguments are.
+        // A MIME no format claims is a caller's mistake, as bad arguments are.
         Ok(Ok(None)) | Err(_) => return 1,
     };
     let mut stdout = std::io::stdout().lock();
@@ -184,11 +217,11 @@ pub fn sandbox_child_main(mut args: impl Iterator<Item = OsString>) -> i32 {
     }
 }
 
-/// [`Registry::extract_in_process`] for `mime` in a sandbox child of `exe`,
+/// [`super::extract_in_process`] for `mime` in a sandbox child of `exe`,
 /// under `limits`. A child that a kill since `kills` cut short gives
 /// [`super::CANCELLED`], not a crash, and so does a child that could not be
-/// spawned or reaped (descriptors, processes or memory ran out): neither is
-/// a verdict on the file, which stays pending.
+/// spawned, limited or reaped (descriptors, processes or memory ran out):
+/// neither is a verdict on the file, which stays pending.
 pub(super) fn extract_in_child(
     exe: &Path,
     path: &Path,
@@ -199,6 +232,7 @@ pub(super) fn extract_in_child(
     let mut command = Command::new(exe);
     command
         .arg(SANDBOX_FLAG)
+        .arg(std::process::id().to_string())
         .arg(mime)
         .arg(limits.read.to_string())
         .arg(limits.text.to_string())
@@ -223,6 +257,11 @@ pub(super) fn extract_in_child(
     match status.code() {
         Some(0) => Ok(output),
         Some(EXIT_FAILED) => Err(output),
+        Some(EXIT_UNLIMITED) => Err(not_run(
+            "limit",
+            path,
+            std::io::Error::other(status.to_string()),
+        )),
         // A signal, or on Windows the termination `Child::kill` exits with.
         _ if kills.passed() => Err(super::CANCELLED.to_string()),
         _ => Err(format!(

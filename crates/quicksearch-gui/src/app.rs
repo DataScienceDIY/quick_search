@@ -9,8 +9,7 @@ use quicksearch_core::config::{diff_actions, nested_roots, Config, SecurityConfi
 use quicksearch_core::coordinator::{IndexMode, IndexerState, ReconcileState, WatcherStatus};
 use quicksearch_core::db;
 use quicksearch_core::indexing::{
-    overall_progress, ConfigChange, IndexingStatus, MaintenanceStep, PrepStep, RootPhase,
-    RootProgress,
+    overall_progress, IndexingStatus, MaintenanceStep, PrepStep, RootPhase, RootProgress,
 };
 use quicksearch_core::platform::{IndexLock, LockError};
 use quicksearch_core::search::SearchOptions;
@@ -21,7 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::backend::Backend;
 use crate::color::{palette, Palette};
 use crate::duplicates_tab::{DupState, DuplicatesTab};
-use crate::format::{fmt_interval, group_thousands};
+use crate::format::{fmt_interval, group_thousands, held_by};
 use crate::keychain;
 use crate::logs_tab::LogsTab;
 use crate::manage_tab::{IndexCommand, ManageActions, ManageTab};
@@ -62,13 +61,6 @@ enum UnsavedSource {
     Settings,
 }
 
-fn dirty_editor(from: Tab, manage_dirty: bool, settings_dirty: bool) -> Option<UnsavedSource> {
-    match tab_editor(from)? {
-        UnsavedSource::Manage => manage_dirty.then_some(UnsavedSource::Manage),
-        UnsavedSource::Settings => settings_dirty.then_some(UnsavedSource::Settings),
-    }
-}
-
 /// A tab switch asks only about the tab being left; Quit asks Settings
 /// before Manage, one prompt at a time, since each draft is a full `Config`
 /// snapshot and applying both at once would revert the first.
@@ -78,36 +70,15 @@ fn guard_source(
     manage_dirty: bool,
     settings_dirty: bool,
 ) -> Option<UnsavedSource> {
+    let dirty = |source: &UnsavedSource| match source {
+        UnsavedSource::Manage => manage_dirty,
+        UnsavedSource::Settings => settings_dirty,
+    };
     match intent {
-        NavIntent::SwitchTab(_) => dirty_editor(from, manage_dirty, settings_dirty),
-        NavIntent::Quit if settings_dirty => Some(UnsavedSource::Settings),
-        NavIntent::Quit if manage_dirty => Some(UnsavedSource::Manage),
-        NavIntent::Quit => None,
-    }
-}
-
-/// How a tab request goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TabRoute {
-    /// Dropped: the tab and the navigation on hold stay as they are.
-    Drop,
-    /// Put on hold for the guard's prompt.
-    Hold,
-    /// Switched to at once.
-    Switch,
-}
-
-/// How a tab request goes: dropped while a navigation is `held`, which wins,
-/// so a second request neither replaces the answer the guard is waiting for
-/// nor switches past it; otherwise held when `guarded` says a dirty draft
-/// must answer first, and switched to when not.
-fn route_tab_request(held: bool, guarded: impl FnOnce() -> bool) -> TabRoute {
-    if held {
-        TabRoute::Drop
-    } else if guarded() {
-        TabRoute::Hold
-    } else {
-        TabRoute::Switch
+        NavIntent::SwitchTab(_) => tab_editor(from).filter(dirty),
+        NavIntent::Quit => [UnsavedSource::Settings, UnsavedSource::Manage]
+            .into_iter()
+            .find(dirty),
     }
 }
 
@@ -153,7 +124,7 @@ pub struct QuickSearchApp {
     dups: DuplicatesTab,
     logs: LogsTab,
     settings: SettingsTab,
-    rebuild_prompt: Option<Vec<ConfigChange>>,
+    rebuild_prompt: Option<Vec<db::ConfigChange>>,
     /// The first-start tour; only ever `Some` for a config this version created.
     tutorial: Option<crate::tutorial::Tutorial>,
     clear_prompt: bool,
@@ -303,8 +274,7 @@ impl QuickSearchApp {
 
     fn start_duplicates_scan(&mut self, ctx: &egui::Context) {
         self.dups.state = DupState::Loading;
-        let cfg = self.cfg.clone();
-        self.backend.start_duplicates(&cfg, ctx.clone());
+        self.backend.start_duplicates(&self.cfg, ctx.clone());
     }
 
     /// Drops a duplicate listing the index has moved out from under (a finished
@@ -410,14 +380,12 @@ impl QuickSearchApp {
         self.backend.coordinator.apply_config(new.clone());
         if actions.requires_rebuild {
             if self.backend.coordinator.state().mode == IndexMode::Auto {
-                self.backend.rebuild_index();
+                self.backend.coordinator.rebuild_index();
             } else {
                 let changes = self
                     .backend
                     .coordinator
                     .check_config_validation(&new)
-                    .ok()
-                    .flatten()
                     .unwrap_or_default();
                 self.rebuild_prompt = Some(changes);
             }
@@ -474,19 +442,19 @@ impl QuickSearchApp {
     }
 
     /// Every tab request goes through here, a click or one from code (the
-    /// tour, the search shortcut), so a dirty draft always gets its say. A
-    /// navigation already on hold wins ([`route_tab_request`]).
+    /// tour, the search shortcut), so a dirty draft always gets its say.
     pub(crate) fn request_tab(&mut self, ctx: &egui::Context, to: Tab) {
+        // A navigation already on hold wins: a second request neither replaces
+        // the answer the guard is waiting for nor switches past it.
+        if self.pending_nav.is_some() {
+            return;
+        }
         let intent = NavIntent::SwitchTab(to);
-        let route = route_tab_request(self.pending_nav.is_some(), || {
-            let manage_dirty = self.manage.is_dirty();
-            let settings_dirty = self.settings.is_dirty(&self.cfg);
-            guard_source(intent, self.tab, manage_dirty, settings_dirty).is_some()
-        });
-        match route {
-            TabRoute::Drop => {}
-            TabRoute::Hold => self.pending_nav = Some(intent),
-            TabRoute::Switch => self.switch_tab(ctx, to),
+        let dirty = (self.manage.is_dirty(), self.settings.is_dirty(&self.cfg));
+        if guard_source(intent, self.tab, dirty.0, dirty.1).is_some() {
+            self.pending_nav = Some(intent);
+        } else {
+            self.switch_tab(ctx, to);
         }
     }
 
@@ -547,7 +515,7 @@ impl QuickSearchApp {
                 self.search.apply_live(update);
             }
         }
-        self.backend.reindex_live_paths(touched);
+        self.backend.coordinator.update_paths(touched);
         // Duplicates worker.
         if let Some(job) = &self.backend.dup_job {
             use std::sync::mpsc::TryRecvError;
@@ -644,9 +612,8 @@ impl QuickSearchApp {
             self.save_cfg();
         }
         if let Some(paths) = actions.verify {
-            let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-            self.backend
-                .start_verify(paths.clone(), &self.cfg, ctx.clone());
+            let paths = verify::verifiable(paths, &self.cfg);
+            self.backend.start_verify(paths.clone(), ctx.clone());
             self.verify = Some(VerifyModal::new(paths));
         }
     }
@@ -739,13 +706,6 @@ pub(crate) fn pin_live_fields(new: &mut Config, live: &Config) {
     new.ui.watch_cap_warned_roots = live.ui.watch_cap_warned_roots.clone();
     new.ui.tutorial_seen = live.ui.tutorial_seen;
     new.duplicates = live.duplicates.clone();
-}
-
-/// " (process N)" when the holder's pid is known, for the already-running
-/// messages.
-pub(crate) fn held_by(pid: Option<u32>) -> String {
-    pid.map(|pid| format!(" (process {})", pid))
-        .unwrap_or_default()
 }
 
 /// Moves the index lock to `to`. `move_to` takes the new lock before

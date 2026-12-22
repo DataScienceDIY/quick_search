@@ -29,7 +29,7 @@ its own from the spec (`tests/corpus/odf.rs`, `tests/corpus/ooxml.rs`,
 reader's author from the same reading of the spec. LibreOffice's are a real
 producer's: ODF packages with their styles, settings and thumbnails, a
 `.pptx` with its master, layouts, theme and relationships, and an `.rtf`
-with font, colour and style tables and each non-ASCII character as a `\uN`
+with font, color and style tables and each non-ASCII character as a `\uN`
 escape followed by a `\'hh` fallback the reader must skip.
 
 The unit tests in `src/extract/ole_tests.rs` are the complement, not a

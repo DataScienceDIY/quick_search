@@ -1,8 +1,8 @@
 //! Batched DB writes: the insert/update paths every walk funnels into,
-//! stale-row cleanup, and the extraction cursor/scope bookkeeping.
+//! stale-row cleanup, and the content pass's scope and writes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rusqlite::Connection;
 
@@ -10,31 +10,70 @@ use super::*;
 use crate::config::Config;
 use crate::db::repo;
 
-/// Write one batch of prepared records in one transaction through
-/// `write_row`, storing any inline text on the row, which both row writers
-/// leave pending. `enc` is the run's one encoder (see [`store_extracted`]).
+/// Write one batch of already-prepared records in one transaction, no
+/// filesystem I/O: `action` is `Update` for files whose content changed and
+/// `Insert` for new ones. Inline text is stored on the row, which both row
+/// writers leave pending whenever there is any. `enc` is the run's one
+/// encoder (see [`store_extracted`]).
 ///
 /// Writing an inline row as done outright would save the claim's `UPDATE`,
 /// but it would be a second way out of pending beside
 /// [`repo::complete_pending`], for 0.5–1.1 µs a row: about 0.1% of a cold
 /// run's CPU, below `memprobe`'s noise. Measured and rejected.
-fn write_prepared_records(
-    conn_mutex: &Arc<Mutex<Connection>>,
+pub fn process_batch(
+    conn: &Connection,
+    action: FileIndexAction,
     records: &[OwnedNewFile],
     stop_flag: &Arc<AtomicBool>,
     enc: &mut repo::DocEncoder,
-    write_row: impl Fn(&rusqlite::Transaction<'_>, &OwnedNewFile) -> Result<Option<i64>, String>,
 ) -> Result<(), String> {
-    let conn = crate::lock_ok(conn_mutex);
+    if records.is_empty() {
+        return Ok(());
+    }
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("Failed to begin transaction: {}", e))?;
 
-    for rec in records {
+    let mut ordered: Vec<&OwnedNewFile> = records.iter().collect();
+    if action == FileIndexAction::Update {
+        // Changed files arrive interleaved from the walk's workers, and FTS5
+        // flushes its pending index at each write whose rowid is below the
+        // last one's. A failed lookup only loses its place: the update itself
+        // reports it. Measured with the run's delete-merging held off, too
+        // (`RunCx::tombstones_held`): `indexprobe touch` then `warm`, a quarter
+        // of 20k source files changed, 3.9 → 2.5 s of CPU, 239 → 186 MiB written.
+        ordered.sort_by_cached_key(|rec| {
+            let stored = repo::id_and_state_for_path(&tx, rec.path());
+            stored.ok().flatten().map_or(i64::MAX, |(id, _)| id)
+        });
+    }
+    for rec in ordered {
         if stop_flag.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let id = write_row(&tx, rec)?;
+        let file = rec.as_new_file();
+        let mut id = None;
+        if action == FileIndexAction::Update {
+            id = repo::update_file_basic(&tx, &file).map_err(|e| {
+                format!(
+                    "Failed to update file record + clear stale content for {}: {}",
+                    rec.path(),
+                    e
+                )
+            })?;
+            // No row matched: dropping the update would leave the mtime stale
+            // and the file re-hashed on every run forever.
+            if id.is_none() {
+                crate::log_warn!(
+                    "no indexed row matched {} during update; inserting instead",
+                    rec.path()
+                );
+            }
+        }
+        if id.is_none() {
+            id = repo::insert_file(&tx, &file)
+                .map_err(|e| format!("Failed to insert file record: {}", e))?;
+        }
         if let (Some(id), Some(text)) = (id, rec.inline_text.as_deref()) {
             match enc.body(text) {
                 Ok(zstd) => {
@@ -49,66 +88,6 @@ fn write_prepared_records(
         .map_err(|e| format!("Failed to commit transaction: {}", e))
 }
 
-/// Write one batch of already-prepared records for files whose content
-/// changed. No filesystem I/O; records carrying inline text are stored
-/// complete here, the rest stay pending.
-pub fn process_batch_updates(
-    conn_mutex: &Arc<Mutex<Connection>>,
-    files_to_update: &[OwnedNewFile],
-    stop_flag: &Arc<AtomicBool>,
-    enc: &mut repo::DocEncoder,
-) -> Result<(), String> {
-    if files_to_update.is_empty() {
-        return Ok(());
-    }
-
-    // The row leaves this closure pending whenever it carries inline text:
-    // `update_file_basic` cleared a DONE row's content and reset its state
-    // in this same transaction, and the insert fallback created it pending.
-    write_prepared_records(conn_mutex, files_to_update, stop_flag, enc, |tx, rec| {
-        let updated = repo::update_file_basic(tx, &rec.as_new_file()).map_err(|e| {
-            format!(
-                "Failed to update file record + clear stale content for {}: {}",
-                rec.path(),
-                e
-            )
-        })?;
-
-        // No row matched: dropping the update would leave the mtime stale
-        // and the file re-hashed on every run forever.
-        match updated {
-            None => {
-                crate::log_warn!(
-                    "no indexed row matched {} during update; inserting instead",
-                    rec.path()
-                );
-                repo::insert_file(tx, &rec.as_new_file())
-                    .map_err(|e| format!("Failed to insert file record: {}", e))
-            }
-            some => Ok(some),
-        }
-    })
-}
-
-/// Write one batch of already-prepared records for newly discovered files.
-pub fn process_batch_inserts(
-    conn_mutex: &Arc<Mutex<Connection>>,
-    files_to_insert: &[OwnedNewFile],
-    stop_flag: &Arc<AtomicBool>,
-    enc: &mut repo::DocEncoder,
-) -> Result<(), String> {
-    if files_to_insert.is_empty() {
-        return Ok(());
-    }
-
-    // `insert_file` returned `Some` only by creating the row, pending when it
-    // needs content, so it cannot carry content from anywhere.
-    write_prepared_records(conn_mutex, files_to_insert, stop_flag, enc, |tx, rec| {
-        repo::insert_file(tx, &rec.as_new_file())
-            .map_err(|e| format!("Failed to insert file record: {}", e))
-    })
-}
-
 /// Delete the rows a completed run found no file behind; returns how many
 /// went. A chunk either commits whole or is not begun, so a stop cannot leave
 /// the index half-reconciled.
@@ -121,17 +100,15 @@ pub fn process_batch_inserts(
 /// 1,627 deleting path by path without the burst. The gain is smaller than
 /// the reconcile's because only a seventh of the doomed rows hold a posting.
 ///
-/// Each chunk resolves `(id, content_state)` inside its own transaction and
-/// hands [`repo::delete_ids`] the `STATE_DONE` subset as `with_postings`.
-/// Extraction may still be running (its writes serialize on this connection
-/// mutex), so between chunks a doomed row can flip PENDING→DONE; resolved any
-/// earlier, its posting would outlive the row.
+/// Each chunk resolves `(id, content_state)` inside the transaction that
+/// deletes the rows and hands [`repo::delete_ids`] the `STATE_DONE` subset as
+/// `with_postings`: a row missing from it would leave its posting behind.
 ///
 /// Not worth folding the lookup into the delete (`DELETE … RETURNING` per
 /// path): the lookups are 35–52 ms of 1.4–1.5 s over the 40k paths above,
 /// where the commit, FTS5 writing its tombstones, is 1.0–1.2 s.
 pub fn cleanup_stale_index_entries(
-    conn_mutex: &Arc<Mutex<Connection>>,
+    conn: &Connection,
     stale_paths: &[String],
     stop_flag: &Arc<AtomicBool>,
     config: &Config,
@@ -142,10 +119,7 @@ pub fn cleanup_stale_index_entries(
     let chunk = config.processing.batch();
     let mut deleted_count = 0usize;
 
-    {
-        let conn = crate::lock_ok(conn_mutex);
-        fts_begin_tombstone_burst(&conn);
-    }
+    fts_begin_tombstone_burst(conn);
 
     let mut ids: Vec<i64> = Vec::new();
     let mut with_postings: Vec<i64> = Vec::new();
@@ -153,7 +127,6 @@ pub fn cleanup_stale_index_entries(
         if stop_flag.load(Ordering::Relaxed) {
             return Ok(deleted_count);
         }
-        let conn = crate::lock_ok(conn_mutex);
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| format!("Failed to begin stale cleanup transaction: {}", e))?;
@@ -175,8 +148,7 @@ pub fn cleanup_stale_index_entries(
     }
 
     if !stop_flag.load(Ordering::Relaxed) {
-        let conn = crate::lock_ok(conn_mutex);
-        fts_end_tombstone_burst(&conn);
+        fts_end_tombstone_burst(conn);
     }
 
     Ok(deleted_count)
@@ -209,24 +181,6 @@ impl RootRange {
         RootRange {
             lo: format!("{}{}", base, SEP),
             hi: format!("{}{}", base, next),
-        }
-    }
-}
-
-/// Keyset cursor over a [`RootRange`]'s rows in `files.id` order: the content
-/// pass pages through pending rows after `last_id`.
-#[derive(Debug, Clone)]
-pub struct ExtractCursor {
-    pub range: RootRange,
-    pub last_id: i64,
-}
-
-impl ExtractCursor {
-    /// Cursor at the start of everything under `root`.
-    pub fn for_root(root: &str) -> ExtractCursor {
-        ExtractCursor {
-            range: RootRange::for_root(root),
-            last_id: 0,
         }
     }
 }
@@ -303,25 +257,22 @@ pub struct Stored {
     pub failed: Vec<usize>,
 }
 
-/// Write already-extracted rows, all that runs with the connection held,
-/// until `deadline`, in one transaction. FTS5 tokenization happens here: the
-/// writer thread's dominant cost. A turn overruns the deadline by at most one
-/// document; at least one row is always consumed unless the run is stopped,
-/// so a caller looping on this cannot spin. A write error rolls back the
-/// turn and is returned; its rows stay pending. A row whose text fails to
-/// compress is logged and consumed unwritten; it stays pending for the next
-/// run.
+/// Write already-extracted rows until `deadline`, in one transaction. FTS5
+/// tokenization happens here: the writer thread's dominant cost. A turn
+/// overruns the deadline by at most one document; at least one row is always
+/// consumed unless the run is stopped, so a caller looping on this cannot
+/// spin. A write error rolls back the turn and is returned; its rows stay
+/// pending. A row whose text fails to compress is logged and consumed
+/// unwritten; it stays pending for the next run.
 ///
 /// `enc` is the run's one encoder, compressing each body as its row is
 /// written: a zstd context per call is wasted CPU (`benches/index.rs`,
-/// `zstd_encode`), and nothing else takes the connection during a run but
-/// `stop_indexing`'s checkpoint, so compressing outside the lock bought
-/// nothing. Measured against compressing each 32-row chunk into an arena
-/// first and committing per chunk (`memprobe cold`): bytes written 855 → 825
-/// MiB on the cargo registry (41k files) and 2.88 → 2.81 GB on `/usr` (373k),
-/// peak RSS 180–200 → 174–176 MiB, CPU within noise.
+/// `zstd_encode`). Measured and rejected: compressing each 32-row chunk into
+/// an arena first (more bytes written and a higher peak, for the same CPU),
+/// and compressing on the workers that extract the text (3–4% off the
+/// writer's CPU, 12% on tiny files, for more CPU and memory in all).
 pub fn store_extracted(
-    conn_mutex: &Arc<Mutex<Connection>>,
+    conn: &Connection,
     rows: &[crate::content::ExtractedRow],
     stop_flag: &Arc<AtomicBool>,
     deadline: std::time::Instant,
@@ -331,7 +282,6 @@ pub fn store_extracted(
     if stop_flag.load(Ordering::Relaxed) {
         return Ok(done);
     }
-    let conn = crate::lock_ok(conn_mutex);
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("Failed to begin transaction: {}", e))?;
@@ -372,11 +322,10 @@ pub fn store_extracted(
 /// connection: the extraction scope as a run sees it.
 #[cfg(test)]
 pub(crate) fn extract_scope_prepare(
-    conn_mutex: &Arc<Mutex<Connection>>,
+    conn: &Connection,
     range: &RootRange,
     config: &Config,
 ) -> Result<ExtractScope, String> {
-    let conn = crate::lock_ok(conn_mutex);
-    mark_oversize_pending_na(&conn, range, config)?;
-    count_extract_scope(&conn, range, config)
+    mark_oversize_pending_na(conn, range, config)?;
+    count_extract_scope(conn, range, config)
 }

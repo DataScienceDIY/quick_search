@@ -11,16 +11,16 @@ use quicksearch_core::security::{derive_key, salt_from_hex};
 use quicksearch_core::testutil::Scratch;
 
 mod common;
+use common::fts_count;
 
-/// Index `root` and wait for the marker through the keyed open. The marker is
-/// not cleared: each rebuild starts from a fresh file.
+/// Index `root` and wait for the marker. The marker is not cleared: each
+/// rebuild starts from a fresh file.
 fn index_once(root: &Path, db_path: &Path, config: &Config) {
     common::IndexOnce {
         db: db_path,
         roots: vec![root.to_string_lossy().into_owned()],
         config,
         fresh_marker: false,
-        encrypted: true,
     }
     .run()
 }
@@ -28,11 +28,6 @@ fn index_once(root: &Path, db_path: &Path, config: &Config) {
 fn header(db_path: &Path) -> [u8; 16] {
     let bytes = std::fs::read(db_path).unwrap();
     bytes[..16].try_into().unwrap()
-}
-
-fn match_count(db_path: &Path, term: &str) -> i64 {
-    let conn = db::open_existing(&db_path.to_string_lossy(), false).unwrap();
-    quicksearch_core::testutil::fts_count(&conn, term)
 }
 
 #[test]
@@ -56,7 +51,7 @@ fn encrypted_index_lifecycle() {
         b"SQLite format 3\0",
         "protected index must not carry the plaintext SQLite header"
     );
-    assert_eq!(match_count(&db_path, "zebrapayload"), 1);
+    assert_eq!(fts_count(&db_path, "zebrapayload"), 1);
 
     // Raw bytes must not leak the indexed content anywhere in the file.
     let raw = std::fs::read(&db_path).unwrap();
@@ -98,7 +93,7 @@ fn encrypted_index_lifecycle() {
             "the vacuum's replacement file must still be encrypted"
         );
         assert_eq!(
-            match_count(&db_path, "zebrapayload"),
+            fts_count(&db_path, "zebrapayload"),
             1,
             "and still searchable under the same key"
         );
@@ -150,7 +145,7 @@ fn encrypted_index_lifecycle() {
 
         index_once(&root, &db_path, &config);
         assert_ne!(&header(&db_path), b"SQLite format 3\0");
-        assert_eq!(match_count(&db_path, "zebrapayload"), 1);
+        assert_eq!(fts_count(&db_path, "zebrapayload"), 1);
 
         // Hand the next section the unkeyed state it expects.
         db::set_process_key(None);
@@ -164,7 +159,7 @@ fn encrypted_index_lifecycle() {
     assert!(!db_path.exists());
     index_once(&root, &db_path, &config);
     assert_eq!(&header(&db_path), b"SQLite format 3\0");
-    assert_eq!(match_count(&db_path, "zebrapayload"), 1);
+    assert_eq!(fts_count(&db_path, "zebrapayload"), 1);
 
     // The old key no longer opens it, with the precise "not encrypted"
     // diagnosis (the crash-between-config-save-and-rebuild scenario).

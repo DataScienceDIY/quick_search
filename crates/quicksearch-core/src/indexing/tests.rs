@@ -1,11 +1,9 @@
 use super::pipeline::RootPipeline;
 use super::*;
-use crate::extract::Registry;
-use crate::file_handling::{
-    normalize_root_string, path_to_db_string, split_db_path, ExtractCursor,
-};
+use crate::file_handling::{normalize_root_string, path_to_db_string, split_db_path, RootRange};
 use crate::testutil::scratch_dir_canonical as tmp_dir;
 use crate::walk::walk_indexable_files;
+use rusqlite::Connection;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -87,19 +85,17 @@ fn idle_pipeline(
 ) -> RootPipeline {
     let root = dir.to_string_lossy().into_owned();
     let walk = walk_indexable_files(
-        std::slice::from_ref(&root),
+        &root,
         false,
         crate::config::IgnoreSet::compile(&[]).unwrap(),
         walk_db,
         Config::default(),
-        Arc::new(Registry::default_set()),
         stop.clone(),
         workers,
     );
     let content = crate::content::extract_content(
         db_path,
-        &ExtractCursor::for_root(&dir.join("nothing").to_string_lossy()),
-        Arc::new(Registry::default_set()),
+        RootRange::for_root(&dir.join("nothing").to_string_lossy()),
         Config::default(),
         stop.clone(),
         content_workers,
@@ -116,6 +112,7 @@ fn idle_pipeline(
         phase_started: Instant::now(),
         content: Some(content),
         ready: Vec::new(),
+        held_since: None,
         written: 0,
         with_text: 0,
         failures: super::pipeline::Failures::default(),
@@ -144,6 +141,30 @@ fn worker_counts_follow_the_phase() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A short batch waits for company, once and not for long.
+#[test]
+fn a_short_batch_waits_unless_the_pass_is_over() {
+    use super::pipeline::wait_for_more;
+    let slice = Duration::from_millis(100);
+    let mut since = None;
+    assert!(wait_for_more(3, false, slice, &mut since));
+    let began = since.expect("the wait has a start");
+    assert!(wait_for_more(4, false, slice, &mut since));
+    assert_eq!(since, Some(began), "one more row does not restart it");
+
+    since = Instant::now().checked_sub(Duration::from_secs(2));
+    assert!(!wait_for_more(4, false, slice, &mut since), "waited enough");
+    assert_eq!(since, None);
+    for (rows, finished, slice, why) in [
+        (64, false, slice, "a full batch"),
+        (3, true, slice, "nothing more will come"),
+        (1, false, Duration::ZERO, "a row a turn"),
+    ] {
+        assert!(!wait_for_more(rows, finished, slice, &mut since), "{why}");
+        assert_eq!(since, None, "{why}");
+    }
+}
+
 /// Pinned with a zero slice, under which every turn writes exactly one row.
 #[test]
 fn an_extracting_turn_lands_its_leftovers_one_slice_at_a_time() {
@@ -151,7 +172,6 @@ fn an_extracting_turn_lands_its_leftovers_one_slice_at_a_time() {
     use crate::content::ExtractedRow;
     use crate::db::repo::{insert_file, NewFile};
     use crate::file_handling::ContentOutcome;
-    use crate::mime::FileType;
 
     let dir = tmp_dir("slice-leftovers");
     let db_path = dir.join("index.db").to_string_lossy().into_owned();
@@ -167,16 +187,13 @@ fn an_extracting_turn_lands_its_leftovers_one_slice_at_a_time() {
             let file_id = insert_file(
                 &tx,
                 &NewFile {
-                    name: &format!("f{}.txt", i),
-                    // A stored parent always ends in a separator; without one
-                    // the row sorts below every `RootRange`.
-                    parent: &crate::file_handling::dir_to_db_parent(&tree),
                     size: 22,
-                    mtime: 1,
-                    mime: Some("text/plain"),
-                    ftype: FileType::TEXT,
-                    hash: None,
-                    needs_content: true,
+                    ..crate::testutil::text_row(
+                        // A stored parent always ends in a separator; without
+                        // one the row sorts below every `RootRange`.
+                        &crate::file_handling::dir_to_db_parent(&tree),
+                        &format!("f{}.txt", i),
+                    )
                 },
             )
             .unwrap()
@@ -194,17 +211,16 @@ fn an_extracting_turn_lands_its_leftovers_one_slice_at_a_time() {
         }
         tx.commit().unwrap();
     }
-    let conn_mutex = Arc::new(Mutex::new(conn));
 
     let stop = Arc::new(AtomicBool::new(false));
     let config = Config::default();
-    // The pass reports `Finished` on its own, and the turn has to keep going
+    // The pass reports its end on its own, and the turn has to keep going
     // past that until `ready` is empty.
     let mut p = idle_pipeline(&dir, &db_path, &db_path, 1, 1, &stop);
     p.phase = RootPhase::Extracting;
     p.ready = ready;
     let mut cx = RunCx::new(
-        conn_mutex.clone(),
+        conn,
         &config,
         &db_path,
         &stop,
@@ -244,9 +260,8 @@ fn an_extracting_turn_lands_its_leftovers_one_slice_at_a_time() {
         "five rows cannot land in {} zero-slice turns",
         turns
     );
-    let done: i64 = conn_mutex
-        .lock()
-        .unwrap()
+    let done: i64 = cx
+        .conn
         .query_row(
             "SELECT COUNT(*) FROM files WHERE content_state = 1",
             [],
@@ -291,8 +306,8 @@ fn run_indexing_with(
         db_path,
         stop,
         config,
-        &Arc::new(Mutex::new(None)),
         &db::InterruptSlot::default(),
+        false,
     )
 }
 
@@ -406,7 +421,6 @@ fn a_walk_reader_failure_deletes_nothing() {
     let config = run_config(&tree, &db_path);
     let walk_db = not_an_index.to_string_lossy();
     let mut p = idle_pipeline(&tree, &walk_db, &db_path, 2, 1, &stop);
-    let conn = Arc::new(Mutex::new(conn));
     let status = Arc::new(Mutex::new(IndexingStatus::Idle));
     let mut cx = RunCx::new(conn, &config, &db_path, &stop, status).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -474,8 +488,7 @@ fn a_completed_run_records_what_each_root_holds() {
 }
 
 /// A root's content summary counts what got text apart from what failed, and
-/// says why files failed, one line per kind. The files a run failed are
-/// retried by the next run's content pass, which is where the summary is.
+/// says why files failed, one line per kind.
 #[test]
 fn the_content_summary_counts_failures_apart_and_says_why() {
     let dir = tmp_dir("failure-summary");
@@ -487,38 +500,36 @@ fn the_content_summary_counts_failures_apart_and_says_why() {
         std::fs::write(tree.join(name), "not a zip archive at all").unwrap();
     }
     let db_path = dir.join("index.db").to_string_lossy().into_owned();
-    let config = run_config(&tree, &db_path);
+    let mut config = run_config(&tree, &db_path);
+    // No head read, so the walk finishes no file itself and all three reach
+    // the content pass, which is where the summary is.
+    config.processing.hash_length = 0;
     let root = normalize_root_string(&tree.to_string_lossy());
-    let lines = || -> Vec<String> {
-        crate::log::snapshot()
-            .into_iter()
-            .map(|l| l.text)
-            .filter(|t| t.starts_with(&format!("{root}: ")))
-            .collect()
-    };
 
     run_with(&config, &db_path, false).unwrap();
-    let first = lines().len();
-    run_with(&config, &db_path, false).unwrap();
 
-    let second: Vec<String> = lines().split_off(first);
+    let lines: Vec<String> = crate::log::snapshot()
+        .into_iter()
+        .map(|l| l.text)
+        .filter(|t| t.starts_with(&format!("{root}: ")))
+        .collect();
     assert!(
-        second
+        lines
             .iter()
-            .any(|t| t.contains("content done") && t.contains("0 with text, 2 failed")),
-        "{second:#?}"
+            .any(|t| t.contains("content done") && t.contains("1 with text, 2 failed")),
+        "{lines:#?}"
     );
-    let kinds: Vec<&String> = second
+    let kinds: Vec<&String> = lines
         .iter()
         .filter(|t| t.contains("failed: 2 × .docx: "))
         .collect();
-    assert_eq!(kinds.len(), 1, "both failures are one kind: {second:#?}");
+    assert_eq!(kinds.len(), 1, "both failures are one kind: {lines:#?}");
     assert!(kinds[0].contains("(e.g. "), "{}", kinds[0]);
     assert!(
-        !second
+        !lines
             .iter()
             .any(|t| t.contains("more files of other kinds")),
-        "{second:#?}"
+        "{lines:#?}"
     );
 
     std::fs::remove_dir_all(&dir).ok();
@@ -629,7 +640,7 @@ fn a_stopped_run_keeps_the_recorded_counts() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Stamping the fingerprint would tell every later run the index already
+/// Recording the new settings would tell every later run the index already
 /// matches, and nothing would revisit the rows the scan had not reached.
 #[test]
 fn an_interrupted_reconcile_records_nothing() {
@@ -663,55 +674,6 @@ fn an_interrupted_reconcile_records_nothing() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The record holds the size cap, an input of every row's content decision.
-/// A digest change bumps the schema version instead, and trigram is the only
-/// tokenizer, so a `hash_algorithm` or `tokenize` row an older build left is
-/// never a reason to offer a rebuild.
-#[test]
-fn the_record_holds_the_cap_and_retired_rows_are_ignored() {
-    let dir = tmp_dir("config-record");
-    let db_path = dir.join("index.db").to_string_lossy().into_owned();
-    let conn = db::open_or_recreate(&db_path, &Default::default()).unwrap();
-    let config = Config::default();
-    let roots = vec![dir.to_string_lossy().into_owned()];
-    IndexingService::update_config(&conn, &config, &roots).unwrap();
-    let recorded = |key: &str| -> Option<String> {
-        conn.query_row(
-            "SELECT value FROM config_validation WHERE key = ?1",
-            [key],
-            |r| r.get(0),
-        )
-        .ok()
-    };
-    assert_eq!(
-        recorded("maximum_text_file_size"),
-        Some(config.processing.maximum_text_file_size.to_string())
-    );
-    assert_eq!(recorded("hash_algorithm"), None, "no longer recorded");
-    assert_eq!(recorded("tokenize"), None, "no longer recorded");
-
-    conn.execute(
-        "INSERT INTO config_validation (key, value) VALUES ('hash_algorithm', 'size+tail'), \
-         ('tokenize', 'unicode61')",
-        [],
-    )
-    .unwrap();
-    assert_eq!(
-        IndexingService::validate_config(&conn, &config, &roots).unwrap(),
-        None
-    );
-    let mut longer = config.clone();
-    longer.processing.hash_length *= 2;
-    let changes = IndexingService::validate_config(&conn, &longer, &roots)
-        .unwrap()
-        .expect("a hash_length change is reported");
-    let keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();
-    assert_eq!(keys, ["hash_length"]);
-
-    drop(conn);
-    std::fs::remove_dir_all(&dir).ok();
-}
-
 /// An index over a small tree in a fresh directory, outside the tree so the
 /// run does not index its own files. Returns the directory and the index.
 fn built_index(tag: &str) -> (std::path::PathBuf, String) {
@@ -724,10 +686,50 @@ fn built_index(tag: &str) -> (std::path::PathBuf, String) {
     (dir, db_path)
 }
 
+/// Another application's database at `database_path` survives a run and a
+/// removal byte for byte, with nothing left beside it. A `files` table, which
+/// an index has too, must not make it ours to replace.
+#[test]
+fn a_run_and_a_removal_leave_a_foreign_database_alone() {
+    let dir = tmp_dir("foreign-db");
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("a.txt"), "never indexed").unwrap();
+    let db_dir = dir.join("db");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let foreign = db_dir.join("photos.db");
+    let db_path = foreign.to_string_lossy().into_owned();
+    Connection::open(&foreign)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO files(name) VALUES('photo.raw');",
+        )
+        .unwrap();
+    let before = std::fs::read(&foreign).unwrap();
+
+    for refused in [
+        run_with(&run_config(&tree, &db_path), &db_path, false),
+        db::remove_index_files(&foreign),
+    ] {
+        let err = refused.unwrap_err();
+        assert!(
+            err.starts_with(
+                "The file is a SQLite database, but not a QuickSearch index (it holds files)."
+            ),
+            "{err}"
+        );
+    }
+    assert_eq!(std::fs::read(&foreign).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&db_dir).unwrap().count(), 1);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A run still active at the deadline keeps the file: unlinking under it
 /// would leave it writing into a deleted inode. `Optimizing` is set by hand,
-/// the state a VACUUM that outlives the stop leaves; the command thread
-/// ignores the stop it is sent, as it does for a real one.
+/// the state a VACUUM that outlives the stop leaves, which ignores the stop
+/// it is sent as a real one does.
 #[test]
 fn a_delete_while_still_active_is_refused_and_keeps_the_file() {
     let (dir, db_path) = built_index("delete-active");
@@ -744,12 +746,12 @@ fn a_delete_while_still_active_is_refused_and_keeps_the_file() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A stop sent while the service is idle (a delete sends one whatever runs)
-/// can be handled only once the next start has claimed `Preparing`. Applied
-/// to that run, it left it reading `Stopping` for good, beyond the reach of
-/// any later stop; a stop names the run it was meant for.
+/// A stop ends the run under way and no other: one sent while idle (a delete
+/// sends one whatever runs) does nothing, and the flag a stopped run leaves
+/// set is down before `start_indexing` returns. Cleared any later, on the
+/// run's own thread, it could take a stop meant for this run with it.
 #[test]
-fn a_stop_sent_while_idle_does_not_stop_the_next_run() {
+fn a_stop_does_not_reach_the_next_run() {
     let dir = tmp_dir("stale-stop");
     let tree = dir.join("tree");
     std::fs::create_dir_all(&tree).unwrap();
@@ -757,12 +759,14 @@ fn a_stop_sent_while_idle_does_not_stop_the_next_run() {
     let db_path = dir.join("index.db").to_string_lossy().into_owned();
     let config = run_config(&tree, &db_path);
     let service = IndexingService::new();
-    let stale = service.stop_command();
+    service.request_stop();
+    assert!(matches!(service.get_status(), IndexingStatus::Idle));
+    service.stop_flag.store(true, Ordering::Relaxed);
+    let roots = config.paths.indexing_paths.clone();
     service
-        .start_indexing(config.paths.indexing_paths.clone(), db_path.clone(), config)
+        .start_indexing(roots, db_path.clone(), config, false)
         .unwrap();
-    // Queued behind the start: handled once the run is under way.
-    service.command_tx.send(stale).unwrap();
+    assert!(!service.stop_flag.load(Ordering::Relaxed));
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while service.is_active() && Instant::now() < deadline {
@@ -785,26 +789,20 @@ fn claimed(service: &IndexingService) {
     });
 }
 
-/// A run that panics ends in `Error` and releases its connection, as any
-/// failed run: unwound past, it left the status in flight for good, refusing
-/// every later start. Here the panic lands after a stop took the status, and
-/// a report from outside is refused until the run has ended.
+/// A run that panics ends in `Error`, as any failed run: unwound past, it
+/// left the status in flight for good, refusing every later start. Here the
+/// panic lands after a stop took the status, and a report from outside is
+/// refused until the run has ended.
 #[test]
 fn a_panicking_run_reports_an_error_not_a_wedge() {
     let service = IndexingService::new();
     claimed(&service);
     IndexingService::run_contained(
         &service.status,
-        &service.db_connection,
         || {
-            let conn = Connection::open_in_memory().unwrap();
-            *crate::lock_ok(&service.db_connection) = Some(Arc::new(Mutex::new(conn)));
             service.request_stop();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !matches!(service.get_status(), IndexingStatus::Stopping) {
-                assert!(Instant::now() < deadline, "the stop never landed");
-                thread::sleep(Duration::from_millis(5));
-            }
+            assert!(matches!(service.get_status(), IndexingStatus::Stopping));
+            assert!(service.stop_flag.load(Ordering::Relaxed));
             assert!(
                 !service.report_error("outside".into()),
                 "the run holds the status"
@@ -817,7 +815,6 @@ fn a_panicking_run_reports_an_error_not_a_wedge() {
         IndexingStatus::Error(e) => assert_eq!(e, "indexing stopped unexpectedly: boom"),
         other => panic!("{other:?}"),
     }
-    assert!(crate::lock_ok(&service.db_connection).is_none());
     assert!(!service.is_active());
     assert!(
         service.report_error("later".into()),
@@ -834,7 +831,6 @@ fn a_panicking_optimize_still_ends_idle() {
     let mut seen = None;
     IndexingService::run_contained(
         &service.status,
-        &service.db_connection,
         || Ok(()),
         || {
             seen = Some(service.get_status());
@@ -855,7 +851,6 @@ fn a_failed_run_ends_in_its_error() {
     claimed(&service);
     IndexingService::run_contained(
         &service.status,
-        &service.db_connection,
         || Err("disk full".into()),
         || unreachable!("a failed run is not optimized"),
     );
@@ -867,24 +862,25 @@ fn a_failed_run_ends_in_its_error() {
 
 /// `Optimizing` is a run in flight: its thread still holds the database
 /// and writes `Idle` once done, which a run started meanwhile would read as
-/// its own end. A refused start keeps the run number too, so a stop for the
-/// optimizing run still names it.
+/// its own end. A refused start leaves the stop flag alone too, or it would
+/// take back the stop of the run it was refused for.
 #[test]
 fn a_start_during_optimizing_is_refused() {
     let service = IndexingService::new();
     service.force_status(IndexingStatus::Optimizing);
-    let run = service.run.load(Ordering::SeqCst);
+    service.stop_flag.store(true, Ordering::Relaxed);
     let refused = service.start_indexing(
         vec!["/nonexistent/quicksearch-root".into()],
         "/nonexistent/quicksearch.db".into(),
         Config::default(),
+        false,
     );
     let after = service.get_status();
     // Before asserting: dropping the service waits on a status that settles.
     service.force_status(IndexingStatus::Idle);
     assert!(refused.unwrap_err().contains("already running"));
     assert!(matches!(after, IndexingStatus::Optimizing), "{after:?}");
-    assert_eq!(service.run.load(Ordering::SeqCst), run);
+    assert!(service.stop_flag.load(Ordering::Relaxed));
 }
 
 /// The delete waits for the stop, maintenance included, rather than a fixed
@@ -900,8 +896,9 @@ fn a_stopped_run_is_deleted_only_once_idle() {
     let db_path = dir.join("index.db").to_string_lossy().into_owned();
     let config = run_config(&tree, &db_path);
     let service = IndexingService::new();
+    let roots = config.paths.indexing_paths.clone();
     service
-        .start_indexing(config.paths.indexing_paths.clone(), db_path.clone(), config)
+        .start_indexing(roots, db_path.clone(), config, false)
         .unwrap();
     assert!(service.is_active(), "start_indexing claims the run at once");
 
@@ -969,15 +966,8 @@ fn cx_for<'a>(
     stop: &'a Arc<AtomicBool>,
     status: &Arc<Mutex<IndexingStatus>>,
 ) -> pipeline::RunCx<'a> {
-    let conn = rusqlite::Connection::open_in_memory().expect("in-memory database");
-    pipeline::RunCx::new(
-        Arc::new(Mutex::new(conn)),
-        config,
-        "/nowhere",
-        stop,
-        status.clone(),
-    )
-    .unwrap()
+    let conn = Connection::open_in_memory().expect("in-memory database");
+    pipeline::RunCx::new(conn, config, "/nowhere", stop, status.clone()).unwrap()
 }
 
 fn running_status(maintenance: Option<MaintenanceStep>) -> Arc<Mutex<IndexingStatus>> {
@@ -1024,9 +1014,9 @@ fn an_upkeep_step_is_published_for_exactly_as_long_as_it_runs() {
     };
 }
 
-/// The command thread owns the `Stopping` transition, as `publish_status`
-/// keeps, and an upkeep step is no exception: neither end of it may
-/// resurrect a run that has been told to stop.
+/// `request_stop` owns the `Stopping` transition, as `publish_status` keeps,
+/// and an upkeep step is no exception: neither end of it may resurrect a run
+/// that has been told to stop.
 #[test]
 fn an_upkeep_step_never_clobbers_a_stop() {
     let config = Config::default();
@@ -1074,8 +1064,8 @@ fn progress(phase: RootPhase, walked: usize, walk_total: Option<usize>) -> RootP
 }
 
 /// An overtaken estimate would pin the bar at 100% and read as a hang; past
-/// the walk the exact count wins: `find` counts tree entries where `walked`
-/// counts walkable files, so the estimate reads far high.
+/// the walk the exact count wins: the estimate counts tree entries where
+/// `walked` counts walkable files, so the estimate reads far high.
 #[test]
 fn the_walk_denominator_prefers_the_best_available_count() {
     for (label, phase, walked, estimate, want) in [
@@ -1167,8 +1157,8 @@ fn a_run_past_its_walks_needs_no_estimate_at_all() {
     assert_eq!(overall_progress(&roots).total, Some(15));
 }
 
-/// Real figures from a run that, with the `find` estimate held past the walk,
-/// would finish at 7,999,707 / 10,562,418 = 76% and never fill the bar.
+/// Real figures from a run that, with the entry-count estimate held past the
+/// walk, would finish at 7,999,707 / 10,562,418 = 76% and never fill the bar.
 #[test]
 fn a_finished_run_reaches_exactly_one_hundred_percent() {
     let roots: Vec<RootProgress> = [

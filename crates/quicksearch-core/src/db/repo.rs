@@ -1,9 +1,10 @@
-//! Row-level write helpers that keep the FTS5 contentless table in sync with
-//! `files`/`documents_text`.
+//! Row-level reads and writes of the index's tables, the stored-text codec and
+//! maintenance; the write helpers keep the FTS5 table in step with `files` and
+//! `documents_text`.
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
 
-use crate::file_handling::{ContentOutcome, DirRows, ExtractCursor, RootRange, Stamp};
+use crate::file_handling::{ContentOutcome, DirRows, RootRange, Stamp};
 use crate::mime::FileType;
 
 pub const STATE_PENDING: i64 = 0;
@@ -83,61 +84,49 @@ fn initial_content_state(f: &NewFile<'_>) -> i64 {
 /// Update a file's metadata in place and reset its content state, clearing
 /// any extracted content. `None` if no row matches.
 ///
+/// A read, then one `UPDATE` by id. `UPDATE … RETURNING` would be one
+/// statement, but SQLite gives it a savepoint, at which FTS5 flushes its
+/// pending index (see [`crate::db::schema::SCHEMA_CURRENT`]): once per changed
+/// file, where a batch should flush once.
+///
 /// Clearing depends on the *stored* state: only [`STATE_DONE`] holds content
-/// and only [`STATE_FAILED`] a failure record, so other states cost one
-/// statement instead of four (1.24x on NA→NA, `benches/index.rs`
-/// `update_narrowing`). `content_state` is not in the `SET` list because
-/// `RETURNING` reports the post-update row, which would hide the old state.
+/// and only [`STATE_FAILED`] a failure record, so other states skip those
+/// statements.
 pub fn update_file_basic(tx: &Transaction<'_>, f: &NewFile<'_>) -> Result<Option<i64>, String> {
-    let row: Option<(i64, i64)> = tx
-        .prepare_cached(
-            "UPDATE files
-                SET size = ?1, mtime = ?2, hash = ?3, mime = ?4, type = ?5
-              WHERE parent = ?6 AND name = ?7
-          RETURNING id, content_state",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_row(
-                params![
-                    f.size as i64,
-                    f.mtime as i64,
-                    f.hash,
-                    f.mime,
-                    f.ftype.bits() as i64,
-                    f.parent,
-                    f.name,
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-        })
+    let stored = id_and_state(tx, f.parent, f.name)
         .map_err(|e| format!("update file {}: {}", f.path(), e))?;
-    let Some((id, old_state)) = row else {
+    let Some((id, old_state)) = stored else {
         return Ok(None);
     };
+    exec(
+        tx,
+        "UPDATE files
+            SET size = ?1, mtime = ?2, hash = ?3, mime = ?4, type = ?5, content_state = ?6
+          WHERE id = ?7",
+        params![
+            f.size as i64,
+            f.mtime as i64,
+            f.hash,
+            f.mime,
+            f.ftype.bits() as i64,
+            initial_content_state(f),
+            id,
+        ],
+        || format!("update file {}", f.path()),
+    )?;
     match old_state {
         STATE_DONE => remove_content_for_id(tx, id)?,
         // Without this, a changed file that stops needing content keeps
-        // reading as "failed" in `list-failed` forever.
-        STATE_FAILED => exec(
-            tx,
-            "DELETE FROM failed_files WHERE file_id = ?1",
-            params![id],
-            || format!("clear failed_files {}", id),
-        )
-        .map(|_| ())?,
+        // reading as failed forever.
+        STATE_FAILED => {
+            exec(
+                tx,
+                "DELETE FROM failed_files WHERE file_id = ?1",
+                params![id],
+                || format!("clear failed_files {}", id),
+            )?;
+        }
         _ => {}
-    }
-    let new_state = initial_content_state(f);
-    if old_state != new_state {
-        // The FAILED arm above already took the failure record, and no
-        // other state can hold one.
-        exec(
-            tx,
-            "UPDATE files SET content_state = ?1 WHERE id = ?2",
-            params![new_state, id],
-            || format!("update reset content_state {}", id),
-        )?;
     }
     Ok(Some(id))
 }
@@ -156,9 +145,9 @@ fn claim_pending(tx: &Transaction<'_>, file_id: i64, state: i64) -> Result<bool,
 
 /// Record the outcome of extracting a pending row: the one way content state
 /// leaves [`STATE_PENDING`]. `text_zstd` is the pre-compressed
-/// `documents_text` body for a `Done` outcome, or `None` for no sidecar;
-/// compress before taking the writer's lock. Returns whether the row was
-/// still pending, and so whether anything was written.
+/// `documents_text` body for a `Done` outcome, or `None` for no sidecar.
+/// Returns whether the row was still pending, and so whether anything was
+/// written.
 ///
 /// Pending is also what makes it cheap: a pending row provably holds no
 /// posting, stored body or failure record (see [`STATE_DONE`] and
@@ -230,10 +219,9 @@ pub struct DocDecoder {
     buf: Vec<u8>,
 }
 
-const INITIAL_DOC_CAPACITY: usize = 64 * 1024;
-
-/// Where the doubling stops. Far above any legitimate document, so a failure
-/// past it is a corrupt frame, not a buffer that is too small.
+/// The largest text a frame may claim, far above any legitimate document. A
+/// hostile header can ask for terabytes, and `reserve` answers that by
+/// aborting the process.
 const MAX_DOC_CAPACITY: usize = 64 * 1024 * 1024;
 
 impl DocDecoder {
@@ -247,34 +235,21 @@ impl DocDecoder {
     /// Decompress `blob` and borrow the result as text; `None` for a corrupt
     /// frame or non-UTF-8 content.
     pub fn decode(&mut self, blob: &[u8]) -> Option<&str> {
-        self.buf.clear();
         // `decompress_to_buffer` writes into spare capacity and fails rather
-        // than growing, so the room has to be there first. A frame with no
-        // content size (any stream encoder's) takes the growth loop below;
-        // `zstd::decode_all` would rebuild a decoder and buffer per row.
-        if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(blob) {
-            // Clamped: a hostile header can ask for terabytes, and `reserve`
-            // answers that by aborting the process.
-            self.buf
-                .reserve(usize::try_from(size).ok()?.min(MAX_DOC_CAPACITY));
-        }
-        if self.buf.capacity() == 0 {
-            self.buf.reserve(INITIAL_DOC_CAPACITY);
-        }
-        // Too small, or corrupt: the bulk API cannot say which.
-        while self.dctx.decompress_to_buffer(blob, &mut self.buf).is_err() {
-            if self.buf.capacity() >= MAX_DOC_CAPACITY {
-                return None;
-            }
-            let bigger = self.buf.capacity().saturating_mul(2);
-            self.buf.clear();
-            self.buf.reserve(bigger);
-        }
+        // than growing, so the room has to be there first. The header has the
+        // size of every frame [`DocEncoder`] writes.
+        let size = zstd::zstd_safe::get_frame_content_size(blob).ok()??;
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|&size| size <= MAX_DOC_CAPACITY)?;
+        self.buf.clear();
+        self.buf.reserve(size);
+        self.dctx.decompress_to_buffer(blob, &mut self.buf).ok()?;
         std::str::from_utf8(&self.buf).ok()
     }
 }
 
-/// Measured (`benches/index.rs`): level 9+ shaves a few percent at 10× the CPU.
+/// Measured: level 9+ shaves a few percent at 10× the CPU.
 const ZSTD_LEVEL: i32 = 3;
 
 /// Reusable compression context for the `documents_text` sidecar; one per
@@ -293,12 +268,6 @@ impl DocEncoder {
                 .map_err(|e| format!("zstd encoder: {}", e))?,
             row: Vec::new(),
         })
-    }
-
-    pub fn encode(&mut self, text: &str) -> Result<Vec<u8>, String> {
-        self.ctx
-            .compress(text.as_bytes())
-            .map_err(|e| format!("zstd encode: {}", e))
     }
 
     /// The compressed form of `text`, valid until the next call; `None` for an
@@ -321,10 +290,7 @@ impl DocEncoder {
 /// Compress one body, for the writers that handle a single row; `None` for
 /// an empty one, which gets no `documents_text` row.
 pub fn encode_one(text: &str) -> Result<Option<Vec<u8>>, String> {
-    if text.is_empty() {
-        return Ok(None);
-    }
-    DocEncoder::new()?.encode(text).map(Some)
+    Ok(DocEncoder::new()?.body(text)?.map(<[u8]>::to_vec))
 }
 
 /// How many texts `documents_text` holds and their total decoded length in
@@ -386,17 +352,9 @@ pub fn mean_text_len(conn: &Connection) -> rusqlite::Result<f64> {
 
 /// Delete a file row by path, keeping FTS in sync; returns whether a row went.
 pub fn delete_file_by_path(tx: &Transaction<'_>, path: &str) -> Result<bool, String> {
-    let Some((parent, name)) = crate::file_handling::split_db_path(path) else {
+    let Some((id, _)) = id_and_state_for_path(tx, path)? else {
         return Ok(false);
     };
-    let id: Option<i64> = tx
-        .prepare_cached("SELECT id FROM files WHERE parent = ?1 AND name = ?2")
-        .and_then(|mut stmt| {
-            stmt.query_row(params![parent, name], |r| r.get(0))
-                .optional()
-        })
-        .map_err(|e| format!("find file {}: {}", path, e))?;
-    let Some(id) = id else { return Ok(false) };
     // The content first: the row's cascade would take the text unseen.
     remove_content_for_id(tx, id)?;
     exec(tx, "DELETE FROM files WHERE id = ?1", params![id], || {
@@ -412,57 +370,50 @@ pub fn id_and_state_for_path(conn: &Connection, path: &str) -> Result<Option<(i6
     let Some((parent, name)) = crate::file_handling::split_db_path(path) else {
         return Ok(None);
     };
-    conn.prepare_cached("SELECT id, content_state FROM files WHERE parent = ?1 AND name = ?2")
-        .and_then(|mut stmt| {
-            stmt.query_row(params![parent, name], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()
-        })
-        .map_err(|e| format!("look up {}: {}", path, e))
+    id_and_state(conn, parent, name).map_err(|e| format!("look up {}: {}", path, e))
 }
 
-/// Delete every row in `range`, the root's own files included.
-pub fn delete_subtree(tx: &Transaction<'_>, range: &RootRange) -> Result<usize, String> {
-    delete_files_matching(
-        tx,
-        "parent >= ?1 AND parent < ?2",
-        &[&range.lo, &range.hi],
-        &format!("under {}", range.lo),
-    )
+fn id_and_state(
+    conn: &Connection,
+    parent: &str,
+    name: &str,
+) -> rusqlite::Result<Option<(i64, i64)>> {
+    conn.prepare_cached("SELECT id, content_state FROM files WHERE parent = ?1 AND name = ?2")?
+        .query_row([parent, name], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
 }
 
-/// Delete the `files` rows matching `files_where`, tombstoning their
-/// `searchabletext` rows first; returns how many `files` rows went.
+/// Delete every row in `range`, the root's own files included, tombstoning
+/// their `searchabletext` rows first; returns how many `files` rows went.
 ///
-/// `failed_files` goes by `ON DELETE CASCADE` (every profile sets
+/// `failed_files` goes by `ON DELETE CASCADE` (every connection sets
 /// `foreign_keys = ON`). FTS5 cannot cascade, so that delete stays explicit,
 /// and so does `documents_text`'s, which [`delete_texts`] counts off
 /// `text_stats`. Not narrowed to [`STATE_DONE`] as [`delete_ids`] is: from
 /// a range, reading `content_state` would mean a second pass over every
 /// candidate to save one small `%_docsize` seek each. Re-measure with
 /// `examples/pruneprobe.rs` before changing this.
-fn delete_files_matching(
-    tx: &Transaction<'_>,
-    files_where: &str,
-    params: &[&dyn rusqlite::ToSql],
-    what: &str,
-) -> Result<usize, String> {
-    let sql = format!(
-        "DELETE FROM searchabletext WHERE rowid IN (SELECT id FROM files WHERE {})",
-        files_where
-    );
-    exec(tx, &sql, params_from_iter(params.iter()), || {
-        format!("delete searchabletext {}", what)
-    })?;
+pub fn delete_subtree(tx: &Transaction<'_>, range: &RootRange) -> Result<usize, String> {
+    let bounds = params![range.lo, range.hi];
+    exec(
+        tx,
+        "DELETE FROM searchabletext
+          WHERE rowid IN (SELECT id FROM files WHERE parent >= ?1 AND parent < ?2)",
+        bounds,
+        || format!("delete searchabletext under {}", range.lo),
+    )?;
     delete_texts(
         tx,
-        &format!("file_id IN (SELECT id FROM files WHERE {})", files_where),
-        params_from_iter(params.iter()),
-        || format!("delete documents_text {}", what),
+        "file_id IN (SELECT id FROM files WHERE parent >= ?1 AND parent < ?2)",
+        bounds,
+        || format!("delete documents_text under {}", range.lo),
     )?;
-    let sql = format!("DELETE FROM files WHERE {}", files_where);
-    exec(tx, &sql, params_from_iter(params.iter()), || {
-        format!("delete files {}", what)
-    })
+    exec(
+        tx,
+        "DELETE FROM files WHERE parent >= ?1 AND parent < ?2",
+        bounds,
+        || format!("delete files under {}", range.lo),
+    )
 }
 
 /// Fixed chunk size, so every full chunk reuses one cached statement.
@@ -506,20 +457,7 @@ pub fn delete_ids(
     ids: &[i64],
     with_postings: &[i64],
 ) -> Result<usize, String> {
-    exec_chunked(
-        tx,
-        "DELETE FROM searchabletext WHERE rowid IN (",
-        with_postings,
-        |n| format!("delete searchabletext for {} ids", n),
-    )?;
-    for chunk in with_postings.chunks(DELETE_IDS_CHUNK) {
-        delete_texts(
-            tx,
-            &format!("file_id IN ({})", placeholders(chunk.len())),
-            params_from_iter(chunk.iter()),
-            || format!("delete documents_text for {} ids", chunk.len()),
-        )?;
-    }
+    clear_content_for_ids(tx, with_postings)?;
     exec_chunked(tx, "DELETE FROM files WHERE id IN (", ids, |n| {
         format!("delete {} file rows", n)
     })
@@ -657,13 +595,15 @@ pub struct PendingRow {
     pub mime: Option<String>,
 }
 
-/// One page of rows still awaiting content extraction under `cursor`'s range,
-/// ordered by id. Keyset paging serves each row once while the writer flips
-/// `content_state` behind the reader.
+/// One page of rows in `range` still awaiting content extraction: up to
+/// `limit` of those no larger than `max_size` whose id is past `after_id` (0
+/// for the first page), ordered by id. Keyset paging serves each row once
+/// while the writer flips `content_state` behind the reader.
 pub fn pending_content_page(
     conn: &Connection,
-    cursor: &ExtractCursor,
+    range: &RootRange,
     max_size: i64,
+    after_id: i64,
     limit: i64,
 ) -> Result<Vec<PendingRow>, String> {
     let mut stmt = conn
@@ -682,7 +622,7 @@ pub fn pending_content_page(
         .map_err(|e| format!("prepare pending content query: {}", e))?;
     let rows = stmt
         .query_map(
-            params![max_size, cursor.last_id, cursor.range.lo, cursor.range.hi, limit],
+            params![max_size, after_id, range.lo, range.hi, limit],
             |row| {
                 // The parent is grown into the path in place rather than
                 // `format!`ed with the name into a third buffer.
@@ -792,24 +732,39 @@ pub fn rows_in_range_page(
         .map_err(|e| format!("read range page row: {}", e))
 }
 
-/// Reset every failed file to pending and drop the failure records, so the
-/// coming run re-attempts them. Returns how many rows were reset.
+/// How long a failed file is left alone before a run tries it again, in
+/// seconds: one day. Nothing about the file has changed, so only a passing
+/// cause (a locked file, a network error) can make a retry succeed, while a
+/// PDF, audio or legacy Office file costs a child process each time.
+pub const FAILED_RETRY_SECS: i64 = 24 * 60 * 60;
+
+/// Reset the files that failed at least `min_age_secs` ago to pending and
+/// drop their failure records, so the coming run re-attempts them; 0 takes
+/// every one. A record dated in the future is due too, or a clock set back
+/// would hold its file for the skew. A retry that fails writes a new record,
+/// which starts the wait again. Returns how many rows were reset.
 ///
 /// Found through `failed_files`, which holds exactly the failed rows (see
 /// [`STATE_FAILED`]): no index covers `content_state = 2`, so asking `files`
 /// scanned the table every run. Measured at 373k rows, 287 failed: 16 →
 /// 0.3 ms with the table cached.
-pub fn retry_failed_files(tx: &Transaction<'_>) -> Result<usize, String> {
+pub fn retry_failed_files(tx: &Transaction<'_>, min_age_secs: i64) -> Result<usize, String> {
+    let now = crate::log::now_unix() as i64;
+    let due = now - min_age_secs;
     let reset = exec(
         tx,
         "UPDATE files SET content_state = ?1 \
-         WHERE id IN (SELECT file_id FROM failed_files) AND content_state = ?2",
-        params![STATE_PENDING, STATE_FAILED],
+         WHERE id IN (SELECT file_id FROM failed_files WHERE ts <= ?3 OR ts > ?4) \
+           AND content_state = ?2",
+        params![STATE_PENDING, STATE_FAILED, due, now],
         || "reset failed files to pending".to_string(),
     )?;
-    exec(tx, "DELETE FROM failed_files", params![], || {
-        "clear failed_files".to_string()
-    })?;
+    exec(
+        tx,
+        "DELETE FROM failed_files WHERE ts <= ?1 OR ts > ?2",
+        params![due, now],
+        || "clear failed_files".to_string(),
+    )?;
     Ok(reset)
 }
 
@@ -906,13 +861,12 @@ pub fn checkpoint_truncate(conn: &Connection) -> Result<(), String> {
     }
 }
 
-/// Flush the WAL into the main DB file and close. Call on clean shutdown so
-/// the next open starts with an empty log.
-pub fn checkpoint_and_close(conn: Connection) {
-    if let Err(e) = checkpoint_truncate(&conn) {
+/// [`checkpoint_truncate`] where a log left behind costs only disk space, so
+/// failing is worth a warning and nothing more.
+pub fn checkpoint_or_warn(conn: &Connection) {
+    if let Err(e) = checkpoint_truncate(conn) {
         crate::log_warn!("{}", e);
     }
-    drop(conn);
 }
 
 /// Read a `PRAGMA` that reports a number. Not `r.get::<i64>(0)`: on a keyed
@@ -935,8 +889,8 @@ pub(super) fn pragma_number(conn: &Connection, pragma: &str) -> Result<i64, Stri
 
 /// Create `idx_files_hash` if it is missing: after a fresh index's first run,
 /// in one sorted build. It is not in [`crate::db::schema::SCHEMA_CURRENT`]:
-/// a SHA-256 key lands on a random leaf, so kept up through a bulk load, every
-/// walk commit rewrote hundreds of the index's pages. Measured (`memprobe
+/// a hash lands on a random leaf, so an index kept up through a bulk load has
+/// every walk commit rewrite hundreds of its pages. Measured (`memprobe
 /// cold`): bytes written 4.77 → 2.87 GB over `/usr` (373k files), 938 → 855
 /// MiB over the cargo registry (41k), CPU within noise. Only
 /// [`crate::search::find_duplicate_groups`] reads it, and until the build it
@@ -973,15 +927,9 @@ pub fn maintain(conn: &Connection, db_path: &str) -> Result<bool, String> {
     let db_dir = db_dir.as_str();
 
     note_log_on_entry(db_dir, wal_bytes(db_path));
-    #[cfg(feature = "probe")]
-    let probe = MaintainProbe::start(db_path);
 
     // Best-effort: compaction does not need the log empty to start.
-    if let Err(e) = checkpoint_truncate(conn) {
-        crate::log_warn!("{}", e);
-    }
-    #[cfg(feature = "probe")]
-    probe.step("maintain checkpoint");
+    checkpoint_or_warn(conn);
 
     build_hash_index(conn)?;
 
@@ -1026,69 +974,16 @@ pub fn maintain(conn: &Connection, db_path: &str) -> Result<bool, String> {
         let _ = conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA temp_store_directory = '';");
         outcome?;
     }
-    #[cfg(feature = "probe")]
-    probe.step(if vacuumed { "VACUUM" } else { "VACUUM (skipped)" });
 
     conn.execute_batch("PRAGMA optimize;")
         .map_err(|e| format!("optimize: {}", e))?;
-    note_optimized(db_dir);
-    #[cfg(feature = "probe")]
-    probe.step("optimize");
 
     checkpoint_truncate(conn)?;
-    #[cfg(feature = "probe")]
-    probe.step("maintain checkpoint");
     Ok(vacuumed)
 }
 
-/// Per-step log size and elapsed time through [`maintain`], for `probe`
-/// builds. The pass runs on its own connection after the indexer's has gone,
-/// so the run's instrumentation cannot see it, and VACUUM's copy-back is the
-/// largest single write to the log in a run. The lines match
-/// `indexing::pipeline`'s `tail` lines.
-#[cfg(feature = "probe")]
-struct MaintainProbe {
-    db_path: String,
-    started: std::time::Instant,
-}
-
-#[cfg(feature = "probe")]
-impl MaintainProbe {
-    fn start(db_path: &str) -> MaintainProbe {
-        MaintainProbe {
-            db_path: db_path.to_string(),
-            started: std::time::Instant::now(),
-        }
-    }
-
-    fn step(&self, what: &str) {
-        crate::log_info!(
-            "tail t={:.1}s  wal {}  after {}",
-            self.started.elapsed().as_secs_f64(),
-            crate::testutil::mib(wal_bytes(&self.db_path)),
-            what
-        );
-    }
-}
-
-/// `PRAGMA optimize` acceptances, per index directory, so concurrent tests
-/// on separate scratch indexes cannot satisfy each other's assertions.
-static OPTIMIZED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-fn note_optimized(db_dir: &str) {
-    *crate::lock_ok(&OPTIMIZED)
-        .entry(db_dir.to_string())
-        .or_insert(0) += 1;
-}
-
-/// How many times `PRAGMA optimize` was accepted against the index in
-/// `db_dir` in this process, for the stop-optimize integration test.
-pub fn optimize_count(db_dir: &str) -> u64 {
-    crate::lock_ok(&OPTIMIZED).get(db_dir).copied().unwrap_or(0)
-}
-
-/// Log bytes [`maintain`] was last handed, per index directory.
+/// Log bytes [`maintain`] was last handed, per index directory, so concurrent
+/// tests on separate scratch indexes cannot satisfy each other's assertions.
 static LOG_ON_ENTRY: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, u64>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -1098,9 +993,9 @@ fn note_log_on_entry(db_dir: &str, bytes: u64) {
 }
 
 /// How large the log was when [`maintain`] last started on the index in
-/// `db_dir`; `None` if it has not run there in this process. A latch like
-/// [`optimize_count`], for tests pinning that the indexer's tail checkpoint
-/// hands `maintain` an empty log.
+/// `db_dir`; `None` if it has not run there in this process. A latch, because
+/// `maintain` itself changes the log, for tests pinning that the indexer's
+/// tail checkpoint hands it an empty one.
 pub fn log_on_entry_to_maintain(db_dir: &str) -> Option<u64> {
     crate::lock_ok(&LOG_ON_ENTRY).get(db_dir).copied()
 }
@@ -1113,7 +1008,7 @@ fn wal_bytes(db_path: &str) -> u64 {
 }
 
 /// `schema_info.{key}`, or `None` when the row is absent.
-pub(super) fn get_info(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+pub(crate) fn get_info(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     conn.query_row("SELECT value FROM schema_info WHERE key = ?1", [key], |r| {
         r.get(0)
     })
@@ -1121,7 +1016,7 @@ pub(super) fn get_info(conn: &Connection, key: &str) -> Result<Option<String>, S
     .map_err(|e| format!("read schema_info.{}: {}", key, e))
 }
 
-fn set_info(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<usize> {
+pub(crate) fn set_info(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<usize> {
     conn.execute(
         "INSERT OR REPLACE INTO schema_info(key, value) VALUES (?1, ?2)",
         params![key, value],
@@ -1131,13 +1026,10 @@ fn set_info(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<usize
 /// Whether the full-text index was built with positions, which decides how
 /// a search may phrase its `MATCH` (`search::prefilter::fts_literal`). Read
 /// from the index rather than the config, which may already ask for the
-/// other layout before the rebuild that brings it. An index that never
-/// recorded it predates the compact layout, so kept positions.
+/// other layout before the rebuild that brings it. A failed read counts as
+/// compact, whose queries both layouts accept.
 pub fn fts_positions(conn: &Connection) -> bool {
-    get_info(conn, "fts_positions")
-        .ok()
-        .flatten()
-        .is_none_or(|v| v != "false")
+    matches!(get_info(conn, "fts_positions"), Ok(Some(v)) if v == "true")
 }
 
 /// Unix seconds of the last *successful* full indexing run. `Ok(None)` means

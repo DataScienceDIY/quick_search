@@ -172,7 +172,7 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          # Materialise the pinned toolchain here rather than partway through the
+          # Materialize the pinned toolchain here rather than partway through the
           # build, so a toolchain problem shows up as its own failed step.
           "$HOME/.cargo/bin/rustup" show
 
@@ -219,6 +219,20 @@ jobs:
         # listing deletes index rows. Dropping from the bounding set is what
         # makes it stick - a root process re-derives its permitted set from the
         # bounding set on execve, so the test binaries cannot regain them.
+        #
+        # A target directory of its own, here and in the two steps below:
+        # testing builds the programs too, and packaging takes whatever is in
+        # target/release, which must stay what Build put there. The next step's
+        # quicksearch-cli has no keychain.
+        #
+        # And without the shipped profile's fat LTO: this links every test
+        # file and every example as a program of its own, and each would
+        # optimize the whole dependency tree again. It costs one more build of
+        # the dependencies.
+        env:
+          CARGO_TARGET_DIR: target/test
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           echo "capabilities before: $(grep CapEff /proc/self/status | tr -d '\t')"
           capsh --drop=cap_dac_override,cap_dac_read_search -- -c '
@@ -228,15 +242,24 @@ jobs:
       - name: Test the terminal tool alone
         # The build with no desktop (`--no-default-features`): nothing else
         # compiles it, so this is what notices a terminal-tool module reaching
-        # for a GUI or keychain crate. Release, like Test, for the same reuse.
+        # for a GUI or keychain crate. Release, and Test's profile, for the
+        # same reuse.
+        env:
+          CARGO_TARGET_DIR: target/test
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           capsh --drop=cap_dac_override,cap_dac_read_search -- -c '
             cargo test --release --locked -p quicksearch-gui --no-default-features'
 
       - name: Compile the benches
         # cargo test never builds the [[bench]] targets, so this is the only
-        # thing that notices one has stopped compiling. Release, like Test, so
+        # thing that notices one has stopped compiling. Test's profile, so
         # the build scripts' compiled SQLCipher and OpenSSL are reused.
+        env:
+          CARGO_TARGET_DIR: target/test
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo check --release --locked -p quicksearch-core --benches
 
       # Everything from here down produces release assets, so it runs only
@@ -259,7 +282,8 @@ jobs:
           || startsWith(github.ref, 'refs/heads/Release')
           || startsWith(github.ref, 'refs/heads/release')
         # --no-build reuses the binaries from the Build step rather than
-        # recompiling. SOURCE_DATE_EPOCH pins the generated changelog date.
+        # recompiling. SOURCE_DATE_EPOCH pins the dates in the changelog, the
+        # man page and the AppStream metadata.
         run: |
           SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)" \
             ./packaging/build-deb.sh --no-build
@@ -399,7 +423,7 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          # Materialise the pinned toolchain here rather than partway through the
+          # Materialize the pinned toolchain here rather than partway through the
           # build, so a toolchain problem shows up as its own failed step.
           "$HOME/.cargo/bin/rustup" show
 

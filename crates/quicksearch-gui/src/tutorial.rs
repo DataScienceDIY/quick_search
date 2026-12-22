@@ -3,7 +3,7 @@
 //! it. The Help tab can bring it back afterwards.
 //!
 //! `[bracketed]` words in a page's prose are keywords: the brackets are
-//! stripped, and the n-th keyword is painted in the same colour as the glow
+//! stripped, and the n-th keyword is painted in the same color as the glow
 //! around the n-th entry of `spots`. The window is not modal or anchored, so
 //! the user can drag it aside and keep using the app.
 //!
@@ -138,7 +138,7 @@ const PAGES: &[Page] = &[
              names, then names containing what you typed, then files whose \
              contents contain it (most mentions for their length first), and \
              last, files matched only by a folder in their path.",
-            "The coloured number in the [Rank] column shows a result's tier: \
+            "The colored number in the [Rank] column shows a result's tier: \
              blue is a close match, red a distant one. Click a column heading \
              to sort by something else.",
         ],
@@ -267,13 +267,13 @@ fn runs(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
-/// The n-th keyword's colour, shared with the n-th spot it points at.
+/// The n-th keyword's color, shared with the n-th spot it points at.
 fn accent(n: usize, dark_mode: bool) -> egui::Color32 {
     let p = crate::color::palette(dark_mode);
     [p.blue, p.green, p.orange][n % 3]
 }
 
-/// One paragraph, keywords coloured and tinted. `next_keyword` runs across
+/// One paragraph, keywords colored and tinted. `next_keyword` runs across
 /// the whole page, not the paragraph, so it stays in step with `Page::spots`.
 fn paragraph_job(ui: &egui::Ui, text: &str, next_keyword: &mut usize) -> LayoutJob {
     let font_id = egui::TextStyle::Body.resolve(ui.style());
@@ -339,7 +339,10 @@ fn extra_ui(ui: &mut egui::Ui, extra: Extra, live: &mut Live, actions: &mut Tour
                 ui.add(
                     egui::Slider::new(&mut scale, crate::app::SCALE_RANGE)
                         .step_by(0.05)
-                        .fixed_decimals(2),
+                        .fixed_decimals(2)
+                        // egui's default also rounds the value it is given
+                        // to the step, which would stage a scale nobody chose.
+                        .clamping(egui::SliderClamping::Edits),
                 );
                 let pending = (scale - live.zoom).abs() > f32::EPSILON;
                 *live.staged_scale = pending.then_some(scale);
@@ -529,7 +532,7 @@ impl Tutorial {
             .resizable(false)
             .pivot(egui::Align2::CENTER_CENTER);
         if !self.user_dragged {
-            // Re-centre every frame until the user drags: the viewport may
+            // Re-center every frame until the user drags: the viewport may
             // not have its final size on the first frame, so a one-off
             // position can land anywhere.
             window = window.current_pos(ctx.screen_rect().center());
@@ -558,7 +561,7 @@ impl Tutorial {
 
             ui.add_space(10.0);
             ui.separator();
-            // Three equal thirds: the only layout that centres Skip without
+            // Three equal thirds: the only layout that centers Skip without
             // measuring the buttons either side, whose widths change per page.
             ui.columns(3, |cols| {
                 // A column lays out *justified*: a button put straight into
@@ -574,7 +577,7 @@ impl Tutorial {
                     }
                 });
                 // `Align::Min`: a column is as tall as the window, so
-                // centring drops the button far below the two beside it.
+                // centering drops the button far below the two beside it.
                 cols[2].with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     let p = crate::color::palette(ui.visuals().dark_mode);
                     let next = if last { "Finish" } else { "Next" };
@@ -592,7 +595,7 @@ impl Tutorial {
             self.user_dragged = true;
         }
 
-        // The widgets this page names, in the colours its keywords were given.
+        // The widgets this page names, in the colors its keywords were given.
         let dark_mode = ctx.style().visuals.dark_mode;
         for (n, spot) in page.spots.iter().enumerate() {
             if let Some(rect) = spotlight::rect(ctx, *spot) {

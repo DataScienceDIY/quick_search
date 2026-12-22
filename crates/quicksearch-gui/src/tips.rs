@@ -38,7 +38,7 @@ impl Tip {
 }
 
 pub trait Tipped {
-    /// Shown even while disabled: a greyed-out button is exactly when
+    /// Shown even while disabled: a grayed-out button is exactly when
     /// someone wants to know what it would do.
     fn tip(self, tip: &'static Tip) -> Self;
 }
@@ -66,12 +66,12 @@ pub fn tip_row(
 
 pub static SHOW_ADVANCED: Tip = Tip {
     title: "Show advanced settings",
-    body: "Shows the rest of the Settings tab: the index location, how text \
-           is split for searching, how much of each file is read, search \
+    body: "Shows the rest of the Settings tab: the index location, how often \
+           a full reindex runs, how much of each file is read, search \
            memory, and more.\n\n\
            They are hidden because the defaults suit almost every \
            installation and a wrong value can slow indexing, worsen searching \
-           or force a rebuild. Hidden settings keep working at their defaults.",
+           or force a rebuild. A hidden setting keeps the value it has.",
     examples: &[
         "on to move the index to another drive, or to tune a very large collection.",
         "off for everyday use.",
@@ -131,7 +131,7 @@ pub static INCLUDE_HIDDEN: Tip = Tip {
 pub static HASH_LENGTH: Tip = Tip {
     title: "Hash sample size",
     body: "How many bytes from the start of each file QuickSearch reads to \
-           recognise it. They make the fingerprint the Duplicates tab groups \
+           recognize it. They make the fingerprint the Duplicates tab groups \
            files by, tell what kind of file it is, and for a small text file \
            are the whole text. The Duplicates tab also reads as many bytes \
            from the end of each file it lists, and splits apart files that \
@@ -153,8 +153,11 @@ pub static MAX_STORED_TEXT: Tip = Tip {
            point is not stored, so a word that appears only deep inside a \
            very long document is not found. Names, sizes and dates are \
            unaffected.\n\n\
-           With the two settings below it, this has the most effect on how \
-           big the index grows.",
+           A new value applies to files read from then on: text already \
+           stored stays until its file changes or the index is \
+           rebuilt.\n\n\
+           With Max text file size and Compact text index, this has the most \
+           effect on how big the index grows.",
     examples: &[
         "262144, 256 KiB, covers the whole of most documents.",
         "65536, 64 KiB, to shrink the index when you mostly search the opening pages.",
@@ -200,8 +203,9 @@ pub static MAX_WAL_SIZE: Tip = Tip {
            slower.",
     examples: &[
         "2147483648, 2 GiB, the default.",
-        "67108864, 64 MiB, to favour searching while indexing runs.",
-        "0 to leave it to the database. Other values under 16 MiB count as 16 MiB.",
+        "67108864, 64 MiB, to favor searching while indexing runs.",
+        "0 for no fixed size: only a quarter of the free disk space then limits it. \
+         Other values under 16 MiB count as 16 MiB.",
     ],
     caution: None,
 };
@@ -214,7 +218,7 @@ pub static COMPACT_INDEX: Tip = Tip {
            Searches find exactly the same files either way, this simply trades \
            reduced index size and faster indexing speed for slower searches.",
     examples: &[
-        "on, the default: 1.1 GiB of text documents went from a 1.3 GiB index to 219 MiB, built in a third less time.",
+        "on, the default: 1.1 GB of source code went from a 1.3 GiB index to 219 MiB, built in a third less time.",
         "off when disk space is plentiful and you often search for phrases of common words.",
     ],
     caution: Some("Changing this rebuilds the index from scratch."),
@@ -226,7 +230,8 @@ pub static FUZZY_DEFAULT: Tip = Tip {
     title: "Fuzzy search ON by default",
     body: "Whether the Fuzzy box on the Search tab starts ticked when \
            QuickSearch opens. Fuzzy search also finds matches with typos, at \
-           some cost in speed. You can tick or untick it at any time.",
+           some cost in speed. Ticking or unticking the box changes this \
+           setting too.",
     examples: &["on when you often look for names you are not sure how to spell."],
     caution: None,
 };
@@ -262,7 +267,7 @@ pub static DISPLAY_LIMIT: Tip = Tip {
            you are looking for.",
     examples: &[
         "1000, the default, is more than anyone scrolls through.",
-        "higher to list every file of a kind, such as type:Image, all at once.",
+        "higher to list every match of a broad search, such as jpg, all at once.",
     ],
     caution: None,
 };
@@ -278,7 +283,8 @@ pub static SEARCH_CACHE: Tip = Tip {
            cache to save memory; a larger one makes its searches at most about a \
            quarter faster. The memory is released after a long idle.",
     examples: &[
-        "0, the default, is right unless your folders are nested unusually deep.",
+        "0, the default, is right unless your folders are nested unusually deep or \
+         an encrypted index holds more than about 1.5 million files.",
         "a fixed value to cap the memory QuickSearch holds, at the cost of slower \
          searches on a large index.",
     ],
@@ -453,8 +459,10 @@ pub static REMEMBER_KEYCHAIN: Tip = Tip {
 pub static START_NOW: Tip = Tip {
     title: "Start indexing now",
     body: "Runs a full pass over your indexed folders now instead of at the \
-           next scheduled time. Worth doing after adding a folder or changing \
-           a filter, or when the computer has been off for a while.\n\n\
+           next scheduled time. In manual mode this is how the index catches \
+           up with your files. It also tries again every file whose text \
+           could not be read; a scheduled pass waits a day after each \
+           failure.\n\n\
            Searching keeps working meanwhile. Unavailable while a run is \
            under way.",
     examples: &[],
@@ -474,9 +482,9 @@ pub static STOP_INDEXING: Tip = Tip {
 
 pub static RETURN_TO_AUTO: Tip = Tip {
     title: "Return to Automatic",
-    body: "Goes back to watching your folders and reindexing on a schedule, \
-           first catching up on everything that changed while indexing was \
-           manual.\n\n\
+    body: "Goes back to watching your folders and reindexing on a schedule. \
+           What changed while indexing was manual is picked up by the next \
+           full reindex, which starts at once if it is due.\n\n\
            Also saved, so QuickSearch starts this way from now on.",
     examples: &[],
     caution: None,
@@ -536,11 +544,11 @@ pub static REMOVE_ROOT: Tip = Tip {
 pub static ROOT_WORKERS: Tip = Tip {
     title: "Workers",
     body: "How many folders QuickSearch reads at once inside this indexed \
-           folder. More workers finish sooner on fast storage and network \
-           shares, but compete for the same disk and can slow your \
-           system.\n\n\
+           folder, and then how many files it reads the text of at once. More \
+           workers finish sooner on fast storage and network shares, but \
+           compete for the same disk and can slow your system.\n\n\
            auto means 4 on local storage and 16 on a network mount. Some \
-           Linux shares (WebDAV, rclone, GVfs) look local to auto; set a \
+           Linux shares (WebDAV, GVfs, Ceph) look local to auto; set a \
            number for those. Takes effect on the next indexing run.",
     examples: &["1 or 2 to keep indexing low-priority."],
     caution: None,
@@ -551,7 +559,8 @@ pub static ROOT_COUNTS: Tip = Tip {
     body: "How many files under this folder are in the index, and how many \
            of those had their text extracted, so they can be found by content \
            and not only by name. The difference is files with no readable \
-           text (images, videos, archives, programs) plus whatever the \
+           text (images, videos, archives, programs), files over Max text \
+           file size, files whose text could not be read, and whatever the \
            extensions whitelist excludes.\n\n\
            Both update when an indexing run finishes.",
     examples: &[],

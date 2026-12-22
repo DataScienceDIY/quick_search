@@ -5,7 +5,7 @@ use super::*;
 
 use quicksearch_core::security::SALT_LEN;
 
-use crate::ui_util::{centered_modal, hint};
+use crate::ui_util::{centered_modal, hint, spinner};
 use crate::unlock::purge_text_state;
 
 /// Collect a password, derive its key off the UI thread, confirm the
@@ -82,8 +82,8 @@ fn spawn_derive(
 }
 
 /// A spinner beside `label`, for a wait the user can only sit out: a key
-/// derivation, or the delete ahead of a security change. Repaints itself, so
-/// the caller's poll keeps running.
+/// derivation, or the delete ahead of a security change. The spinner asks for
+/// the next frame, so the caller's poll keeps running.
 fn deriving_window(ctx: &egui::Context, label: &str) {
     egui::Window::new(label)
         .collapsible(false)
@@ -92,11 +92,10 @@ fn deriving_window(ctx: &egui::Context, label: &str) {
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.spinner();
+                spinner(ui, 18.0);
                 ui.label(label);
             });
         });
-    ctx.request_repaint_after(Duration::from_millis(100));
 }
 
 /// Why `action` must not begin, if it must not. Every action but showing the
@@ -297,7 +296,7 @@ impl QuickSearchApp {
                 if cancel {
                     self.security_prompt = None;
                 } else if confirm {
-                    let rx = self.backend.delete_index();
+                    let rx = self.backend.coordinator.delete_index();
                     self.security_prompt = Some(SecurityPrompt::Deleting {
                         rx,
                         new_security: new_security.clone(),
@@ -439,7 +438,7 @@ impl SecurityEffects for QuickSearchApp {
     }
 
     fn rebuild(&mut self) {
-        self.backend.rebuild_index();
+        self.backend.coordinator.rebuild_index();
         // The listing describes the index being deleted.
         self.drop_duplicates();
     }

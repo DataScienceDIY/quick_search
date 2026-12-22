@@ -7,7 +7,7 @@ fn scratch() -> Scratch {
 
 /// The default `maximum_text_file_size`, which bounds a read.
 fn max_read() -> usize {
-    scratch().limits().read
+    scratch().limits.read
 }
 
 fn read_capped_to_vec(path: &Path, cap: usize) -> Result<Vec<u8>, ExtractError> {
@@ -16,7 +16,13 @@ fn read_capped_to_vec(path: &Path, cap: usize) -> Result<Vec<u8>, ExtractError> 
 }
 
 fn extract(path: &Path) -> Result<String, ExtractError> {
-    crate::extract::extract_text(&RtfExtractor, path)
+    super::extract(path, &mut scratch())
+}
+
+/// The same text from a complete head, as a walk worker reads it.
+fn extract_from_head(path: &Path, head: &[u8]) -> Result<String, ExtractError> {
+    crate::extract::extract_complete_head(path, "application/rtf", head)
+        .expect("RTF takes the head path")
 }
 
 fn tmp(tag: &str, body: &[u8]) -> std::path::PathBuf {
@@ -31,15 +37,8 @@ fn both(tag: &str, body: &[u8]) -> Result<String, ExtractError> {
     let p = tmp(tag, body);
     let mut scratch = scratch();
     scratch.limits.text = usize::MAX;
-    let mut disk = String::new();
-    let disk = RtfExtractor
-        .extract(&p, "application/rtf", &mut disk, &mut scratch)
-        .map(|()| disk);
-    let mut head = String::new();
-    let head = RtfExtractor
-        .extract_from_head(&p, body, &mut head)
-        .expect("RTF takes the head path")
-        .map(|()| head);
+    let disk = super::extract(&p, &mut scratch);
+    let head = extract_from_head(&p, body);
     std::fs::remove_file(&p).ok();
     assert_eq!(disk, head, "head and disk extraction disagree");
     disk
@@ -71,11 +70,7 @@ fn head_extraction_matches_reading_the_file() {
     let body = br"{\rtf1\ansi caf\'e9 at noon}";
     let p = tmp("agree", body);
     let from_disk = extract(&p).unwrap();
-    let mut from_head = String::new();
-    RtfExtractor
-        .extract_from_head(&p, body, &mut from_head)
-        .unwrap()
-        .unwrap();
+    let from_head = extract_from_head(&p, body).unwrap();
     assert_eq!(from_disk, from_head);
     assert!(from_disk.contains("café"), "{:?}", from_disk);
     std::fs::remove_file(&p).ok();
@@ -83,8 +78,7 @@ fn head_extraction_matches_reading_the_file() {
 
 /// A `\\uN` escape naming a lone UTF-16 surrogate costs one character, not
 /// the document: it decodes to one `U+FFFD`. Both entry points stay
-/// exercised, through the registry, whose panic containment must keep
-/// working for every other extractor.
+/// exercised.
 #[test]
 fn a_lone_surrogate_escape_costs_one_character() {
     // `\u55296` is a lone high surrogate; the `?` is its ANSI fallback,
@@ -96,7 +90,6 @@ fn a_lone_surrogate_escape_costs_one_character() {
     let outcome = crate::file_handling::decide_content(
         p.to_str().unwrap(),
         Some("application/rtf"),
-        &crate::extract::Registry::default_set(),
         &crate::config::Config::default(),
         &mut scratch(),
     );
@@ -106,11 +99,8 @@ fn a_lone_surrogate_escape_costs_one_character() {
     };
     assert_eq!(disk, "before \u{FFFD}after");
 
-    // The head path, through the registry.
-    let head =
-        crate::extract::Registry::default_set().extract_head_to_string(&p, "application/rtf", body);
     assert_eq!(
-        head.expect("claimed").expect("parsed"),
+        extract_from_head(&p, body).expect("parsed"),
         disk,
         "head and disk extraction must agree"
     );
@@ -150,15 +140,6 @@ fn malformed_input_errors_and_names_the_file() {
         err
     );
     std::fs::remove_file(&p).ok();
-}
-
-#[test]
-fn supports_rtf_mimes_only() {
-    let e = RtfExtractor;
-    assert!(e.supports("application/rtf"));
-    assert!(e.supports("text/rtf"));
-    assert!(!e.supports("text/plain"));
-    assert!(!e.supports("application/pdf"));
 }
 
 #[test]
@@ -487,7 +468,7 @@ fn headers_and_footers_are_text() {
 }
 
 #[test]
-fn tables_of_colours_and_styles_leave_nothing_behind() {
+fn tables_of_colors_and_styles_leave_nothing_behind() {
     let body =
         br"{\rtf1{\colortbl;\red0\green0\blue0;}{\stylesheet{\s0 Normal;}{\s1 Heading 1;}}x}";
     assert_eq!(text(body), "x");
@@ -503,11 +484,7 @@ fn the_scan_stops_at_the_text_limit() {
         crate::testutil::touch(&p, body.as_bytes());
         let mut scratch = scratch();
         scratch.limits.text = 16;
-        let mut out = String::new();
-        RtfExtractor
-            .extract(&p, "application/rtf", &mut out, &mut scratch)
-            .unwrap();
-        out
+        super::extract(&p, &mut scratch).unwrap()
     };
     let out = run(format!(r"{{\rtf1 {}}}", "abcdefgh".repeat(1_000)));
     assert_eq!(out, "abcdefgh".repeat(2));

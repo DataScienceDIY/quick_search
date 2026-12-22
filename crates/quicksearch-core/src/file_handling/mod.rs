@@ -15,11 +15,11 @@ mod tests;
 pub(crate) use batch::extract_scope_prepare;
 pub(crate) use batch::max_text_file_size;
 pub use batch::{
-    cleanup_stale_index_entries, count_extract_scope, mark_oversize_pending_na,
-    process_batch_inserts, process_batch_updates, store_extracted, ExtractCursor,
-    ExtractScope, RootRange, Stored,
+    cleanup_stale_index_entries, count_extract_scope, mark_oversize_pending_na, process_batch,
+    store_extracted, ExtractScope, RootRange, Stored,
 };
 pub use counting::count_tree_entries_fast;
+pub(crate) use paths::canonical_spelling;
 pub use paths::{
     db_key_for_missing_path, filtered_dirs, filtered_walk, split_db_path, trim_trailing_separators,
     UnreadableDirs,
@@ -30,8 +30,8 @@ pub(crate) use paths::{
 };
 pub(crate) use records::mtime_secs;
 pub use records::{
-    classify, content_extractable, decide_content, extract_and_store, fts_begin_bulk_write,
-    fts_begin_tombstone_burst, fts_end_tombstone_burst, fts_finalize_after_text_indexing,
-    get_file_hash, hash_failure_counts, outcome_body, prepare_file_record, reset_run_warnings,
-    ContentOutcome, DirRows, FileIndexAction, OwnedNewFile, Stamp, FTS_DELETEMERGE,
+    classify, content_extractable, decide_content, fts_begin_bulk_write, fts_begin_tombstone_burst,
+    fts_end_tombstone_burst, fts_finalize_after_text_indexing, get_file_hash, hash_failure_counts,
+    outcome_body, prepare_file_record, reset_run_warnings, ContentOutcome, DirRows, FileHash,
+    FileIndexAction, OwnedNewFile, Stamp, FTS_DELETEMERGE,
 };

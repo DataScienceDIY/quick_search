@@ -74,7 +74,7 @@ mod utf8 {
     }
 
     /// The decompressed `Vec` is unshared, so `from_utf8` can move it;
-    /// the lossy fallback keeps corrupt-row behaviour unchanged.
+    /// the lossy fallback keeps corrupt-row behavior unchanged.
     #[divan::bench(args = corpus::SIZES)]
     fn from_utf8_move(bencher: Bencher, size: usize) {
         let raw = corpus::text(size, 4).as_bytes();
@@ -186,8 +186,8 @@ mod substring {
         });
     }
 
-    /// The replaced shape: a separate case-sensitive count sweeps the
-    /// document a second time for a number the extraction now has.
+    /// The rejected shape: a separate case-sensitive count sweeps the
+    /// document a second time for a number the extraction already gives.
     #[divan::bench(args = corpus::SIZES)]
     fn cascade_row_sweeps_separate_count(bencher: Bencher, size: usize) {
         let text = corpus::text_mixed(size, 4);
@@ -227,19 +227,18 @@ mod snippet_extract {
     }
 }
 
-/// The filename pass's per-row ladder over 2000 realistic rows. `current` is
-/// the shipped `find_first`, which jumps between spellings of the term's
-/// first byte with `memchr2`. Adopting that took it from 53.4 µs to 45.4 µs,
-/// 1.18x (2026-10-11, mimalloc, fastest sample, median of 3 runs), with the
-/// other arms within 4%. Folding first does not catch up: the two obvious
-/// fixes each measure *worse* alone (reused fold buffer, prebuilt `Finder`),
-/// and together they only tie it. Short strings do not behave like document
-/// bodies.
+/// The filename pass's searches over 2000 realistic rows. `current` is the
+/// shipped `find_first`, which jumps between spellings of the term's first
+/// byte with `memchr2`: 45.4 µs, against 53.4 µs testing every byte
+/// (mimalloc, fastest sample, median of 3 runs). Folding first does not
+/// catch up: the two obvious fixes each measure *worse* alone (reused fold
+/// buffer, prebuilt `Finder`), and together they only tie it. Short strings
+/// do not behave like document bodies.
 ///
 /// The other arms are local copies, which skip `find_first`'s per-call cost
-/// (about 1.5 ns, 6 µs a run). The `memchr2` copy that prompted the change
-/// measured 1.39x where the shipped call gained 1.18x, so gate a change on
-/// `current` before and after it, not on a copy.
+/// (about 1.5 ns, 6 µs a run). A `memchr2` copy measured 1.39x where the
+/// shipped call gained 1.18x, so gate a change on `current` before and after
+/// it, not on a copy.
 mod filename_ladder {
     use super::*;
 
@@ -252,6 +251,24 @@ mod filename_ladder {
             for row in divan::black_box(rows) {
                 if pattern.find_first(&row.name, true).is_some()
                     || pattern.find_first(&row.path, true).is_some()
+                {
+                    found += 1;
+                }
+            }
+            found
+        });
+    }
+
+    /// The exact-case half, which the ladder tries first on each field.
+    #[divan::bench]
+    fn find_first_cs_current(bencher: Bencher) {
+        let pattern = literal("quartzite");
+        let rows = corpus::rows();
+        bencher.bench(|| {
+            let mut found = 0usize;
+            for row in divan::black_box(rows) {
+                if pattern.find_first(&row.name, false).is_some()
+                    || pattern.find_first(&row.path, false).is_some()
                 {
                     found += 1;
                 }
@@ -334,11 +351,8 @@ mod filename_ladder {
         });
     }
 
-    /// The per-byte scan `find_first` ran until 2026-10-11: every start
-    /// tested, `needle` already lowercased. The `memchr2` scan that replaced
-    /// it was first rejected under glibc as not worth it on short haystacks;
-    /// re-measured under mimalloc, its copy here ran 38.5 µs against
-    /// `current`'s 53.4 µs. This copy runs 47.9 µs.
+    /// The per-byte scan: every start tested, `needle` already lowercased.
+    /// This copy runs 47.9 µs, a `memchr2` one 38.5.
     #[divan::bench]
     fn find_first_ci_bytewise(bencher: Bencher) {
         let rows = corpus::rows();
@@ -366,8 +380,9 @@ mod filename_ladder {
 }
 
 /// Bitap, the fuzzy passes' inner loop, run over every candidate row when
-/// fuzzy is on. `step` takes `&mut [u64]`, so indices are bounds-checked and
-/// the trip count is opaque to the optimizer.
+/// fuzzy is on. Both arms use an edit budget of 2, one of the two (1 and 2)
+/// with a copy of the scan whose register count is fixed, so the compiler
+/// unrolls it; a larger budget runs the slower loop, which these do not time.
 mod bitap {
     use super::*;
 

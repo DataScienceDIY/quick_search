@@ -2,77 +2,34 @@
 //! `pub use lopdf::*`; see the note in `Cargo.toml` for why it is never
 //! declared directly.
 //!
-//! The registry parses PDFs in a sandbox child once a binary enables one
-//! ([`super::sandbox`]): lopdf's loader still recurses without bound on
-//! crafted input, so does the Type1 font parser, and loading inflates
-//! without a cap. [`PdfExtractor`] itself always parses in the calling
-//! process, the child's included.
+//! Parsed in a sandbox child once a binary enables one ([`super::sandbox`]):
+//! lopdf's loader still recurses without bound on crafted input, so does the
+//! Type1 font parser, and loading inflates without a cap.
 
-use std::cell::Cell;
 use std::io::Read;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use pdf_extract::{Document, OutputError, PlainTextOutput};
 
-use super::{ExtractError, Extractor, Scratch};
+use super::{ExtractError, Limits};
 
-thread_local! {
-    /// True while this thread is inside a contained `pdf_extract` call.
-    static SUPPRESS_PANIC_PRINT: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Install (once) a panic hook that stays quiet while this thread is inside a
-/// contained PDF extraction; malformed-PDF panics are expected and recorded.
-fn install_quiet_panic_hook() {
-    static INSTALLED: OnceLock<()> = OnceLock::new();
-    INSTALLED.get_or_init(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if !SUPPRESS_PANIC_PRINT.with(|flag| flag.get()) {
-                previous(info);
-            }
-        }));
-    });
-}
-
-pub struct PdfExtractor;
-
-impl Extractor for PdfExtractor {
-    fn supports(&self, mime: &str) -> bool {
-        mime == "application/pdf"
-    }
-
-    /// The one format with no streaming option: the file is read whole, at
-    /// most `limits().read` bytes, and loading builds the whole object graph
-    /// before a byte of text comes out; a 2 MiB file has been measured
-    /// holding tens of megabytes. Only the sandbox bounds what the load
-    /// builds or inflates (its child's memory limit, [`super::sandbox`]),
-    /// and it is `pdf_extract`'s with no scratch to reuse, so peak for PDFs
-    /// alone is `workers × amplification`, one pool per root. The rendering
-    /// is bounded: pages stop once the text reaches `limits().text`, and
-    /// interpretation stops once the document spends
-    /// `pdf_extract::MAX_PDF_WORK`, keeping the text so far.
-    ///
-    /// `pdf_extract` panics on malformed input by design, so its panics, the
-    /// load's included, are contained here under a hook that keeps them off
-    /// stderr.
-    fn extract(
-        &self,
-        path: &Path,
-        _mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-    ) -> Result<(), ExtractError> {
-        let limits = scratch.limits();
-        install_quiet_panic_hook();
-        SUPPRESS_PANIC_PRINT.with(|flag| flag.set(true));
-        let result = crate::contained(|| extract_one_pass(path, limits.read, limits.text));
-        SUPPRESS_PANIC_PRINT.with(|flag| flag.set(false));
-        let text = result.map_err(|m| format!("pdf_extract panicked: {}", m))??;
-        super::append(out, text);
-        Ok(())
-    }
+/// The one format with no streaming option: the file is read whole, at
+/// most `limits.read` bytes, and loading builds the whole object graph
+/// before a byte of text comes out; a 2 MiB file has been measured
+/// holding tens of megabytes. Only the sandbox bounds what the load
+/// builds or inflates (its child's memory limit, [`super::sandbox`]),
+/// and it is `pdf_extract`'s with no scratch to reuse, so peak for PDFs
+/// alone is `workers × amplification`, one pool per root. The rendering
+/// is bounded: pages stop once the text reaches `limits.text`, and
+/// interpretation stops once the document spends
+/// `pdf_extract::MAX_PDF_WORK`, keeping the text so far.
+///
+/// `pdf_extract` panics on malformed input by design, so its panics, the
+/// load's included, are contained here. A run without the sandbox prints
+/// each one to stderr; the child's stderr is null.
+pub(super) fn extract(path: &Path, limits: Limits) -> Result<String, ExtractError> {
+    crate::contained(|| extract_one_pass(path, limits.read, limits.text))
+        .unwrap_or_else(|m| Err(format!("pdf_extract panicked: {}", m)))
 }
 
 /// The text sink, full at `limit` bytes. Once the text reaches what the
@@ -153,23 +110,9 @@ mod tests {
     /// Extract `path` under the default limits, on a watched worker.
     fn extract(path: &Path) -> Result<String, ExtractError> {
         let path = path.to_path_buf();
-        on_worker(move || crate::extract::extract_text(&PdfExtractor, &path))
-    }
-
-    #[test]
-    fn contained_panics_are_caught_quietly() {
-        install_quiet_panic_hook();
-        SUPPRESS_PANIC_PRINT.with(|flag| flag.set(true));
-        let result: Result<(), _> = crate::contained(|| panic!("synthetic pdf failure"));
-        SUPPRESS_PANIC_PRINT.with(|flag| flag.set(false));
-        assert!(result.is_err());
-        assert!(!SUPPRESS_PANIC_PRINT.with(|flag| flag.get()));
-    }
-
-    #[test]
-    fn supports_pdf_mime() {
-        assert!(PdfExtractor.supports("application/pdf"));
-        assert!(!PdfExtractor.supports("application/zip"));
+        on_worker(move || {
+            super::extract(&path, Limits::for_config(&crate::config::Config::default()))
+        })
     }
 
     // Fixtures are built with only `pdf_extract`'s `lopdf` re-export, so a
@@ -411,20 +354,8 @@ mod tests {
             whole
         );
 
-        let out = on_worker(move || {
-            let mut config = crate::config::Config::default();
-            config.processing.maximum_text_size = 12;
-            let mut out = String::new();
-            PdfExtractor
-                .extract(
-                    &path,
-                    "application/pdf",
-                    &mut out,
-                    &mut Scratch::new(&config),
-                )
-                .map(|()| out)
-        })
-        .expect("a stop at the limit is not a failure");
+        let out = on_worker(move || super::extract(&path, Limits::new(usize::MAX, 12)))
+            .expect("a stop at the limit is not a failure");
         assert!(out.contains("alphapage"), "got {:?}", out);
         assert!(
             !out.contains("deltapage"),
@@ -447,12 +378,8 @@ mod tests {
         );
     }
 
-    /// A page whose `/Parent` is itself must be skipped, not fatal. Upstream
-    /// `get_inherited` walks `/Parent` with no depth bound, and a cycle
-    /// overflows the stack, which aborts past `catch_unwind`, so
-    /// `vendor/pdf-extract` bounds the walk.
-    #[test]
-    fn a_self_referential_page_parent_is_contained() {
+    /// Save a PDF whose one page is its own `/Parent`.
+    fn self_parented_page(tag: &str) -> std::path::PathBuf {
         let mut doc = Document::with_version("1.5");
         let contents = doc.add_object(Stream::new(dictionary! {}, b"BT ET".to_vec()));
         let page_id = doc.new_object_id();
@@ -476,11 +403,19 @@ mod tests {
         });
         doc.trailer.set("Root", catalog);
 
-        let path = crate::testutil::scratch_dir("pdf-parent-cycle").join("cycle.pdf");
+        let path = crate::testutil::scratch_dir(tag).join("fixture.pdf");
         doc.save(&path).expect("write fixture pdf");
+        path
+    }
 
-        // The verdict that matters is that we reach this line at all.
-        let _ = extract(&path);
+    /// A page whose `/Parent` is itself must be skipped, not fatal. Upstream
+    /// `get_inherited` walks `/Parent` with no depth bound, and a cycle
+    /// overflows the stack, which aborts past `catch_unwind`, so
+    /// `vendor/pdf-extract` bounds the walk.
+    #[test]
+    fn a_self_referential_page_parent_is_contained() {
+        // The verdict that matters is that this returns at all.
+        let _ = extract(&self_parented_page("pdf-parent-cycle"));
     }
 
     /// The two bounded recursions, at their deepest, on the stack the
@@ -491,37 +426,15 @@ mod tests {
     /// An overflow here aborts the process, so a build that fails this test
     /// wants a lower depth, not a bigger stack.
     ///
-    /// Release only: a debug frame is several times larger (measured at
-    /// 7,240 bytes for `process_stream`, which leaves little of 512 KiB at
-    /// depth 64), and the shipped build is the one whose margin matters.
+    /// Release only: a debug frame is several times larger (`process_stream`'s
+    /// is 7,240 bytes, about 226 KiB at depth 32), so there the tokenizer
+    /// shape overflows the 512 KiB, and the shipped build is the one whose
+    /// margin matters.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "debug frames are several times larger")]
     fn pdf_recursion_bounds_fit_the_worker_stack() {
         // `/Parent` pointing at itself: `get_inherited` to the depth bound.
-        let mut doc = Document::with_version("1.5");
-        let contents = doc.add_object(Stream::new(dictionary! {}, b"BT ET".to_vec()));
-        let page_id = doc.new_object_id();
-        doc.objects.insert(
-            page_id,
-            Object::Dictionary(dictionary! {
-                "Type" => "Page",
-                "Parent" => page_id,
-                "Contents" => contents,
-            }),
-        );
-        let pages_id = doc.add_object(dictionary! {
-            "Type" => "Pages",
-            "Kids" => vec![page_id.into()],
-            "Count" => 1,
-        });
-        let catalog = doc.add_object(dictionary! {
-            "Type" => "Catalog",
-            "Pages" => pages_id,
-        });
-        doc.trailer.set("Root", catalog);
-        let path = crate::testutil::scratch_dir("pdf-depth-parent").join("parent.pdf");
-        doc.save(&path).expect("write fixture pdf");
-        let _ = extract(&path);
+        let _ = extract(&self_parented_page("pdf-depth-parent"));
 
         // A form drawing itself: `process_stream` to the depth bound.
         let mut doc = Document::with_version("1.5");
@@ -580,10 +493,7 @@ mod tests {
 
     /// An empty form behind 200 KB of deflate input, drawn 100,000 times.
     /// Charged only what it decodes to, every draw fit the budget, each one
-    /// inflating it again: 20 GB. Not the branching shape: 64 nested draws,
-    /// each inflating, overflow the worker's 512 KiB stack in a debug test
-    /// build, whose flate2 is zlib-rs (a dev-dependency's feature); release
-    /// builds inflate with miniz_oxide and need about 128 KiB.
+    /// inflating it again: 20 GB.
     #[test]
     fn a_deflated_form_is_charged_its_encoded_size() {
         let mut doc = Document::with_version("1.5");
@@ -707,10 +617,10 @@ mod tests {
         assert_eq!(lines, ["lowered", "raised"], "got {:?}", out);
     }
 
-    /// Colour is not interpreted, so a colour space it could not resolve no
+    /// Color is not interpreted, so a color space it could not resolve no
     /// longer fails the document.
     #[test]
-    fn an_indexed_fill_colour_space_no_longer_fails_the_document() {
+    fn an_indexed_fill_color_space_no_longer_fails_the_document() {
         let palette = Object::String(vec![0, 0, 0, 255, 255, 255], StringFormat::Hexadecimal);
         let mut resources = with_f1(helvetica());
         resources.set(
@@ -727,7 +637,7 @@ mod tests {
             content,
         );
 
-        let out = extract(&path).expect("an Indexed colour space is legitimate");
+        let out = extract(&path).expect("an Indexed color space is legitimate");
         assert!(out.contains("indexedcolour"), "got {:?}", out);
     }
 
@@ -1100,9 +1010,178 @@ mod tests {
         assert!(out.contains("xyz"), "got {:?}", out);
     }
 
-    /// A glyph missing from `/Widths` used to collect and sort every width
-    /// for a log line that compiled to nothing: here 10,000 misses against
-    /// 200,000 widths.
+    /// A one-page PDF in a CID font whose `/W` is `widths`, drawing `ab`, then
+    /// `cd` 30 points on; an em is 24.
+    fn two_cid_words(tag: &str, widths: Vec<Object>) -> PathBuf {
+        let mut doc = Document::with_version("1.5");
+        let codes = "4 beginbfchar\n<0001> <0061>\n<0002> <0062>\n\
+                     <0003> <0063>\n<0004> <0064>\nendbfchar";
+        let to_unicode = add_stream(&mut doc, dictionary! {}, cmap(codes));
+        let mut font = type0("Identity-H", to_unicode);
+        let descendants = font
+            .get_mut(b"DescendantFonts")
+            .and_then(Object::as_array_mut)
+            .expect("the descendant font array");
+        let cid_font = descendants[0].as_dict_mut().expect("the CID font dict");
+        cid_font.set("W", widths);
+        let content = "BT /F1 24 Tf 72 720 Td <00010002> Tj 30 0 Td <00030004> Tj ET";
+        save_page(tag, doc, with_f1(font), content)
+    }
+
+    /// `/W` gives a run of CIDs one width as `first last width`. Read as an
+    /// empty range, it left them the default em, which reaches past the next
+    /// word and hides the space before it (LOCAL PATCH, `PdfCIDFont::new`).
+    #[test]
+    fn a_cid_width_range_sets_every_width_in_it() {
+        let numbers = |ns: &[i64]| ns.iter().map(|&n| n.into()).collect::<Vec<Object>>();
+        for (tag, widths) in [
+            ("range", numbers(&[1, 4, 500])),
+            ("array", vec![1.into(), vec![Object::from(500); 4].into()]),
+            // Out of order, and with one range inside another.
+            ("unsorted", numbers(&[2, 2, 500, 1, 1, 500])),
+            ("nested", numbers(&[1, 4, 500, 1, 1, 480])),
+            ("reversed", numbers(&[1, 4, 500, 2, 0, 900])),
+            // An array's own width beats a range's.
+            (
+                "over",
+                vec![
+                    1.into(),
+                    4.into(),
+                    1000.into(),
+                    1.into(),
+                    vec![Object::from(500); 4].into(),
+                ],
+            ),
+            // The last CID of a range belongs to it.
+            (
+                "both",
+                vec![
+                    1.into(),
+                    vec![500.into()].into(),
+                    2.into(),
+                    2.into(),
+                    500.into(),
+                ],
+            ),
+        ] {
+            let out = extract(&two_cid_words(&format!("pdf-w-{tag}"), widths)).expect("extract");
+            assert!(out.contains("ab cd"), "{tag}: got {:?}", out);
+        }
+    }
+
+    /// A `/W` entry cut short or of the wrong type ends its list, not the
+    /// document.
+    #[test]
+    fn a_malformed_cid_width_list_keeps_the_text() {
+        for (i, widths) in [
+            vec![1.into()],
+            vec![1.into(), 4.into()],
+            vec![1.into(), 4.into(), text_string("x")],
+            vec![1.into(), text_string("x"), 500.into()],
+            vec![text_string("x"), 4.into(), 500.into()],
+            vec![4.into(), 1.into(), 500.into()],
+            vec![(-5).into(), i64::MAX.into(), 500.into()],
+            vec![70_000.into(), 80_000.into(), 500.into()],
+            vec![
+                1.into(),
+                vec![500.into(), text_string("x"), 500.into()].into(),
+            ],
+            vec![
+                1.into(),
+                vec![Object::Null].into(),
+                1.into(),
+                4.into(),
+                500.into(),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = extract(&two_cid_words(&format!("pdf-w-bad-{i}"), widths)).expect("extract");
+            assert!(out.contains("ab") && out.contains("cd"), "{i}: {:?}", out);
+        }
+    }
+
+    /// A `/W` range takes three numbers in the file and names up to 65,536
+    /// CIDs: written out, 1,000 of them in each of 2,000 fonts would be 130
+    /// billion widths. Kept as ranges, they cost what they take in the file.
+    #[test]
+    fn huge_cid_width_ranges_cost_no_more_than_they_say() {
+        const FONTS: usize = 2_000;
+        let mut doc = Document::with_version("1.5");
+        let to_unicode = add_stream(
+            &mut doc,
+            dictionary! {},
+            cmap("1 beginbfchar\n<0001> <0077>\nendbfchar"),
+        );
+        let range = [Object::from(0), 0xFFFF.into(), 500.into()];
+        let widths: Vec<Object> = range.iter().cycle().take(3_000).cloned().collect();
+        let widths = doc.add_object(widths);
+        let mut fonts = Dictionary::new();
+        let mut content = String::from("BT 72 720 Td ");
+        for i in 0..FONTS {
+            let mut font = type0("Identity-H", to_unicode);
+            let descendants = font.get_mut(b"DescendantFonts");
+            let cid_font = &mut descendants.and_then(Object::as_array_mut).unwrap()[0];
+            cid_font.as_dict_mut().unwrap().set("W", widths);
+            fonts.set(format!("F{}", i), font);
+            content.push_str(&format!("/F{} 12 Tf <0001> Tj ", i));
+        }
+        content.push_str("ET");
+        let resources = dictionary! { "Font" => fonts };
+        let path = save_page("pdf-w-huge", doc, resources, content);
+
+        let out = extract(&path).expect("extract");
+        assert_eq!(out.matches('w').count(), FONTS, "every font drew");
+    }
+
+    /// `'` shows a string on the next line, and `"` does too after setting
+    /// the word and character spacing. Upstream dropped both strings.
+    #[test]
+    fn text_shown_with_the_quote_operators_is_kept() {
+        let content = "BT /F1 12 Tf 14 TL 72 720 Td (first) Tj (second) ' 3 1 (third) \" ET";
+        let doc = Document::with_version("1.5");
+        let path = save_page("pdf-quote-ops", doc, with_f1(helvetica()), content);
+
+        let out = extract(&path).expect("extract");
+        assert_eq!(out.trim(), "first\nsecond\nthird", "got {:?}", out);
+    }
+
+    /// A quote operator with an operand missing or of the wrong type, or with
+    /// no font set, shows nothing; the text around it stays.
+    #[test]
+    fn a_malformed_quote_operator_keeps_the_rest() {
+        let content = format!(
+            "BT (nofont) ' ET {} BT /F1 12 Tf 72 600 Td ' 7 ' (word) \" /N /N (ok) \" (last) Tj ET",
+            show("before")
+        );
+        let doc = Document::with_version("1.5");
+        let path = save_page("pdf-quote-bad", doc, with_f1(helvetica()), content);
+
+        let out = extract(&path).expect("extract");
+        for word in ["before", "word", "ok", "last"] {
+            assert!(out.contains(word), "{word}: got {:?}", out);
+        }
+        assert!(!out.contains("nofont"), "got {:?}", out);
+    }
+
+    /// Path operators draw nothing here, so none can fail the document:
+    /// `v` right after `re` or with no path at all is where upstream panicked.
+    #[test]
+    fn path_operators_do_not_fail_the_document() {
+        let content = format!(
+            "1 2 3 4 v 0 0 10 10 re 1 2 3 4 v S w 5 m l B* {}",
+            show("drawn")
+        );
+        let doc = Document::with_version("1.5");
+        let path = save_page("pdf-paths", doc, with_f1(helvetica()), content);
+
+        let out = extract(&path).expect("extract");
+        assert!(out.contains("drawn"), "got {:?}", out);
+    }
+
+    /// A glyph missing from `/Widths` must not cost a pass over every width:
+    /// here 10,000 misses against 200,000 widths.
     #[test]
     fn a_glyph_missing_from_a_huge_widths_array_is_cheap() {
         let mut font = helvetica();

@@ -63,7 +63,7 @@ pub fn pattern_hint(pattern: &str) -> Option<String> {
     None
 }
 
-/// [`pattern_hint`] in the caution colour, inside a [`stable_section`].
+/// [`pattern_hint`] in the caution color, inside a [`stable_section`].
 pub fn pattern_hint_label(ui: &mut egui::Ui, pattern: &str) {
     let caution = palette(ui.visuals().dark_mode).orange;
     stable_section(ui, |ui| {
@@ -337,12 +337,51 @@ pub fn centered_modal<R>(
         .and_then(|r| r.inner)
 }
 
+/// A whole-number field that holds every edit to `range`. Not by egui's own
+/// range, which also clamps the value it is given, on every frame or when the
+/// field loses focus: opening a tab, or tabbing across it, would edit a config
+/// value that is valid but outside its field's range.
+pub fn drag_value<N: egui::emath::Numeric>(
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> egui::DragValue<'_> {
+    let (min, max) = (range.start().to_f64(), range.end().to_f64());
+    egui::DragValue::from_get_set(move |edit| {
+        if let Some(edit) = edit.filter(|edit| *edit != value.to_f64()) {
+            *value = N::from_f64(edit.clamp(min, max));
+        }
+        value.to_f64()
+    })
+    // As `DragValue::new` sets them for an integer.
+    .max_decimals(0)
+    .speed(0.25)
+}
+
+/// Empty while the total is unknown (`None`), and not animated: see
+/// [`spinner`] for what that costs. The figures beside it show the movement.
 pub fn progress_bar(ui: &mut egui::Ui, fraction: Option<f32>, width: f32) {
-    let bar = match fraction {
-        Some(frac) => egui::ProgressBar::new(frac),
-        None => egui::ProgressBar::new(0.0).animate(true),
-    };
-    ui.add(bar.desired_width(width));
+    ui.add(egui::ProgressBar::new(fraction.unwrap_or(0.0)).desired_width(width));
+}
+
+/// egui's spinner at ten frames a second, for a wait with no progress to
+/// show. egui's own widget asks for the next frame at once, which lays out
+/// and paints the whole window at the display's rate for as long as it shows.
+pub fn spinner(ui: &mut egui::Ui, size: f32) {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(100));
+    let time = ui.input(|i| i.time);
+    let start = time * std::f64::consts::TAU;
+    let end = start + 240f64.to_radians() * time.sin();
+    let arc = (0..8)
+        .map(|i| {
+            let (sin, cos) = egui::lerp(start..=end, f64::from(i) / 8.0).sin_cos();
+            rect.center() + (size / 2.0 - 2.0) * egui::vec2(cos as f32, sin as f32)
+        })
+        .collect();
+    let stroke = egui::Stroke::new(3.0, ui.visuals().strong_text_color());
+    ui.painter().add(egui::Shape::line(arc, stroke));
 }
 
 #[cfg(test)]

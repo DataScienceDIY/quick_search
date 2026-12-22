@@ -1,32 +1,17 @@
 //! `--status`: what the index holds, read without writing or locking, in
 //! lines for a reader or as one JSON object for a script.
 
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+mod common;
 
+use std::path::Path;
+use std::process::Output;
+
+use common::config_for;
 use quicksearch_core::testutil::{seed_index, Scratch, SeedSpec};
 use serde_json::Value;
 
-/// A config home naming the index at `db`.
-fn config_for(dir: &Path, db: &Path) -> std::path::PathBuf {
-    let config_home = dir.join("config");
-    std::fs::create_dir_all(config_home.join("quicksearch")).unwrap();
-    std::fs::write(
-        config_home.join("quicksearch").join("config.toml"),
-        format!("[paths]\ndatabase_path = '{}'\n", db.display()),
-    )
-    .unwrap();
-    config_home
-}
-
 fn status(config_home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_quicksearch-cli"))
-        .args(args)
-        .env("XDG_CONFIG_HOME", config_home)
-        .env("APPDATA", config_home)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+    common::cli(config_home).args(args).output().unwrap()
 }
 
 fn json_of(out: &Output) -> Value {
@@ -60,10 +45,15 @@ fn status_counts_what_the_index_holds_and_agrees_with_the_library() {
     assert_eq!(s["text_pending"].as_i64(), Some(lib.text_pending));
     assert_eq!(s["text_failed"].as_i64(), Some(lib.text_failed));
     assert!(lib.with_text > 0 && lib.with_text < 40, "{lib:?}");
-    assert_eq!(
-        lib.text_pending,
-        quicksearch_core::cli::pending_content_count(&db.to_string_lossy()).unwrap()
-    );
+    let pending: i64 = quicksearch_core::db::open_existing(&db.to_string_lossy(), false)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE content_state = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(lib.text_pending, pending);
     let on_disk = std::fs::metadata(&db).unwrap().len();
     assert!(s["bytes"].as_u64().is_some_and(|b| b >= on_disk), "{s}");
     // No full run has finished on a seeded index.

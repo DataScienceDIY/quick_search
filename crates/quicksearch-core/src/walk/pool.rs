@@ -21,9 +21,9 @@ pub(super) struct Queue {
     /// prefetching.
     pub(super) dirs_ready: usize,
     pub(super) active: usize,
-    /// Canonical directories already queued: collapses overlapping roots and
-    /// tells the vanished sweep which directories the walk reached. Queued,
-    /// not read: only an [`exhausted`](Queue::exhausted) walk read them all.
+    /// Canonical directories already queued: tells the vanished sweep which
+    /// directories the walk reached. Queued, not read: only an
+    /// [`exhausted`](Queue::exhausted) walk read them all.
     pub(super) seen_dirs: HashSet<PathBuf>,
     pub(super) done: bool,
     /// Set only by the idle proof, never by a stop or a shutdown: the walk ran
@@ -39,6 +39,9 @@ impl Queue {
 
 pub(super) struct Shared {
     pub(super) queue: Mutex<Queue>,
+    /// One for the workers and the prefetcher alike. Apart, with a wake only
+    /// for whom a change concerns, measured no better at 4 workers and 25%
+    /// slower at 16 (`indexprobe warm`, `/usr`, 492k files).
     pub(super) idle: Condvar,
     pub(super) stats: WorkerStats,
 }

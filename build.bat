@@ -13,7 +13,7 @@ rem     from bundled C sources, so a C toolchain is required;
 rem   * Perl - OpenSSL's Configure is a Perl script, and rusqlite's
 rem     bundled-sqlcipher-vendored-openssl feature builds OpenSSL;
 rem   * the Rust toolchain, via rustup.
-rem NASM is optional: openssl-src uses it for assembly optimisations when it is
+rem NASM is optional: openssl-src uses it for assembly optimizations when it is
 rem on PATH and builds without it otherwise.
 setlocal EnableExtensions
 
@@ -60,7 +60,7 @@ echo   build.bat --no-run       stop after the build
 echo   build.bat --check        report dependency status; install and build nothing
 echo   build.bat -- ^<args^>      pass everything after -- to the launched binary
 echo.
-echo Anything unrecognised ends option parsing and reaches the binary; use --
+echo Anything unrecognized ends option parsing and reaches the binary; use --
 echo for arguments that look like flags.
 exit /b 0
 
@@ -143,7 +143,7 @@ if "%MODE%"=="check" (
     goto nasm_done
 )
 if not defined WINGET goto nasm_skip
-echo ==^> Installing NASM ^(optional: OpenSSL assembly optimisations^)
+echo ==^> Installing NASM ^(optional: OpenSSL assembly optimizations^)
 winget install -e --id NASM.NASM --accept-source-agreements --accept-package-agreements
 if errorlevel 1 goto nasm_skip
 if not exist "%ProgramFiles%\NASM\nasm.exe" goto nasm_skip
@@ -152,9 +152,9 @@ if not exist "%ProgramFiles%\NASM\nasm.exe" goto nasm_skip
 set "PATH=%ProgramFiles%\NASM;%PATH%"
 goto nasm_done
 
-rem Never fatal: OpenSSL falls back to a build without assembly optimisations.
+rem Never fatal: OpenSSL falls back to a build without assembly optimizations.
 :nasm_skip
-echo build: NASM unavailable; OpenSSL will build without assembly optimisations.
+echo build: NASM unavailable; OpenSSL will build without assembly optimizations.
 goto nasm_done
 
 :nasm_ok

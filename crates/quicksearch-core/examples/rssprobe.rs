@@ -10,7 +10,7 @@
 //! ./target/release/examples/rssprobe $(pgrep -x quicksearch) 60 250
 //! ```
 //!
-//! Do not optimise `VmRSS`, the figure every monitor shows: it is mostly
+//! Do not optimize `VmRSS`, the figure every monitor shows: it is mostly
 //! `Shared_Clean`, shared and droppable. Act on `RssAnon` (heap and thread
 //! stacks, what this codebase allocates) and `Private_Dirty` (what the
 //! process costs the machine). The `glibc heap` line says whether an

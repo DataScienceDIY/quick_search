@@ -1,12 +1,12 @@
 //! How `hash_length` trades bytes read per file against false duplicates.
 //!
-//! The index identifies a file as `sha256(size ‖ first hash_length bytes)`,
-//! so one number decides both. Collisions are measured over `1..32 KiB`
-//! against the 32 KiB baseline, which is right by definition; `--verify`
-//! reads the baseline's groups byte for byte and reports how many of those
-//! were wrong too. The `+tail` columns apply the Duplicates tab's tail check
-//! (`search::split_by_tail`) at each sample size, the tail as long as the
-//! head.
+//! The index identifies a file by `sha256(size ‖ first hash_length bytes)`, of
+//! which it keeps the first half, so one number decides both. Collisions are
+//! measured over `1..32 KiB` against the 32 KiB baseline, which is right by
+//! definition; `--verify` reads the baseline's groups byte for byte and
+//! reports how many of those were wrong too. The `+tail` columns apply the
+//! Duplicates tab's tail check (`search::split_by_tail`) at each sample size,
+//! the tail as long as the head.
 //!
 //! ```text
 //! cargo build -p quicksearch-core --example hashprobe --release
@@ -36,7 +36,6 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use quicksearch_core::config::{Config, IgnoreSet};
-use quicksearch_core::extract::Registry;
 use quicksearch_core::file_handling::{content_extractable, filtered_walk, UnreadableDirs};
 use quicksearch_core::mime::guess_mime_from_head;
 use quicksearch_core::textenc::looks_like_text;
@@ -97,7 +96,7 @@ struct ScanErrors {
 /// the last 32 KiB) once, and derive every sample size's answer from them, so
 /// the six answers are consistent with each other as six separate runs could
 /// not be.
-fn scan_one(path: &Path, size: u64, config: &Config, registry: &Registry) -> Option<Scan> {
+fn scan_one(path: &Path, size: u64, config: &Config) -> Option<Scan> {
     let base = SWEEP[BASE] as u64;
     let mut head = vec![0u8; size.min(base) as usize];
     let mut file = File::open(path).ok()?;
@@ -146,7 +145,7 @@ fn scan_one(path: &Path, size: u64, config: &Config, registry: &Registry) -> Opt
     }
 
     let extractable = size <= config.processing.maximum_text_file_size
-        && content_extractable(path, base_mime, config, registry);
+        && content_extractable(path, base_mime, config);
 
     Some(Scan {
         size,
@@ -159,7 +158,7 @@ fn scan_one(path: &Path, size: u64, config: &Config, registry: &Registry) -> Opt
 }
 
 /// Scan `roots` with the default config, `workers` at a time. A bounded
-/// channel keeps a million pending paths from materialising at once, and each
+/// channel keeps a million pending paths from materializing at once, and each
 /// worker's results merge once at the end.
 fn scan(
     roots: &[String],
@@ -180,8 +179,6 @@ fn scan(
             let rx = Arc::clone(&rx);
             let done = &done;
             handles.push(scope.spawn(move || {
-                // Building a registry per worker is cheaper than sharing one.
-                let registry = Registry::default_set();
                 let (mut paths, mut scans) = (Vec::new(), Vec::new());
                 let mut unreadable = 0u64;
                 loop {
@@ -192,7 +189,7 @@ fn scan(
                     }) else {
                         break;
                     };
-                    match scan_one(&path, size, config, &registry) {
+                    match scan_one(&path, size, config) {
                         Some(scan) => {
                             paths.push(path);
                             scans.push(scan);
@@ -906,7 +903,7 @@ mod tests {
     #[test]
     fn tail_digests_cover_what_the_tail_check_reads() {
         let dir = quicksearch_core::testutil::scratch_dir("hashprobe-tails");
-        let (config, registry) = (Config::default(), Registry::default_set());
+        let config = Config::default();
         let base = SWEEP[BASE];
         for size in [
             1,
@@ -923,7 +920,7 @@ mod tests {
             let body: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
             let path = dir.join(format!("{size}.bin"));
             std::fs::write(&path, &body).unwrap();
-            let scan = scan_one(&path, size as u64, &config, &registry).expect("scanned");
+            let scan = scan_one(&path, size as u64, &config).expect("scanned");
             for (tail, n) in scan.tails.iter().zip(SWEEP) {
                 let want: Sha = if size > n {
                     Sha256::digest(&body[n.max(size - n)..]).into()

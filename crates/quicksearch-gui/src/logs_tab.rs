@@ -62,8 +62,10 @@ impl LogsTab {
     }
 
     fn refresh(&mut self) {
-        self.lines = log::snapshot();
+        // Before the snapshot: a line landing between the two is then fetched
+        // twice, not missed.
         self.seen = log::recorded();
+        self.lines = log::snapshot();
         self.dropped = log::dropped();
         self.shown_key = None;
     }
@@ -133,8 +135,9 @@ impl LogsTab {
         if self.lines.is_empty() {
             ui.label(
                 egui::RichText::new(
-                    "Nothing logged yet. Warnings from indexing, watching folders and \
-                     opening files appear here, as they would in a terminal.",
+                    "Nothing logged yet. Reports from indexing, and warnings from \
+                     watching folders and opening files, appear here, as they would \
+                     in a terminal.",
                 )
                 .weak(),
             );

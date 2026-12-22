@@ -42,16 +42,7 @@ impl std::error::Error for TranslateError {}
 /// Escape a phrase for FTS5 MATCH: quotes doubled, wrapping quotes render
 /// all other MATCH metacharacters inert. Injection-safe by construction.
 pub fn quote_phrase(s: &str) -> String {
-    let mut buf = String::with_capacity(s.len() + 2);
-    buf.push('"');
-    for c in s.chars() {
-        if c == '"' {
-            buf.push('"');
-        }
-        buf.push(c);
-    }
-    buf.push('"');
-    buf
+    format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 /// SQL with anonymous `?` placeholders over alias `f`, plus bound values.
@@ -208,8 +199,8 @@ fn normalize_folder_value(value: &str) -> String {
 /// The bound `--path` sets: `dir`'s own files and everything beneath it,
 /// `dir` compared byte for byte once normalized as a `path:` value is. A range
 /// over the stored parents, never a `LIKE`: `LIKE` folds ASCII case, so a
-/// bound of `/r/Docs` took `/r/docs` too, another folder where case tells
-/// names apart, and a program holding results to a folder must get that
+/// bound of `/r/Docs` would take `/r/docs` too, another folder where case
+/// tells names apart, and a program holding results to a folder must get that
 /// folder's alone. Every stored parent ends in a separator, so the subtree is
 /// the parents from `dir` and a separator up to, and not including, `dir`
 /// and the character after the separator; nothing in `dir` is a wildcard.
@@ -460,7 +451,7 @@ mod tests {
     }
 
     /// Samoa skipped 2011-12-30 by moving from UTC-10 to UTC+14 at its
-    /// midnight: the missing day is empty, and its neighbours meet.
+    /// midnight: the missing day is empty, and its neighbors meet.
     #[test]
     fn a_skipped_day_matches_nothing() {
         let skipped = date("2011-12-30");

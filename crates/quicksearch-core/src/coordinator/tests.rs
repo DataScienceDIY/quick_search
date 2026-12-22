@@ -135,18 +135,20 @@ impl Fixture {
         rows_in(&self.db)
     }
 
+    /// Every stored path, sorted.
+    fn stored_paths(&self) -> Vec<String> {
+        let conn = db::open_existing(&self.db.to_string_lossy(), false).unwrap();
+        crate::testutil::stored_paths(&conn)
+    }
+
     fn outstanding_work(&self, config: &Config) -> IndexWork {
         crate::scope::outstanding_work(&self.db.to_string_lossy(), config).unwrap()
     }
 
-    fn stored_value(&self, key: &str) -> Option<String> {
+    /// The settings the index is recorded as built with.
+    fn stored_config(&self) -> Config {
         let conn = db::open_existing(&self.db.to_string_lossy(), false).unwrap();
-        conn.query_row(
-            "SELECT value FROM config_validation WHERE key = ?1",
-            [key],
-            |r| r.get(0),
-        )
-        .ok()
+        crate::scope::stored_config(&conn, &self.config).unwrap()
     }
 
     fn seed_index(&self) {
@@ -350,7 +352,7 @@ fn a_summary_stops_being_fresh_once_the_linger_is_up() {
 fn a_prune_never_records_settings_only_a_rebuild_can_satisfy() {
     let f = Fixture::new(false);
     let coord = f.indexed_pair();
-    let built_with = f.stored_value("hash_length").unwrap();
+    let built_with = f.config.processing.hash_length;
 
     let mut rebuilt = f.config.clone();
     rebuilt.processing.hash_length = f.config.processing.hash_length * 2;
@@ -366,8 +368,8 @@ fn a_prune_never_records_settings_only_a_rebuild_can_satisfy() {
     assert_eq!(f.file_count(), 1, "the log entry is pruned");
 
     assert_eq!(
-        f.stored_value("hash_length"),
-        Some(built_with),
+        f.stored_config().processing.hash_length,
+        built_with,
         "the recorded hash length still describes the stored hashes, so the \
          rebuild prompt survives an unrelated prune"
     );
@@ -490,6 +492,43 @@ fn a_stamp_from_the_future_is_treated_as_due() {
         Duration::from_secs(20),
         || coord.state().last_full_index.is_some_and(|t| t < ahead),
     );
+    coord.shutdown();
+}
+
+/// A failure within the day waits for its retry through a scheduled run, here
+/// one due at startup, and not through one somebody asks for.
+#[test]
+fn only_a_requested_run_retries_a_recent_failure() {
+    let mut f = Fixture::new(false);
+    // The NUL makes it undecodable.
+    std::fs::write(f.dir.join("bad.txt"), [0x68, 0x00, 0x69, 0xff]).unwrap();
+    f.seed_index();
+    let hour_ago = now_unix() - 3600;
+    f.stamp_last_index(hour_ago);
+    db::open_existing(&f.db.to_string_lossy(), true)
+        .unwrap()
+        .execute("UPDATE failed_files SET ts = ?1", [hour_ago as i64])
+        .unwrap();
+    f.config.indexing.auto_index = true;
+    f.config.indexing.reindex_interval_minutes = 1;
+    // A retry that fails again leaves a new record, dated now.
+    let failed_at = || -> Option<i64> {
+        db::open_existing(&f.db.to_string_lossy(), false)
+            .unwrap()
+            .query_row("SELECT ts FROM failed_files", [], |r| r.get(0))
+            .ok()
+    };
+
+    let coord = start_coord(f.config.clone());
+    wait_for("the scheduled run", Duration::from_secs(20), || {
+        coord.state().last_full_index.is_some_and(|t| t > hour_ago)
+    });
+    assert_eq!(failed_at(), Some(hour_ago as i64));
+
+    coord.reindex_now();
+    wait_for("the retry", Duration::from_secs(20), || {
+        failed_at().is_some_and(|t| t > hour_ago as i64)
+    });
     coord.shutdown();
 }
 
@@ -738,12 +777,7 @@ fn a_root_emptied_like_an_unplugged_drive_keeps_rows() {
         let entry = entry.unwrap();
         std::fs::rename(entry.path(), away.join(entry.file_name())).unwrap();
     }
-    let stored: Vec<PathBuf> = {
-        let conn = db::open_existing(&f.db.to_string_lossy(), false).unwrap();
-        let mut stmt = conn.prepare("SELECT parent || name FROM files").unwrap();
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
-        rows.map(|p| PathBuf::from(p.unwrap())).collect()
-    };
+    let stored = f.stored_paths().into_iter().map(PathBuf::from).collect();
     let coord = start_coord(f.config.clone());
     f.update_and_settle(&coord, stored, b.join("marker.txt"));
 
@@ -846,8 +880,8 @@ fn a_trickled_target_is_applied_by_max_defer() {
     coord.shutdown();
 }
 
-/// Reconciliation waits out a full run at the tick's pace. It used to poll
-/// every millisecond for the whole run, about 1000 ticks a second.
+/// Reconciliation waits out a full run at the tick's pace, never by asking
+/// for the next tick at once.
 #[test]
 fn a_config_change_during_a_run_does_not_busy_poll() {
     let f = Fixture::new(false);
@@ -930,16 +964,7 @@ fn a_file_created_under_a_symlinked_root_is_indexed_under_its_canonical_path() {
         .iter()
         .map(|name| crate::file_handling::path_to_db_string(&real.join(name)))
         .collect();
-    let conn = db::open_existing(&f.db.to_string_lossy(), false).unwrap();
-    let mut stmt = conn
-        .prepare("SELECT parent || name FROM files ORDER BY 1")
-        .unwrap();
-    let stored: Vec<String> = stmt
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(stored, want);
+    assert_eq!(f.stored_paths(), want);
     coord.shutdown();
 }
 
@@ -1109,9 +1134,9 @@ fn removing_an_offline_linked_root_keeps_its_target_recorded() {
     wait_for("the reconciliation", Duration::from_secs(20), || {
         matches!(coord.state().reconcile, Some(ReconcileState::Finished(_)))
     });
-    let stamped = f.stored_value("indexing_path").unwrap();
+    let stamped = f.stored_config().paths.indexing_paths;
     assert!(
-        stamped.split('\n').any(|root| root == recorded),
+        stamped.contains(&recorded),
         "the record forgot {}: {:?}",
         recorded,
         stamped
@@ -1302,10 +1327,10 @@ fn an_overflow_re_registers_the_watcher_and_schedules_a_run() {
     coord.shutdown();
 }
 
-/// A limit hit after an overflow was recorded used to be masked by it, and
-/// the watcher stayed Active over a tree it no longer covered. Now the
-/// overflow's fresh registration meets the limit and ends Disabled. Should
-/// the old watcher's own limit win the race instead, it ends there too.
+/// A recorded overflow masks a limit hit after it, so the overflow's fresh
+/// registration must meet the limit and end Disabled, or the watcher stays
+/// Active over a tree it does not cover. Should the old watcher's own limit
+/// win the race instead, it ends there too.
 #[test]
 fn an_overflow_with_a_standing_limit_ends_disabled() {
     let f = Fixture::new(true);
@@ -1754,7 +1779,6 @@ struct Slicer {
     f: Fixture,
     conn: Connection,
     ignore: Arc<IgnoreSet>,
-    registry: Registry,
     cancel: AtomicBool,
 }
 
@@ -1766,37 +1790,36 @@ impl Slicer {
             ignore: Arc::new(IgnoreSet::compile(&f.config.indexing.ignore_patterns).unwrap()),
             f,
             conn,
-            registry: Registry::default_set(),
             cancel: AtomicBool::new(false),
         }
     }
 
-    /// One slice; `true` if it owes a full run.
+    /// One slice, rolled back if it failed.
     fn slice(
         &mut self,
         queue: &mut inner::Debounced,
         resume: &mut HashMap<PathBuf, Option<PathBuf>>,
         deadline: Instant,
-    ) -> bool {
+    ) -> Result<(), String> {
         let cx = inner::SliceCx {
             config: &self.f.config,
             ignore: &self.ignore,
-            registry: &self.registry,
             cancel: &self.cancel,
             kills: crate::extract::sandbox::KillMark::now(),
-            targeted: false,
         };
         let tx = self.conn.transaction().unwrap();
-        let failed = inner::apply_slice(&tx, queue, resume, &cx, deadline);
-        tx.commit().unwrap();
-        failed
+        let applied = inner::apply_slice(&tx, queue, resume, &cx, deadline);
+        if applied.is_ok() {
+            tx.commit().unwrap();
+        }
+        applied
     }
 
     /// `events` applied in full by one unhurried slice.
     fn apply(&mut self, events: impl IntoIterator<Item = FsEvent>) {
         let mut queue = queued(events);
         let far = Instant::now() + Duration::from_secs(3600);
-        assert!(!self.slice(&mut queue, &mut HashMap::new(), far));
+        self.slice(&mut queue, &mut HashMap::new(), far).unwrap();
         assert!(queue.is_empty());
     }
 
@@ -1808,18 +1831,48 @@ impl Slicer {
 
     /// Every stored path, sorted.
     fn keys(&self) -> Vec<String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT parent || name FROM files")
-            .unwrap();
-        let mut keys: Vec<String> = stmt
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        keys.sort();
-        keys
+        crate::testutil::stored_paths(&self.conn)
     }
+}
+
+/// A slice stands or falls whole: the write that fails part-way through one
+/// file takes the files stored before it with it, and leaves the rest queued.
+/// Committed instead, the failed file would read as done with no text behind
+/// it; and after some failures SQLite has already rolled back by itself, so
+/// anything written later would commit on its own.
+#[test]
+fn a_failed_write_undoes_its_slice_and_keeps_what_was_not_reached() {
+    let mut s = Slicer::new();
+    let files: Vec<PathBuf> = (0..6).map(|i| s.write(&format!("f{i}.txt"))).collect();
+    s.apply(files[..1].iter().cloned().map(FsEvent::Create));
+    let before = s.keys();
+    assert_eq!(before.len(), 1);
+    // The third text stored from here on fails, as a full disk would fail it.
+    s.conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER full BEFORE INSERT ON documents_text \
+             WHEN (SELECT COUNT(*) FROM documents_text) = 3 \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+
+    let far = Instant::now() + Duration::from_secs(3600);
+    let mut queue = queued(files[1..].iter().cloned().map(FsEvent::Create));
+    let err = s.slice(&mut queue, &mut HashMap::new(), far).unwrap_err();
+    assert!(
+        err.starts_with("apply ") && err.contains("disk full"),
+        "{err}"
+    );
+    assert_eq!(s.keys(), before, "the two files stored before it went too");
+    let count = |sql: &str| -> i64 { s.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM documents_text"), 1);
+    assert_eq!(crate::testutil::fts_count(&s.conn, "txt"), 1);
+    assert_eq!(queue.upserts.len(), 2, "two files were never reached");
+
+    // Once the fault clears, those two apply.
+    s.conn.execute_batch("DROP TRIGGER full;").unwrap();
+    s.slice(&mut queue, &mut HashMap::new(), far).unwrap();
+    assert_eq!(s.keys().len(), 3);
 }
 
 /// The key the index stores for `p`, which must exist.
@@ -1871,7 +1924,7 @@ fn a_spent_deadline_applies_one_removal_per_slice_and_upserts_last() {
     ]);
     let mut resume = HashMap::new();
     let mut slice = |s: &mut Slicer, queue: &mut inner::Debounced| {
-        assert!(!s.slice(queue, &mut resume, Instant::now()));
+        s.slice(queue, &mut resume, Instant::now()).unwrap();
         (queue.removals.len(), queue.upserts.len(), s.keys().len())
     };
     assert_eq!(slice(&mut s, &mut queue), (1, 1, 1));
@@ -1895,7 +1948,7 @@ fn a_resume_point_under_a_removed_path_is_dropped() {
     ]);
     let mut queue = queued([FsEvent::Remove(d.clone()), FsEvent::Create(d.clone())]);
     let far = Instant::now() + Duration::from_secs(3600);
-    assert!(!s.slice(&mut queue, &mut resume, far));
+    s.slice(&mut queue, &mut resume, far).unwrap();
 
     assert_eq!(spelled(resume.keys()), spelled([&dd]));
     // Resumed after `m.txt`, the walk would have pruned `a.txt`.
@@ -1915,7 +1968,8 @@ fn a_rewalk_deletes_only_together_with_its_walk() {
     assert_eq!(s.keys(), [key_of(&a)]);
 
     let mut queue = queued([FsEvent::Remove(d.clone()), FsEvent::Create(d)]);
-    assert!(!s.slice(&mut queue, &mut HashMap::new(), Instant::now()));
+    s.slice(&mut queue, &mut HashMap::new(), Instant::now())
+        .unwrap();
     assert_eq!(s.keys(), [key_of(&a)], "the delete landed without its walk");
     assert!(
         queue.is_empty(),
@@ -1935,7 +1989,7 @@ fn a_walk_cut_in_its_first_turn_goes_on_sorted() {
     let d = s.f.dir.join("d");
     let mut queue = queued([FsEvent::Create(d.clone())]);
     let mut resume = HashMap::new();
-    assert!(!s.slice(&mut queue, &mut resume, Instant::now()));
+    s.slice(&mut queue, &mut resume, Instant::now()).unwrap();
     assert_eq!(s.keys().len(), 1);
     assert_eq!(resume, HashMap::from([(d, None)]));
 
@@ -1943,7 +1997,7 @@ fn a_walk_cut_in_its_first_turn_goes_on_sorted() {
     let mut slices = 1;
     while !queue.is_empty() {
         assert!(slices < 5, "a slice made no progress");
-        assert!(!s.slice(&mut queue, &mut resume, Instant::now()));
+        s.slice(&mut queue, &mut resume, Instant::now()).unwrap();
         slices += 1;
     }
     assert_eq!(slices, 5);
@@ -2030,7 +2084,7 @@ fn rebuild_leaves_a_foreign_file_and_reports() {
     coord.rebuild_index();
     wait_for("the refusal", Duration::from_secs(10), || {
         let activity = coord.state().activity;
-        matches!(activity, IndexingStatus::Error(why) if why.contains(db::FOREIGN_DB_PREFIX))
+        matches!(activity, IndexingStatus::Error(why) if why.contains("not a QuickSearch index"))
     });
     coord.shutdown();
     assert_eq!(std::fs::read(&f.db).unwrap(), before);
@@ -2047,7 +2101,7 @@ fn clear_index_leaves_a_foreign_file() {
     assert!(
         matches!(&state.activity, IndexingStatus::Error(why)
             if why.starts_with("could not clear the index: ")
-                && why.contains(db::FOREIGN_DB_PREFIX)),
+                && why.contains("not a QuickSearch index")),
         "{:?}",
         state.activity
     );
@@ -2306,8 +2360,7 @@ fn switching_back_to_an_existing_index_republishes_its_stamp() {
 }
 
 /// A rebuild asked for mid-run waits out the stop, maintenance included,
-/// then deletes and runs. It used to unlink under the running pass and, in
-/// manual mode, start nothing at all.
+/// then deletes and runs, in manual mode too.
 #[test]
 fn rebuild_during_a_run_starts_a_new_run() {
     use rusqlite::OptionalExtension;

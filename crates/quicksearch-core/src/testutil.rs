@@ -1,6 +1,7 @@
-//! Scratch directories for tests. Public and `#[doc(hidden)]` rather than
-//! `#[cfg(test)]`: the `tests/` binaries and the GUI crate are separate
-//! compilation units, so a test-gated item would be invisible to them.
+//! Shared fixtures and measurement helpers for the tests, benches and probes.
+//! Public and `#[doc(hidden)]` rather than `#[cfg(test)]`: those binaries and
+//! the GUI crate are separate compilation units, so a test-gated item would be
+//! invisible to them.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +11,45 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// The compressed body [`crate::db::repo::store_pending_text`] wants.
 pub fn zstd_of(text: &str) -> Option<Vec<u8>> {
     crate::db::repo::encode_one(text).expect("zstd encode")
+}
+
+/// A `text/plain` row that wants content; tests vary it with struct update
+/// syntax.
+pub fn text_row<'a>(parent: &'a str, name: &'a str) -> crate::db::repo::NewFile<'a> {
+    crate::db::repo::NewFile {
+        name,
+        parent,
+        size: 1,
+        mtime: 1,
+        mime: Some("text/plain"),
+        ftype: crate::mime::FileType::TEXT,
+        hash: None,
+        needs_content: true,
+    }
+}
+
+/// A row no extractor claims: born `STATE_NA`.
+pub fn na_row<'a>(parent: &'a str, name: &'a str) -> crate::db::repo::NewFile<'a> {
+    crate::db::repo::NewFile {
+        mime: None,
+        ftype: crate::mime::FileType::EMPTY,
+        needs_content: false,
+        ..text_row(parent, name)
+    }
+}
+
+/// Every stored path, sorted by path rather than by the index's own
+/// `(parent, name)` order, which groups by directory.
+pub fn stored_paths(conn: &rusqlite::Connection) -> Vec<String> {
+    let mut stmt = conn
+        .prepare("SELECT parent || name FROM files ORDER BY 1")
+        .expect("prepare the path query");
+    let paths = stmt
+        .query_map([], |r| r.get(0))
+        .expect("path query")
+        .collect::<Result<_, _>>()
+        .expect("path rows");
+    paths
 }
 
 /// Old enough that a failure investigated the next morning has its tree.
@@ -62,7 +102,6 @@ fn sweep_stale() {
 /// Never cleaned up, because a failing test's tree is most of the evidence;
 /// long-dead runs' trees are swept once per process instead (see
 /// [`sweep_stale`]).
-#[doc(hidden)]
 pub fn scratch_dir(tag: &str) -> PathBuf {
     static SWEPT: std::sync::Once = std::sync::Once::new();
     SWEPT.call_once(sweep_stale);
@@ -80,13 +119,11 @@ pub fn scratch_dir(tag: &str) -> PathBuf {
 
 /// [`scratch_dir`] canonicalized: on macOS `/tmp` is a symlink to
 /// `/private/tmp`, so an uncanonicalized root and a walked path disagree.
-#[doc(hidden)]
 pub fn scratch_dir_canonical(tag: &str) -> PathBuf {
     std::fs::canonicalize(scratch_dir(tag)).expect("canonicalize scratch dir")
 }
 
 /// Write `body` to `path`, creating parent directories as needed.
-#[doc(hidden)]
 pub fn touch(path: &std::path::Path, body: &[u8]) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create parent dir");
@@ -99,7 +136,6 @@ pub fn touch(path: &std::path::Path, body: &[u8]) {
 /// comes early and, on a loaded machine, looks before it comes. The first
 /// polls are close together for events that land in milliseconds, then back
 /// off to 100 ms.
-#[doc(hidden)]
 pub fn eventually(timeout: std::time::Duration, check: impl Fn() -> bool) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     let mut nap = std::time::Duration::from_millis(5);
@@ -116,13 +152,40 @@ pub fn eventually(timeout: std::time::Duration, check: impl Fn() -> bool) -> boo
 }
 
 /// [`eventually`], failing the test with `what` once `timeout` passes.
-#[doc(hidden)]
 pub fn wait_for(what: &str, timeout: std::time::Duration, check: impl Fn() -> bool) {
     assert!(eventually(timeout, check), "timed out waiting for {}", what);
 }
 
+/// Poll `service` every `every` until the run it just started is over, giving
+/// each status to `each` first. `Idle` is the end of the post-run maintenance
+/// pass, and unambiguous: `start_indexing` claims the status before it
+/// returns. Panics on a failed run, or after `timeout`.
+pub fn run_to_idle(
+    service: &crate::indexing::IndexingService,
+    timeout: std::time::Duration,
+    every: std::time::Duration,
+    mut each: impl FnMut(&crate::indexing::IndexingStatus),
+) {
+    use crate::indexing::IndexingStatus;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let status = service.get_status();
+        each(&status);
+        match status {
+            IndexingStatus::Idle => return,
+            IndexingStatus::Error(e) => panic!("indexing failed: {}", e),
+            _ => {}
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run did not reach Idle within {:?}",
+            timeout
+        );
+        std::thread::sleep(every);
+    }
+}
+
 /// Set `path`'s modified time.
-#[doc(hidden)]
 pub fn set_mtime(path: &std::path::Path, time: std::time::SystemTime) -> std::io::Result<()> {
     std::fs::File::options()
         .write(true)
@@ -132,7 +195,6 @@ pub fn set_mtime(path: &std::path::Path, time: std::time::SystemTime) -> std::io
 
 /// Date `path` a day before 1970, and say whether the filesystem kept that:
 /// some refuse a pre-epoch time or clamp it, and tests must tolerate that.
-#[doc(hidden)]
 pub fn backdate_before_1970(path: &std::path::Path) -> bool {
     let day = std::time::Duration::from_secs(86_400);
     set_mtime(path, std::time::UNIX_EPOCH - day).is_ok()
@@ -146,7 +208,6 @@ pub fn backdate_before_1970(path: &std::path::Path) -> bool {
 /// to the cloud filter driver; this is the one a test can set. The bytes stay
 /// local and readable, so only the placeholder check keeps them unread.
 #[cfg(windows)]
-#[doc(hidden)]
 pub fn mark_offline(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
@@ -170,7 +231,6 @@ pub fn mark_offline(path: &std::path::Path) -> std::io::Result<()> {
 /// different file can really have. That is the collision the walk and watcher
 /// screens prevent; pair with [`lossy_twin`] to reproduce it. Some
 /// filesystems (FAT, exFAT) refuse the name, and tests must tolerate that.
-#[doc(hidden)]
 pub fn unrepresentable_name(stem: &str, suffix: &str) -> std::ffi::OsString {
     #[cfg(unix)]
     {
@@ -193,13 +253,11 @@ pub fn unrepresentable_name(stem: &str, suffix: &str) -> std::ffi::OsString {
 
 /// The representable name [`unrepresentable_name`] collapses to under
 /// `to_string_lossy`.
-#[doc(hidden)]
 pub fn lossy_twin(stem: &str, suffix: &str) -> String {
     format!("{}\u{FFFD}{}", stem, suffix)
 }
 
 /// Power-of-two bucket, so memory-map sizes group by what allocated them.
-#[doc(hidden)]
 pub fn size_class(bytes: u64) -> String {
     match bytes / (1024 * 1024) {
         0 => "< 1 MiB".to_string(),
@@ -207,7 +265,6 @@ pub fn size_class(bytes: u64) -> String {
     }
 }
 
-#[doc(hidden)]
 pub fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
@@ -346,7 +403,7 @@ pub struct SeedSpec {
     /// [`crate::db::schema::PAGE_SIZE`]. Installed as a process-global
     /// override for the whole seed and left installed, because a keyed file
     /// cannot be reopened without it (see
-    /// [`crate::db::set_page_size_override`]).
+    /// [`crate::db::set_profile_override`]).
     pub page_size: Option<i64>,
     /// Override FTS5's `pgsz` before a single row is written. `None` keeps the
     /// schema's choice for this key state, as a harness measuring the product
@@ -382,7 +439,7 @@ pub struct SeedSpec {
 }
 
 /// The single-extension corpus every harness but `contentprobe` seeds.
-pub const EXT_PLAIN: &[(&str, &str)] = &[("txt", "text/plain")];
+const EXT_PLAIN: &[(&str, &str)] = &[("txt", "text/plain")];
 
 impl Default for SeedSpec {
     fn default() -> SeedSpec {
@@ -415,9 +472,9 @@ impl Default for SeedSpec {
 /// before the first row, autocheckpoint off, the run's WAL cap between
 /// commits (`indexing::WalGuard`: the default `maximum_wal_size`, lowered as
 /// a run lowers it on a volume short of space), the run's tail checkpoint
-/// after the last commit, then its finalize merge. It records the root counts a completed run would,
-/// under `/seed`, so a search connection opens at the cache ceiling it ships
-/// with for this many files.
+/// after the last commit, then its finalize merge. It records the root counts
+/// a completed run would, under `/seed`, so a search connection opens at the
+/// cache ceiling it ships with for this many files.
 ///
 /// Scratch therefore peaks near the cap plus the database, not at every
 /// commit's pages piled into one log; `commit_every = 0` is one transaction,
@@ -429,12 +486,11 @@ pub fn seed_index(path: &std::path::Path, spec: &SeedSpec) {
 
     // Before the open: the profile decides how the file is created, and on a
     // keyed file whether it can be read at all.
-    if let Some(page_size) = spec.page_size {
-        crate::db::set_page_size_override(page_size);
-    }
-    if let Some(hmac) = spec.hmac {
-        crate::db::set_hmac_mode_override(hmac);
-    }
+    let current = crate::db::key::current_profile();
+    crate::db::set_profile_override(crate::db::schema::Profile {
+        page_size: spec.page_size.unwrap_or(current.page_size),
+        hmac: spec.hmac.unwrap_or(current.hmac),
+    });
     let processing = crate::config::ProcessingConfig::default();
     let db_path = path.to_str().unwrap();
     let conn = crate::db::open_or_recreate(db_path, &processing).unwrap();
@@ -454,17 +510,11 @@ pub fn seed_index(path: &std::path::Path, spec: &SeedSpec) {
         .unwrap();
     let mut wal = crate::indexing::WalGuard::new(&processing, db_path);
     let mut rng = Lcg::new(0x5eed);
-    let ext_mix = if spec.ext_mix.is_empty() {
-        EXT_PLAIN
-    } else {
-        spec.ext_mix
-    };
     // A row gets content only if an extractor would claim its MIME, so the
     // seeded `content_state` is what a real run under an unfiltered config
     // leaves. Otherwise a mixed corpus would disagree with its own
     // configuration, and the first reconcile would spend its time repairing
     // the seed rather than applying the edit.
-    let registry = crate::extract::Registry::default_set();
     // Spacing, not a random draw: a cluster at the front would let a pass
     // stop early and report a fraction of the work a real rare query costs.
     let name_stride = spec.files / spec.needle_names.max(1);
@@ -480,7 +530,7 @@ pub fn seed_index(path: &std::path::Path, spec: &SeedSpec) {
         // Extension and MIME move together: a row named `.pdf` with MIME
         // `text/plain` would let `content_extractable`'s two halves disagree,
         // and a content filter tests exactly that agreement.
-        let (ext, mime) = ext_mix[i % ext_mix.len()];
+        let (ext, mime) = spec.ext_mix[i % spec.ext_mix.len()];
         let name = if spec.needle_names > 0 && i % name_stride.max(1) == 0 {
             format!("{}-{}-{:07}.{}", w1, NEEDLE, i, ext)
         } else {
@@ -505,13 +555,13 @@ pub fn seed_index(path: &std::path::Path, spec: &SeedSpec) {
             } else {
                 i
             };
-            std::array::from_fn::<u8, 32, _>(|b| {
+            std::array::from_fn::<u8, 16, _>(|b| {
                 ((group as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (b % 8 * 8)) as u8
             })
         });
         // `needs_content` rows are born `STATE_PENDING`, so skipping the
         // `store_pending_text` below leaves one in the queue.
-        let needs_content = i % spec.content_every.max(1) == 0 && registry.supports(mime);
+        let needs_content = i % spec.content_every.max(1) == 0 && crate::extract::supports(mime);
         let extracted = needs_content && (spec.pending_every == 0 || i % spec.pending_every != 0);
         let id = insert_file(
             &tx,
@@ -720,9 +770,9 @@ const ARM_SHAPES: [(&str, bool, Option<i64>, &str); 4] = [
     ("keyed, as shipped", true, None, "keyed"),
 ];
 
-/// One seeded index in a plain-vs-keyed comparison: `tests/encrypted_size.rs`
-/// gates four of them on size, and `benches/page_geometry.rs` sweeps page
-/// sizes across them. Defined once so the harnesses report on the same shape.
+/// One seeded index, plain or keyed, as the size test, the benches and the
+/// seeded probes compare them. Defined once so the harnesses report on the
+/// same shape.
 pub struct Arm {
     pub what: String,
     pub keyed: bool,
@@ -770,17 +820,19 @@ impl Arm {
     }
 
     /// Run `f` with this arm's key and profile installed process-wide, then
-    /// restore the shipped ones. Every open must be wrapped: all three are
+    /// restore the shipped ones. Every open must be wrapped: both are
     /// process-globals, and an index seeded under them and opened without them
     /// fails as a wrong password.
     pub fn with_key<T>(&self, f: impl FnOnce() -> T) -> T {
+        use crate::db::schema::{Profile, PROFILE};
         crate::db::set_process_key(self.keyed.then(measurement_key));
-        crate::db::set_page_size_override(self.page_size.unwrap_or(crate::db::schema::PAGE_SIZE));
-        crate::db::set_hmac_mode_override(self.hmac.unwrap_or(crate::db::schema::HMAC_MODE));
+        crate::db::set_profile_override(Profile {
+            page_size: self.page_size.unwrap_or(PROFILE.page_size),
+            hmac: self.hmac.unwrap_or(PROFILE.hmac),
+        });
         let out = f();
         crate::db::set_process_key(None);
-        crate::db::set_page_size_override(crate::db::schema::PAGE_SIZE);
-        crate::db::set_hmac_mode_override(crate::db::schema::HMAC_MODE);
+        crate::db::set_profile_override(PROFILE);
         out
     }
 
@@ -792,7 +844,7 @@ impl Arm {
         }
     }
 
-    /// A search connection on this arm, at the production pragma profile and
+    /// A search connection on this arm, with the production pragmas and
     /// the cache ceiling the counts [`seed_index`] records give it.
     pub fn open_search(&self) -> rusqlite::Connection {
         self.with_key(|| {

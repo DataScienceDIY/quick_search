@@ -170,28 +170,14 @@ fn names_an_index_file(config: &Config, ev: &FsEvent) -> bool {
     }
 }
 
-/// Log a failed apply of `what` by the queue's policy: a targeted failure
-/// only logs, a pending one also schedules a full run. `true` for the latter.
-fn apply_failed(targeted: bool, what: &str, e: impl std::fmt::Display) -> bool {
-    if targeted {
-        crate::log_warn!("coordinator: targeted {}: {}", what, e);
-    } else {
-        crate::log_warn!("coordinator: {}: {}; scheduling full run", what, e);
-    }
-    !targeted
-}
-
 /// What one [`apply_slice`] reads besides its queue.
 pub(super) struct SliceCx<'a> {
     pub(super) config: &'a Config,
     /// The last set that compiled, so a bad live glob cannot stall the queue.
     pub(super) ignore: &'a Arc<IgnoreSet>,
-    pub(super) registry: &'a Registry,
     pub(super) cancel: &'a AtomicBool,
     /// Read before the turn's stop check ([`crate::incremental::Budget::kills`]).
     pub(super) kills: KillMark,
-    /// Which failure policy applies ([`apply_failed`]).
-    pub(super) targeted: bool,
 }
 
 /// Apply `queue` until `deadline`, inside `tx`: removals first, then, once
@@ -206,16 +192,17 @@ pub(super) struct SliceCx<'a> {
 /// drops the two together, never the walk alone. A directory walk the
 /// deadline cuts short goes back into the queue with its entry in
 /// `resume_from`, so one `mv` of a large tree cannot hold the command loop,
-/// or the shutdown behind it, indefinitely. `true` if an apply failed in a
-/// way that owes a full run.
+/// or the shutdown behind it, indefinitely.
+///
+/// The first failed write ends the call: `tx` must then be rolled back, since
+/// it may hold half a file. What was not reached stays queued.
 pub(super) fn apply_slice(
     tx: &Transaction<'_>,
     queue: &mut Debounced,
     resume_from: &mut HashMap<PathBuf, Option<PathBuf>>,
     cx: &SliceCx<'_>,
     deadline: Instant,
-) -> bool {
-    let mut failed = false;
+) -> Result<(), String> {
     let scope = Scope::new(cx.config, cx.ignore.clone());
     // Moved out, not cloned: what the deadline leaves goes back, so a storm's
     // queue is not copied whole on every slice. Measured (200k targeted
@@ -225,49 +212,46 @@ pub(super) fn apply_slice(
         // A walk under a removed path starts over: its tree is gone, or new.
         resume_from.retain(|walked, _| !walked.starts_with(&path));
         let rewalk = queue.upserts.get(&path) == Some(&true);
-        if let Err(e) = crate::incremental::remove_path(tx, &path, rewalk) {
-            // The path leaves the queue either way: retrying a failed write
-            // every tick is worse, and the full run recovers the rows.
-            failed |= apply_failed(cx.targeted, "remove", e);
-        }
-        if rewalk {
-            let finished = upsert_turn(tx, &path, true, resume_from, cx, &scope, deadline)
-                .unwrap_or_else(|e| {
-                    failed |= apply_failed(cx.targeted, &format!("apply {}", path.display()), e);
-                    true
+        // The path leaves the queue even if its write fails: retrying it every
+        // tick is worse, and the full run recovers the rows.
+        let mut applied = crate::incremental::remove_path(tx, &path, rewalk)
+            .map_err(|e| format!("remove: {}", e));
+        if applied.is_ok() && rewalk {
+            queue.upserts.remove(&path);
+            applied =
+                upsert_turn(tx, &path, true, resume_from, cx, &scope, deadline).map(|finished| {
+                    if !finished {
+                        queue.upserts.insert(path, true);
+                    }
                 });
-            if finished {
-                queue.upserts.remove(&path);
-            }
         }
-        if Instant::now() >= deadline {
+        if applied.is_err() || Instant::now() >= deadline {
             queue.removals.extend(removals);
-            return failed;
+            return applied;
         }
     }
 
     let mut upserts = std::mem::take(&mut queue.upserts).into_iter();
+    let mut applied = Ok(());
     for (path, walk) in upserts.by_ref() {
-        let finished = upsert_turn(tx, &path, walk, resume_from, cx, &scope, deadline)
-            .unwrap_or_else(|e| {
-                failed |= apply_failed(cx.targeted, &format!("apply {}", path.display()), e);
-                true
-            });
-        if !finished {
-            queue.upserts.insert(path, walk);
-            break;
+        match upsert_turn(tx, &path, walk, resume_from, cx, &scope, deadline) {
+            Ok(true) if Instant::now() < deadline => continue,
+            Ok(true) => {}
+            Ok(false) => {
+                queue.upserts.insert(path, walk);
+            }
+            Err(e) => applied = Err(e),
         }
-        if Instant::now() >= deadline {
-            break;
-        }
+        break;
     }
     queue.upserts.extend(upserts);
-    failed
+    applied
 }
 
 /// One turn of the upsert of `path`, resumed if `resume_from` has an entry
 /// for it. `Ok(false)` if the deadline cut a walk short: the entry is
-/// recorded again, and the caller keeps the path queued.
+/// recorded again, and the caller keeps the path queued. An error names the
+/// path.
 fn upsert_turn(
     tx: &Transaction<'_>,
     path: &std::path::Path,
@@ -285,8 +269,8 @@ fn upsert_turn(
         resumed: resume.is_some(),
         after: resume.flatten(),
     };
-    let applied =
-        crate::incremental::upsert_path(tx, path, walk, cx.config, scope, cx.registry, &budget)?;
+    let applied = crate::incremental::upsert_path(tx, path, walk, cx.config, scope, &budget)
+        .map_err(|e| format!("apply {}: {}", path.display(), e))?;
     match applied {
         Applied::Done => Ok(true),
         Applied::Unfinished { after } => {
@@ -301,10 +285,12 @@ static NO_ROOTS: crate::log::Throttle = crate::log::Throttle::new(3);
 static NESTED_ROOTS: crate::log::Throttle = crate::log::Throttle::new(3);
 static START_FAILURES: crate::log::Throttle = crate::log::Throttle::new(3);
 
-/// How a refusal to start a full run is reported; see [`Inner::refuse`].
+/// Who asked for a full run: how a refusal to start it is reported (see
+/// [`Inner::refuse`]), and which failed files it tries again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunTrigger {
-    /// User action; a refusal owes them an answer.
+    /// User action; a refusal owes them an answer, and every failed file is
+    /// tried again at once.
     Requested,
     /// Periodic timer or self-scheduled repair; one log line, then quiet.
     Scheduled,
@@ -332,10 +318,10 @@ pub(super) struct Inner {
     /// Survives [`Inner::clear_pending`] and applies in manual mode: it keeps
     /// the rows a user is *reading* in step with the disk.
     pub(super) targeted: Debounced,
-    /// The directory events a turn's budget cut short, keyed by the event's
-    /// path: each is walked sorted from then on, after the last path it
-    /// wrote, or from the start for `None` (the first turn walks unsorted,
-    /// which leaves no resume point).
+    /// The directory events of `pending` a turn's budget cut short (`targeted`
+    /// walks no directory), keyed by the event's path: each is walked sorted
+    /// from then on, after the last path it wrote, or from the start for
+    /// `None` (the first turn walks unsorted, which leaves no resume point).
     pub(super) resume_from: HashMap<PathBuf, Option<PathBuf>>,
     pub(super) needs_full_run: bool,
     pub(super) run_retry: Backoff,
@@ -364,7 +350,6 @@ pub(super) struct Inner {
     /// The last set that compiled. Shared with the watcher, which filters
     /// registrations by it, and with each queue turn's [`Scope`].
     pub(super) ignore: Arc<IgnoreSet>,
-    pub(super) registry: Registry,
     pub(super) mode: IndexMode,
 }
 
@@ -534,7 +519,7 @@ impl Inner {
         // like the watcher's queue, or a growing file on screen, re-sent on
         // every live refresh, is re-read, hashed and re-indexed every tick.
         if !self.targeted.is_empty() && self.targeted.settled(&self.watcher_config) {
-            self.apply_targeted();
+            self.apply_queue(true);
             worked = true;
         }
 
@@ -560,7 +545,7 @@ impl Inner {
             && !self.needs_full_run
             && self.pending.settled(&self.watcher_config)
         {
-            self.apply_pending();
+            self.apply_queue(false);
             worked = true;
         }
 
@@ -628,33 +613,28 @@ impl Inner {
     /// it asked for once it is finished.
     fn apply_work(&mut self) {
         self.was_busy = true;
-        let mut conn = match self.ensure_write_conn() {
-            Ok(conn) => conn,
-            Err(e) => {
-                crate::log_warn!("coordinator: reconcile unavailable ({}); scheduling run", e);
-                self.pending_work = None;
-                self.needs_full_run = true;
-                return;
-            }
-        };
-        let Some(mut cursor) = self.pending_work.take() else {
+        if let Err(e) = self.ensure_write_conn() {
+            crate::log_warn!("coordinator: reconcile unavailable ({}); scheduling run", e);
+            self.pending_work = None;
+            self.needs_full_run = true;
+            return;
+        }
+        let (Some(conn), Some(mut cursor)) = (self.write_conn.as_mut(), self.pending_work.take())
+        else {
             return;
         };
         let outcome = {
             // Armed only for the slice; the cancellation must not end whatever
             // else this connection runs.
-            let _armed = db::InterruptGuard::arm(&self.reconcile_stop.interrupt, &conn);
+            let _armed = db::InterruptGuard::arm(&self.reconcile_stop.interrupt, conn);
             crate::scope::advance(
-                &mut conn,
+                conn,
                 &self.config,
-                &self.registry,
                 &mut cursor,
                 Instant::now() + crate::scope::SLICE,
                 &self.reconcile_stop.cancel,
             )
         };
-        // Restored before anything below: `start_full_run` takes it back.
-        self.write_conn = Some(conn);
         match outcome {
             // A cancelled statement fails like any other; ask our own flag.
             Err(_) if self.reconcile_stop.cancelled() => {
@@ -683,26 +663,24 @@ impl Inner {
             return;
         }
         self.reconcile_done = Some((cursor.progress(), Instant::now()));
-        if let Some(conn) = self.write_conn.as_ref() {
-            // A recorded root stays recorded unless this pass dropped it by
-            // that spelling. An offline root configured through a link was
-            // dropped by the link's, which owns no rows; forgetting its target
-            // would orphan them. The next run's reconcile drops the target,
-            // by its recorded spelling, once every configured root resolves.
-            let stamped = crate::scope::stored_config(conn, &self.config).and_then(|stored| {
-                let mut roots = self.config.normalized_indexing_paths();
-                roots.extend(
-                    stored
-                        .normalized_indexing_paths()
-                        .into_iter()
-                        .filter(|root| !cursor.work().drop_roots.contains(root)),
-                );
-                let roots: Vec<String> = roots.into_iter().collect();
-                IndexingService::stamp_reconciled(conn, &self.config, &roots)
-            });
-            if let Err(e) = stamped {
-                crate::log_warn!("coordinator: record reconciled configuration: {}", e);
-            }
+        // A recorded root stays recorded unless this pass dropped it by that
+        // spelling. An offline root configured through a link was dropped by
+        // the link's, which owns no rows; forgetting its target would orphan
+        // them. The next run's reconcile drops the target, by its recorded
+        // spelling, once every configured root resolves.
+        let stamped = crate::scope::stored_config(conn, &self.config).and_then(|stored| {
+            let mut roots = self.config.normalized_indexing_paths();
+            roots.extend(
+                stored
+                    .normalized_indexing_paths()
+                    .into_iter()
+                    .filter(|root| !cursor.work().drop_roots.contains(root)),
+            );
+            let roots: Vec<String> = roots.into_iter().collect();
+            crate::scope::record_config(conn, &self.config, &roots)
+        });
+        if let Err(e) = stamped {
+            crate::log_warn!("coordinator: record reconciled configuration: {}", e);
         }
         if cursor.deleted > 0 || cursor.recontented > 0 {
             crate::log_info!(
@@ -720,103 +698,86 @@ impl Inner {
     /// Drop the event queue and its timers (see [`Debounced::clear`]).
     fn clear_pending(&mut self) {
         self.pending.clear();
-        // Resume points for `targeted` survive: that queue outlives this call.
-        self.resume_from
-            .retain(|p, _| self.targeted.upserts.contains_key(p));
+        self.resume_from.clear();
     }
 
-    /// Apply as much of the queue as fits in [`APPLY_BUDGET`] (see
-    /// [`apply_slice`]).
-    fn apply_pending(&mut self) {
+    /// One [`apply_slice`] of a queue within [`APPLY_BUDGET`], in one
+    /// transaction. `targeted` picks the queue and the failure policy. The
+    /// watcher's failures escalate to [`Inner::needs_full_run`]; those of the
+    /// by-name queue, the paths a frontend is displaying, only log: a frontend
+    /// reads what it shows from the file itself, so a failure leaves the
+    /// screen correct and only the index behind.
+    ///
+    /// Measured against a transaction per file (`benches/index.rs`,
+    /// `directory_event`, one event over 500 small text files): 250 →
+    /// 88 ms with every file changed, 1.55 → 1.09 ms with none.
+    fn apply_queue(&mut self, targeted: bool) {
         self.was_busy = true;
-        let mut conn = match self.ensure_write_conn() {
-            Ok(conn) => conn,
-            Err(e) => {
+        if let Err(e) = self.ensure_write_conn() {
+            if targeted {
+                crate::log_warn!("coordinator: targeted update unavailable: {}", e);
+                self.targeted.clear();
+            } else {
                 crate::log_warn!(
                     "coordinator: incremental unavailable ({}); scheduling full run",
                     e
                 );
                 self.needs_full_run = true;
-                return;
             }
-        };
-        self.apply_queue(&mut conn, false);
-        self.write_conn = Some(conn);
-        self.pending.after_partial_apply();
-    }
-
-    /// One [`apply_slice`] of a queue within [`APPLY_BUDGET`], in one
-    /// transaction. `targeted` picks the queue and the failure policy:
-    /// pending failures escalate to [`Inner::needs_full_run`], targeted ones
-    /// only log. Measured against a transaction per file (`benches/index.rs`,
-    /// `directory_event`, one event over 500 small text files): 250 →
-    /// 88 ms with every file changed, 1.55 → 1.09 ms with none.
-    fn apply_queue(&mut self, conn: &mut Connection, targeted: bool) {
-        // Read before the check: a shutdown that lands after it still kills
-        // every sandbox child this turn spawns, and one before it is seen
-        // here, since the shutdown cancels before it kills. Single files
-        // check nothing between them.
-        let kills = KillMark::now();
-        if self.reconcile_stop.cancelled() {
             return;
         }
-        let deadline = Instant::now() + APPLY_BUDGET;
-        let tx = match conn.transaction() {
-            Ok(tx) => tx,
-            Err(e) => {
-                self.needs_full_run |= apply_failed(targeted, "begin", e);
-                return;
-            }
-        };
-        let cx = SliceCx {
-            config: &self.config,
-            ignore: &self.ignore,
-            registry: &self.registry,
-            cancel: &self.reconcile_stop.cancel,
-            kills,
-            targeted,
+        let Some(conn) = self.write_conn.as_mut() else {
+            return;
         };
         let queue = if targeted {
             &mut self.targeted
         } else {
             &mut self.pending
         };
-        let mut failed = apply_slice(&tx, queue, &mut self.resume_from, &cx, deadline);
-        if let Err(e) = tx.commit() {
-            failed |= apply_failed(targeted, "commit", e);
-        }
-        self.needs_full_run |= failed;
-    }
-
-    /// Apply the by-name queue: the paths a frontend is displaying. Never
-    /// escalates to [`Inner::needs_full_run`]: a frontend reads what it shows
-    /// from the file itself, so a failure here leaves the screen correct and
-    /// only the index behind.
-    fn apply_targeted(&mut self) {
-        self.was_busy = true;
-        let mut conn = match self.ensure_write_conn() {
-            Ok(conn) => conn,
-            Err(e) => {
-                crate::log_warn!("coordinator: targeted update unavailable: {}", e);
-                self.targeted.clear();
-                // A stale resume point would misapply to the path's next event.
-                self.resume_from
-                    .retain(|p, _| self.pending.upserts.contains_key(p));
-                return;
+        // Read before the check: a shutdown that lands after it still kills
+        // every sandbox child this turn spawns, and one before it is seen
+        // here, since the shutdown cancels before it kills. Single files
+        // check nothing between them.
+        let kills = KillMark::now();
+        if !self.reconcile_stop.cancelled() {
+            let deadline = Instant::now() + APPLY_BUDGET;
+            let applied = conn
+                .transaction()
+                .map_err(|e| format!("begin: {}", e))
+                .and_then(|tx| {
+                    let cx = SliceCx {
+                        config: &self.config,
+                        ignore: &self.ignore,
+                        cancel: &self.reconcile_stop.cancel,
+                        kills,
+                    };
+                    // An error drops `tx`, which rolls the slice back.
+                    apply_slice(&tx, queue, &mut self.resume_from, &cx, deadline)?;
+                    tx.commit().map_err(|e| format!("commit: {}", e))
+                });
+            if let Err(e) = applied {
+                if targeted {
+                    // Walks nothing, so no resume point is its own.
+                    crate::log_warn!("coordinator: targeted {}", e);
+                } else {
+                    crate::log_warn!("coordinator: {}; scheduling full run", e);
+                    // So a walk it was part-way through starts over.
+                    self.resume_from.clear();
+                    self.needs_full_run = true;
+                }
             }
-        };
-        self.apply_queue(&mut conn, true);
-        self.write_conn = Some(conn);
-        self.targeted.after_partial_apply();
+        }
+        queue.after_partial_apply();
     }
 
-    fn ensure_write_conn(&mut self) -> Result<Connection, String> {
-        if let Some(conn) = self.write_conn.take() {
-            return Ok(conn);
+    /// Open [`Inner::write_conn`] unless it is open already.
+    fn ensure_write_conn(&mut self) -> Result<(), String> {
+        if self.write_conn.is_none() {
+            // Not `open_existing(_, true)`: that hands out the bulk indexer's
+            // page cache (see [`db::schema::INCREMENTAL_CACHE_KIB`]).
+            self.write_conn = Some(db::open::open_incremental_writer(&self.db_path())?);
         }
-        // Not `open_existing(_, true)`: that hands out the bulk indexer's
-        // profile (see [`db::schema::PRAGMAS_INCREMENTAL`]).
-        db::open::open_incremental_writer(&self.db_path())
+        Ok(())
     }
 
     fn periodic_due(&self) -> bool {
@@ -894,12 +855,13 @@ impl Inner {
         self.pending.keep_removals();
         // A resume point without its upsert would prune the start of the
         // next walk at that path.
-        self.resume_from
-            .retain(|p, _| self.targeted.upserts.contains_key(p));
-        if let Err(e) = self
-            .indexing
-            .start_indexing(roots, self.db_path(), self.config.clone())
-        {
+        self.resume_from.clear();
+        if let Err(e) = self.indexing.start_indexing(
+            roots,
+            self.db_path(),
+            self.config.clone(),
+            trigger == RunTrigger::Requested,
+        ) {
             self.refuse(
                 trigger,
                 &START_FAILURES,
@@ -934,8 +896,8 @@ impl Inner {
 
     /// Hold off further full runs, doubling the wait each time. The backoff,
     /// reset only by a run that ends cleanly, is what keeps the retries from
-    /// coming every second. `needs_full_run` is cleared too: it gates
-    /// [`Inner::apply_pending`], which must not wait on a run held off.
+    /// coming every second. `needs_full_run` is cleared too: it gates applying
+    /// the watcher's queue, which must not wait on a run held off.
     fn defer_runs(&mut self) {
         self.needs_full_run = false;
         self.run_retry.defer();
@@ -943,7 +905,6 @@ impl Inner {
 
     fn enter_auto(&mut self) {
         self.mode = IndexMode::Auto;
-        self.config.indexing.auto_index = true;
         self.start_watcher();
         if crate::lock_ok(&self.shared).last_full_index.is_none() {
             self.needs_full_run = true;
@@ -952,7 +913,6 @@ impl Inner {
 
     fn enter_manual_stopped(&mut self) {
         self.mode = IndexMode::ManualStopped;
-        self.config.indexing.auto_index = false;
         self.stop_watcher();
         self.clear_pending();
         // Stopping cancels a widened scope's walk but keeps its pruning:
@@ -1133,8 +1093,7 @@ impl Inner {
     /// Re-read the published row count once something may have changed it.
     /// Called only from the idle half of [`Inner::tick`], so it cannot run
     /// while a full run holds the database; `COUNT(*)` is still a key scan,
-    /// hence the interrupt guard. It used to run every 30 s whatever the
-    /// mode, opening a connection each time to recount an unchanged index.
+    /// hence the interrupt guard.
     fn refresh_file_count(&mut self) {
         if !self.files_stale {
             return;
@@ -1277,8 +1236,8 @@ impl Inner {
         let idle = !self.indexing.is_active();
         if !idle {
             self.indexing.request_stop();
-            // The service's drop polls up to 5 s for the run to end
-            // (`stop_indexing`), and a VACUUM answers only to
+            // The service's drop waits up to 5 s for an optimize pass to end
+            // (`stop_indexing`), and its VACUUM answers only to
             // `sqlite3_interrupt`; the interrupted VACUUM rolls back.
             self.indexing.cancel_db_work();
         }
@@ -1288,7 +1247,8 @@ impl Inner {
             // much WAL, and a TRUNCATE checkpoint is the wait the cancellation
             // just spared. Dropping is safe: the next run lands the log.
             if idle && !cut_short {
-                db::repo::checkpoint_and_close(conn);
+                // So the next open starts with an empty log.
+                db::repo::checkpoint_or_warn(&conn);
             }
         }
     }

@@ -1,9 +1,9 @@
 //! Where the time goes when an added ignore pattern scrubs the index.
 //!
 //! Adding one pattern sets `IndexWork { prune_scope: true, reindex: false }`
-//! (`config::diff_actions`). `scope::advance` then reads every stored row
-//! under every root, decides each one, and deletes the losers by id. This
-//! probe attributes that time to a phase.
+//! (`config::diff_actions`): `scope::advance` reads every stored row, decides
+//! each one, and deletes the losers by id. This probe attributes that time to
+//! a phase.
 //!
 //! ```text
 //! cargo build -p quicksearch-core --example pruneprobe --release
@@ -25,23 +25,17 @@
 //! +subtree             ...range-deleting a doomed directory instead of paging it
 //! ```
 //!
-//! The stages decompose the cost; none is the shipped shape. `scope::advance`
-//! tombstones only the ids that can hold a posting (`+fts(done)`), commits per
-//! slice, and turns FTS5's delete-merging off for the pass
+//! None is the shipped shape. `scope::advance` tombstones only the ids that
+//! can hold a posting (`+fts(done)`), commits per slice, and turns FTS5's
+//! delete-merging off for the pass
 //! (`file_handling::fts_begin_tombstone_burst`), so the `live` row lands under
-//! every stage.
+//! every stage. The [`scope`](quicksearch_core::scope) module doc says what
+//! was measured here and not adopted.
 //!
-//! Measured and not adopted: `+subtree` bought nothing over `+fts(done)`
-//! (247 ms against 243 on the 40k corpus, with all 8,080 doomed rows skipping
-//! the page loop), and raising the page cache cut misses twelvefold while
-//! barely moving the clock.
-//!
-//! Read the `commit` column, not `fts`. FTS5 buffers a contentless delete in
-//! memory and writes the tombstone pages when the transaction flushes, so the
-//! `DELETE` times as nearly free and the cost lands in the commit. The
-//! transaction-size table sweeps pages per transaction for the same reason:
-//! if the flush costs per commit rather than per tombstone, transaction size
-//! matters and row count does not.
+//! Read the `commit` column, not `fts`: FTS5 buffers a contentless delete in
+//! memory and writes the tombstone pages when the transaction flushes. The
+//! transaction-size table tells whether that flush costs per commit or per
+//! tombstone.
 //!
 //! The final table prices the other bulk withdrawal, a completed run's stale
 //! cleanup (`file_handling::cleanup_stale_index_entries`): the same doomed
@@ -62,7 +56,6 @@ use rusqlite::{Connection, OptionalExtension};
 
 use quicksearch_core::config::Config;
 use quicksearch_core::db::{self, repo};
-use quicksearch_core::extract::Registry;
 use quicksearch_core::file_handling::{
     cleanup_stale_index_entries, fts_begin_tombstone_burst, fts_end_tombstone_burst,
     fts_finalize_after_text_indexing, split_db_path, trim_trailing_separators, RootRange,
@@ -72,7 +65,7 @@ use quicksearch_core::testutil::{self, Arm, SeedSpec};
 
 use common::{
     chunked, clone_arm, count, env_usize, merge_to_quiescence, open, print_merge, set_cache,
-    Commit, Io, MERGE_PAGES, PAGE, SHIPPED_MIB,
+    Commit, MERGE_PAGES, PAGE, SHIPPED_MIB,
 };
 
 /// The root every `seed_index` row hangs under. It need not exist on disk:
@@ -165,11 +158,9 @@ struct Timing {
     fts: Duration,
     commit: Duration,
     total: Duration,
-    examined: usize,
     deleted: usize,
     /// Rows skipped by a range delete rather than paged through.
     skipped: usize,
-    io: Io,
     misses: i64,
 }
 
@@ -199,7 +190,6 @@ fn run_stage(conn: &Connection, config: &Config, stage: Stage, commit: Commit) -
     let range = RootRange::for_root(ROOT);
 
     let mut t = Timing::default();
-    let io_before = Io::read();
     let (_, misses_before) = testutil::cache_stats(conn);
     let started = Instant::now();
 
@@ -220,7 +210,6 @@ fn run_stage(conn: &Connection, config: &Config, stage: Stage, commit: Commit) -
         pages_open += 1;
 
         if stage == Stage::Page {
-            t.examined += rows.len();
             continue;
         }
 
@@ -277,7 +266,6 @@ fn run_stage(conn: &Connection, config: &Config, stage: Stage, commit: Commit) -
             }
         }
         t.cover += at.elapsed();
-        t.examined += rows.len();
 
         if stage.deletes_rows() && !doomed.is_empty() {
             let fts_ids: &[i64] = if stage.fts_filtered() {
@@ -314,7 +302,6 @@ fn run_stage(conn: &Connection, config: &Config, stage: Stage, commit: Commit) -
     t.commit += at.elapsed();
 
     t.total = started.elapsed();
-    t.io = Io::read().since(&io_before);
     let (_, misses_after) = testutil::cache_stats(conn);
     t.misses = misses_after - misses_before;
     t
@@ -386,7 +373,6 @@ impl StaleShape {
 /// the trailing consolidation.
 fn run_stale(conn: &Connection, paths: &[String], shape: StaleShape) -> Timing {
     let mut t = Timing::default();
-    let io_before = Io::read();
     let (_, misses_before) = testutil::cache_stats(conn);
     let started = Instant::now();
 
@@ -479,7 +465,6 @@ fn run_stale(conn: &Connection, paths: &[String], shape: StaleShape) -> Timing {
     t.fts += at.elapsed();
 
     t.total = started.elapsed();
-    t.io = Io::read().since(&io_before);
     let (_, misses_after) = testutil::cache_stats(conn);
     t.misses = misses_after - misses_before;
     t
@@ -520,8 +505,7 @@ fn config_with(patterns: &[&str]) -> Config {
     config
 }
 
-/// Open `arm` on a run's own writer profile, `PRAGMAS_FAST`, which stale
-/// cleanup runs on.
+/// Open `arm` as a run's own writer, which stale cleanup runs on.
 fn open_run_writer(arm: &Arm) -> Connection {
     arm.with_key(|| {
         db::open::open_existing(&arm.path.to_string_lossy(), true).expect("open the copy")
@@ -636,8 +620,8 @@ fn main() {
                     "", t.skipped
                 );
             }
-            // Consolidation, priced apart: merge until `%_data` stops changing,
-            // as `fts_end_tombstone_burst` ends a burst.
+            // Consolidation, priced apart: merge until nothing changes, as
+            // `fts_end_tombstone_burst` ends a burst.
             if stage.deletes_fts() {
                 print_merge(&conn, 11, "");
             }
@@ -675,14 +659,13 @@ fn main() {
             arm.discard();
         }
 
-        // The page cache. `PRAGMAS_INCREMENTAL` gives the reconcile a flat
+        // The page cache. `INCREMENTAL_CACHE_KIB` gives the reconcile a flat
         // 4 MiB for a pass across the whole index. A delete also maintains
         // `idx_files_hash`, a b-tree in an order uncorrelated with
         // `(parent, name)`, so every doomed row scatters a page touch that a
-        // 512-page cache cannot hold (three, before `idx_files_mtime` and
-        // `idx_files_mime` were dropped). Read the `misses` column. Both commit policies are swept,
-        // because a cache that holds the working set may make commit cadence
-        // stop mattering.
+        // 512-page cache cannot hold. Read the `misses` column. Both commit
+        // policies are swept, because a cache that holds the working set may
+        // make commit cadence stop mattering.
         println!("\n  page cache, at +fts(all)  [{} = shipped]:", SHIPPED_MIB);
         header();
         for mib in [SHIPPED_MIB, 16, 32, 64, 128, 256] {
@@ -774,14 +757,12 @@ fn main() {
             let old = config_with(&[]);
             let actions = quicksearch_core::config::diff_actions(&old, &config);
             let mut cursor = WorkCursor::new(actions.work, &config).expect("plan");
-            let registry = Registry::default_set();
             let run = std::sync::atomic::AtomicBool::new(false);
             let started = Instant::now();
             while !cursor.done() {
                 scope::advance(
                     &mut conn,
                     &config,
-                    &registry,
                     &mut cursor,
                     Instant::now() + scope::SLICE,
                     &run,
@@ -841,17 +822,11 @@ fn main() {
             let arm = clone_arm(&master, &format!("prune-{}-stale-live", label));
             let conn = open_run_writer(&arm);
             let (_, misses_before) = testutil::cache_stats(&conn);
-            let conn_mutex = std::sync::Arc::new(std::sync::Mutex::new(conn));
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let started = Instant::now();
-            let deleted = cleanup_stale_index_entries(&conn_mutex, &stale, &stop, &config)
-                .expect("cleanup stale");
+            let deleted =
+                cleanup_stale_index_entries(&conn, &stale, &stop, &config).expect("cleanup stale");
             let total = started.elapsed();
-            let conn = std::sync::Arc::try_unwrap(conn_mutex)
-                .map_err(|_| ())
-                .expect("sole owner")
-                .into_inner()
-                .expect("unpoisoned");
             let (_, misses_after) = testutil::cache_stats(&conn);
             row(
                 "live",

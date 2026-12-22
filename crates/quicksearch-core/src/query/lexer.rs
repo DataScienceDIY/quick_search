@@ -14,26 +14,13 @@ pub enum Token {
     Quoted(String),
     LParen,
     RParen,
-    /// Binary property operator. `:` is [`Op::Contains`] by default; the
-    /// parser re-interprets it when a comparator follows (`modified:>=x`).
+    /// Binary property operator. `:` is [`Op::Contains`], and `modified:>=x`
+    /// is two of these: [`filter_shape`](super::split::filter_shape) takes
+    /// the second as the filter's operator.
     Op(Op),
     And,
     Or,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LexError {
-    pub message: String,
-    pub offset: usize,
-}
-
-impl std::fmt::Display for LexError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "query lex error at {}: {}", self.offset, self.message)
-    }
-}
-
-impl std::error::Error for LexError {}
 
 /// Whether the `:` at `colon` is a drive letter's, not a property operator:
 /// true only when the word so far is exactly one ASCII letter and a path
@@ -44,11 +31,11 @@ fn is_drive_letter_colon(bytes: &[u8], start: usize, colon: usize) -> bool {
         && matches!(bytes.get(colon + 1), Some(b'\\') | Some(b'/'))
 }
 
-/// The only entry point: each token carries its byte range, and an error is
-/// returned alongside the tokens lexed before it, so the GUI's highlighter
-/// can color the intact prefix of a half-typed query. `Quoted` spans include
-/// both quote characters.
-pub fn tokenize_spanned(input: &str) -> (Vec<(Token, std::ops::Range<usize>)>, Option<LexError>) {
+/// The only entry point: each token carries its byte range. The one possible
+/// error, an unterminated quote, is returned as its byte offset alongside the
+/// tokens lexed before it, so the GUI's highlighter can color the intact
+/// prefix of a half-typed query. `Quoted` spans include both quote characters.
+pub fn tokenize_spanned(input: &str) -> (Vec<(Token, std::ops::Range<usize>)>, Option<usize>) {
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut out = Vec::new();
@@ -106,13 +93,7 @@ pub fn tokenize_spanned(input: &str) -> (Vec<(Token, std::ops::Range<usize>)>, O
                 let mut rest = i + 1;
                 let end = loop {
                     let Some(at) = input[rest..].find('"') else {
-                        return (
-                            out,
-                            Some(LexError {
-                                message: "unterminated quoted phrase".into(),
-                                offset: i,
-                            }),
-                        );
+                        return (out, Some(i));
                     };
                     let quote = rest + at;
                     buf.push_str(&input[rest..quote]);
@@ -141,22 +122,10 @@ pub fn tokenize_spanned(input: &str) -> (Vec<(Token, std::ops::Range<usize>)>, O
                     }
                     i += 1;
                 }
-                let word = match std::str::from_utf8(&bytes[start..i]) {
-                    Ok(w) => w.to_string(),
-                    Err(e) => {
-                        return (
-                            out,
-                            Some(LexError {
-                                message: format!("invalid UTF-8 in word: {}", e),
-                                offset: start,
-                            }),
-                        )
-                    }
-                };
-                let tok = match word.as_str() {
+                let tok = match &input[start..i] {
                     "AND" => Token::And,
                     "OR" => Token::Or,
-                    _ => Token::Word(word),
+                    word => Token::Word(word.to_string()),
                 };
                 out.push((tok, start..i));
             }
@@ -170,8 +139,8 @@ pub fn tokenize_spanned(input: &str) -> (Vec<(Token, std::ops::Range<usize>)>, O
 mod tests {
     use super::*;
 
-    /// The tokens alone, or the error.
-    fn tokenize(input: &str) -> Result<Vec<Token>, LexError> {
+    /// The tokens alone, or the unterminated quote's offset.
+    fn tokenize(input: &str) -> Result<Vec<Token>, usize> {
         match tokenize_spanned(input) {
             (_, Some(e)) => Err(e),
             (tokens, None) => Ok(tokens.into_iter().map(|(t, _)| t).collect()),
@@ -335,8 +304,7 @@ mod tests {
     #[test]
     fn unterminated_quote_keeps_prefix_tokens() {
         let (toks, err) = tokenize_spanned(r#"type:Audio "oops"#);
-        let err = err.expect("should report the unterminated quote");
-        assert_eq!(err.offset, 11, "offset of the opening quote");
+        assert_eq!(err, Some(11), "offset of the opening quote");
         assert_eq!(
             toks.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
             vec![

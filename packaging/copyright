@@ -16,7 +16,7 @@ Copyright: 2010-2011 Canonical Ltd.
 License: Ubuntu-font-1.0
  The full text is shipped beside the font as
  crates/quicksearch-gui/assets/fonts/UFL.txt. The file is redistributed
- unmodified, so the licence's naming conditions on Modified Versions do not
+ unmodified, so the license's naming conditions on Modified Versions do not
  arise.
 
 Files: crates/quicksearch-gui/assets/fonts/Hack-Regular.ttf
@@ -50,17 +50,16 @@ License: GPL-3.0-or-later
 Comment:
  /usr/bin/quicksearch and /usr/bin/quicksearch-cli are statically linked Rust
  binaries built from the same crates. Their third-party components are not
- shipped as separate files, so they are summarised here
- rather than given individual stanzas. Every one of the 525 crates in
- Cargo.lock is under a permissive licence, all of which are compatible with
- GPL-3.0-or-later:
+ shipped as separate files, so they are summarized here
+ rather than given individual stanzas. Every third-party crate in Cargo.lock
+ is under a permissive license compatible with GPL-3.0-or-later:
  .
    * MIT and/or Apache-2.0 (the large majority)
-   * Unicode-3.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD,
-     BSL-1.0, CC0-1.0, Unlicense
+   * Unicode-3.0, Unicode-DFS-2016, BSD-2-Clause, BSD-3-Clause, ISC, Zlib,
+     0BSD, BSL-1.0, CC0-1.0, Unlicense
  .
  There are no GPL-only, LGPL-only, MPL or proprietary dependencies. Note
- that a dozen crates (winit, glutin, ab_glyph, owned_ttf_parser and
+ that some crates (winit, glutin, ab_glyph, owned_ttf_parser and
  related) are Apache-2.0 only; Apache-2.0 is compatible with GPL version 3
  but not with GPL version 2, which is why this package is
  GPL-3.0-or-later rather than GPL-2.0-or-later.
@@ -68,7 +67,7 @@ Comment:
  Bundled C sources compiled into the binary: SQLCipher, including SQLite
  (BSD-3-Clause; SQLite is public domain; via libsqlite3-sys), OpenSSL
  (Apache-2.0, via openssl-src), Zstandard (BSD-3-Clause arm of its
- BSD/GPL-2.0 dual licence, via zstd-sys), libdbus (AFL-2.1 or
+ BSD/GPL-2.0 dual license, via zstd-sys), libdbus (AFL-2.1 or
  GPL-2.0-or-later, via libdbus-sys) and mimalloc (MIT, via
  libmimalloc-sys).
  .
@@ -76,25 +75,28 @@ Comment:
  crates/quicksearch-gui/assets/fonts/, which have their own stanzas above.
  egui is built with default-features = false so that it bundles no fonts of
  its own; the OFL-1.1 emoji faces it would otherwise embed are not shipped,
- and OFL-1.1 accordingly no longer applies to this package. The FSF regards
- the Ubuntu Font Licence as free but GPL-incompatible; it is included here as
- font data rather than as linked program code, which is the same basis on
- which Debian ships these fonts and other egui-based applications.
+ so OFL-1.1 does not apply to this package. The FSF regards the Ubuntu Font
+ Licence as free but GPL-incompatible; it is included here as font data rather
+ than as linked program code, which is the same basis on which Debian ships
+ these fonts and other egui-based applications.
  .
  Two dependencies are carried in-tree rather than fetched. vendor/pdf-extract
  is pdf-extract 0.12.0 (MIT, Jeff Muizelaar,
  https://github.com/jrmuizel/pdf-extract), patched to bound what a crafted
  PDF can cost: a depth limit on its two recursions (/Parent inheritance and
- Form XObjects), a work budget per document, and caps on CMap sizes and the
- graphics-state stack. The patches also drop colour handling and the
- adobe-cmap-parser dependency (CMaps are read with lopdf's tokenizer), cache
- each font's parsed streams, and decode CID fonts whose Encoding CMap is not
- Identity. vendor/notify is notify 6.1.1 (CC0-1.0, Felix
- Saparelli, Daniel Faust and Aron Heinecke,
+ Form XObjects), a work budget per document, and caps on CMap sizes and on
+ the graphics-state stack. The patches also drop what extracting text does
+ not use (color handling, vector paths, the HTML and SVG outputs, the files
+ glyphnames.rs was generated from) and the adobe-cmap-parser dependency
+ (CMaps are read with lopdf's tokenizer), cache
+ each font's parsed streams, decode CID fonts whose Encoding CMap is not
+ Identity, read the widths of /W ranges, and show the text of the ' and "
+ operators, which upstream skips. vendor/notify is notify 6.1.1 (CC0-1.0,
+ Felix Saparelli, Daniel Faust and Aron Heinecke,
  https://github.com/notify-rs/notify) with its Windows backend reporting an
- overflowed change buffer instead of dropping it. Every change is marked
- "LOCAL PATCH" in the source and no licence is changed: MIT for pdf-extract
- and CC0-1.0 for notify, both among the licences listed above.
+ overflowed change buffer instead of dropping it. The patches are marked
+ "LOCAL PATCH" in the source and no license is changed: MIT for pdf-extract
+ and CC0-1.0 for notify, both among the licenses listed above.
  .
  Run `cargo metadata --all-features` against the source tree to reproduce
- the per-crate licence list.
+ the per-crate license list.

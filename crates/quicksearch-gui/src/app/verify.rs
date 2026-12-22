@@ -16,8 +16,8 @@ const MODAL_WIDTH: f32 = 560.0;
 pub(crate) enum VerifyState {
     Running {
         bytes_read: u64,
-        /// Zero until the worker's first update lands; the bar is
-        /// indeterminate until then.
+        /// Zero until the worker's first update lands; the bar is empty
+        /// until then.
         bytes_total: u64,
     },
     Done(Box<VerifyReport>),
@@ -39,6 +39,17 @@ impl VerifyModal {
             },
         }
     }
+}
+
+/// The members of a group to verify: all but the index's own files, which must
+/// not be opened (see [`Backend::watch_live`]). The worker and the modal need
+/// this one list, since the modal finds each path's verdict by position.
+pub(super) fn verifiable(paths: Vec<String>, config: &Config) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| !config.is_index_file(p))
+        .collect()
 }
 
 /// One line of the report, in the words the modal paints. `reference_len` is
@@ -90,9 +101,7 @@ impl QuickSearchApp {
         let Some(job) = &self.backend.verify_job else {
             return;
         };
-        // The state the job ended in, and whether it only replaces a run
-        // still in progress.
-        let (end, only_if_running) = loop {
+        let end = loop {
             match job.rx.try_recv() {
                 Ok(VerifyUpdate::Progress {
                     bytes_read,
@@ -105,20 +114,17 @@ impl QuickSearchApp {
                         };
                     }
                 }
-                Ok(VerifyUpdate::Done(report)) => {
-                    break (VerifyState::Done(Box::new(report)), false)
+                Ok(VerifyUpdate::Done(report)) => break VerifyState::Done(Box::new(report)),
+                // Disconnected: the worker died without a terminal update.
+                Ok(VerifyUpdate::Cancelled) | Err(TryRecvError::Disconnected) => {
+                    break VerifyState::Cancelled
                 }
-                Ok(VerifyUpdate::Cancelled) => break (VerifyState::Cancelled, false),
-                // The worker died without a terminal update.
-                Err(TryRecvError::Disconnected) => break (VerifyState::Cancelled, true),
                 Err(TryRecvError::Empty) => return,
             }
         };
         self.backend.verify_job = None;
         if let Some(modal) = &mut self.verify {
-            if !only_if_running || matches!(modal.state, VerifyState::Running { .. }) {
-                modal.state = end;
-            }
+            modal.state = end;
         }
     }
 

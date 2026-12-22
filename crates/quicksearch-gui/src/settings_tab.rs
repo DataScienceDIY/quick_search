@@ -4,7 +4,7 @@
 use crate::format;
 use crate::keychain;
 use crate::tips::{self, tip_row, Tipped};
-use crate::ui_util::{hint, hint_colored};
+use crate::ui_util::{drag_value, hint, hint_colored};
 use quicksearch_core::config::{ColumnsConfig, Config, MAX_BATCH_SIZE};
 use quicksearch_core::search::fuzzy::MAX_FUZZY_EDITS;
 
@@ -52,9 +52,7 @@ impl Form {
         value: &mut N,
         range: std::ops::RangeInclusive<N>,
     ) {
-        self.row(level, ui, label, tip, |ui| {
-            ui.add(egui::DragValue::new(value).range(range))
-        });
+        self.row(level, ui, label, tip, |ui| ui.add(drag_value(value, range)));
     }
 
     /// [`Form::drag`] for a byte count, shown as `52,428,800` and read back
@@ -72,12 +70,11 @@ impl Form {
     ) {
         self.row(level, ui, label, tip, |ui| {
             ui.add(
-                egui::DragValue::new(value)
-                    .range(range)
-                    // `DragValue` renders and parses through `f64`. Byte
-                    // counts here are bounded by the config's own clamps (8
-                    // GiB at the largest), far inside the 2^53 an `f64`
-                    // holds exactly, so the round trip cannot lose a digit.
+                drag_value(value, range)
+                    // `DragValue` renders and parses through `f64`. Typed and
+                    // dragged values are held to the row's range (8 GiB at
+                    // the largest), far inside the 2^53 an `f64` holds
+                    // exactly, so the round trip cannot lose a digit.
                     .custom_formatter(|n, _| format::group_thousands(n.max(0.0) as u64))
                     .custom_parser(|s| format::parse_grouped(s).map(|n| n as f64)),
             )
@@ -291,7 +288,10 @@ impl SettingsTab {
                         ui.add(
                             egui::Slider::new(&mut draft.ui.scale, crate::app::SCALE_RANGE)
                                 .step_by(0.05)
-                                .fixed_decimals(2),
+                                .fixed_decimals(2)
+                                // As in `drag_value`; egui's default also
+                                // rounds the value it is given to the step.
+                                .clamping(egui::SliderClamping::Edits),
                         )
                     });
                     form.row(
@@ -467,7 +467,7 @@ fn hotkey_note(ui: &mut egui::Ui, draft: &str, live: &str) {
 }
 
 /// The sentence for a registration state, if it needs one, and whether it
-/// is an error worth the warning colour.
+/// is an error worth the warning color.
 fn hotkey_status_line(status: crate::hotkey::Status) -> Option<(String, bool)> {
     use crate::hotkey::Status;
     match status {
@@ -479,16 +479,16 @@ fn hotkey_status_line(status: crate::hotkey::Status) -> Option<(String, bool)> {
             false,
         )),
         Status::DesktopOnly => Some((
-            "On Wayland only your desktop can hold a global key. Use \
-             \"Set up system shortcut\" below, or bind the command shown \
-             there by hand."
+            "On Wayland only your desktop can hold a global key. Use the \
+             \"Set up\" button below if there is one, or bind the command \
+             shown there by hand."
                 .to_string(),
             false,
         )),
         // On Windows a failed registration is expected whenever the
         // Start-menu shortcut owns the same key: Explorer registers it at
         // logon, wins, and every press still reaches us through the
-        // `--toggle` relay. An error colour would cry wolf on every
+        // `--toggle` relay. An error color would cry wolf on every
         // installed copy.
         Status::Error(why) if cfg!(windows) => Some((
             format!(
@@ -742,7 +742,7 @@ fn search_cache_hint(config: &Config, indexed_files: Option<i64>) -> Option<Stri
         ));
     }
     let counted = crate::format::group_thousands(files.max(0) as u64);
-    // Past ~1.3M files the automatic value is capped below what the index
+    // Past ~1.5M files the automatic value is capped below what the index
     // wants; saying so makes the override discoverable.
     let wanted = files.max(0).saturating_mul(SEARCH_CACHE_BYTES_PER_FILE) / (1024 * 1024);
     if wanted > SEARCH_CACHE_MAX_MIB {
@@ -783,12 +783,10 @@ fn config_editor_ui(
                         &tips::REINDEX_INTERVAL,
                         |ui| {
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(
-                                        &mut config.indexing.reindex_interval_minutes,
-                                    )
-                                    .range(5..=60 * 24 * 30),
-                                );
+                                ui.add(drag_value(
+                                    &mut config.indexing.reindex_interval_minutes,
+                                    5..=60 * 24 * 30,
+                                ));
                                 ui.label("minutes");
                             })
                             .response

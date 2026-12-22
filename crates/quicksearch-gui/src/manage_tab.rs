@@ -16,7 +16,7 @@ use crate::format::{
 };
 use crate::tips::{self, Tipped};
 use crate::tracker::SpeedTracker;
-use crate::ui_util::{hint, middle_elide, progress_bar};
+use crate::ui_util::{drag_value, hint, middle_elide, progress_bar, stable_section};
 
 #[derive(Default)]
 pub struct ManageActions {
@@ -127,10 +127,9 @@ impl ManageTab {
     /// reverted. Does NOT clear `baseline`: a rejected apply keeps the edits.
     pub fn take_apply_config(&mut self, live: &Config) -> Option<Config> {
         self.sync_editors(live);
-        let draft = self.draft.as_ref()?;
-        let mut new_config = draft.clone();
+        let mut new_config = self.draft.clone()?;
         new_config.indexing.content_extensions = parse_lines(&self.ext_filter_text);
-        let roots = new_config.paths.indexing_paths.clone();
+        let roots = &new_config.paths.indexing_paths;
         new_config
             .indexing
             .root_workers
@@ -168,8 +167,10 @@ impl ManageTab {
                         db_size_label(ui, self.db_size.size(config, Instant::now()));
                     });
                 });
-                status_panel(ui, state, &self.speed);
-                watch_panel(ui, state, config);
+                // Stable, since its widget count tracks the run.
+                stable_section(ui, |ui| status_contents(ui, state, &self.speed));
+                // Empty in manual mode and a line long otherwise, hence stable.
+                stable_section(ui, |ui| watch_contents(ui, state, config));
                 ui.add_space(8.0);
                 actions.command = controls_row(ui, state);
                 ui.separator();
@@ -218,8 +219,7 @@ impl ManageTab {
                     let mut workers = indexing.root_workers.get(root).copied().unwrap_or(0);
                     let response = ui
                         .add(
-                            egui::DragValue::new(&mut workers)
-                                .range(0..=64)
+                            drag_value(&mut workers, 0..=64)
                                 .custom_formatter(|n, _| {
                                     if n == 0.0 {
                                         "auto".to_string()
@@ -295,7 +295,7 @@ impl ManageTab {
             crate::spotlight::Spot::IndexedFolderAdd,
             add_row.response.rect,
         );
-        crate::ui_util::stable_section(ui, |ui| match &self.root_note {
+        stable_section(ui, |ui| match &self.root_note {
             Some(Ok(notice)) => {
                 ui.colored_label(ui.visuals().warn_fg_color, notice);
             }
@@ -333,7 +333,7 @@ impl ManageTab {
             let mut remove_pat: Option<usize> = None;
             // The list grows and shrinks: keep it off the id of the editor
             // below it (see `ui_util::stable_section`).
-            crate::ui_util::stable_section(&mut cols[0], |ui| {
+            stable_section(&mut cols[0], |ui| {
                 for (i, pat) in draft.indexing.ignore_patterns.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -544,9 +544,10 @@ fn db_size_tooltip(ui: &mut egui::Ui) {
     }
     ui.add_space(6.0);
     ui.label(hint(
-        "Narrowing any of these removes the excluded entries at once, but the file \
-         does not shrink by itself: the index reuses the freed space until an \
-         indexing run's optimize pass compacts it.",
+        "Narrowing the filters, the folders or \"Max text file size\" removes the \
+         excluded entries at once; a lower \"Max stored text\" applies to files read \
+         from then on. The file does not shrink by itself: the index reuses the \
+         freed space until an indexing run's optimize pass compacts it.",
     ));
 }
 
@@ -622,11 +623,6 @@ fn parse_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Empty in manual mode and a line long otherwise, hence the stable section.
-fn watch_panel(ui: &mut egui::Ui, state: &IndexerState, config: &Config) {
-    crate::ui_util::stable_section(ui, |ui| watch_contents(ui, state, config));
-}
-
 fn watch_contents(ui: &mut egui::Ui, state: &IndexerState, config: &Config) {
     match &state.watcher {
         WatcherStatus::Off => {}
@@ -650,12 +646,6 @@ fn watch_contents(ui: &mut egui::Ui, state: &IndexerState, config: &Config) {
             .on_hover_text(reason.to_string());
         }
     }
-}
-
-/// In a [`crate::ui_util::stable_section`], since its widget count tracks
-/// the run.
-fn status_panel(ui: &mut egui::Ui, state: &IndexerState, speed: &SpeedTracker) {
-    crate::ui_util::stable_section(ui, |ui| status_contents(ui, state, speed));
 }
 
 fn status_contents(ui: &mut egui::Ui, state: &IndexerState, speed: &SpeedTracker) {
@@ -800,8 +790,8 @@ fn root_row(ui: &mut egui::Ui, r: &RootProgress, maintenance: Option<Maintenance
     }
 }
 
-/// `done / total (pct) · workers` over a bar, or a bare count over a spinner
-/// while `total` is unknown.
+/// `done / total (pct) · workers` over a bar, or a bare count over an empty
+/// one while `total` is unknown.
 fn counted(ui: &mut egui::Ui, r: &RootProgress, done: usize, total: Option<usize>) {
     let workers = format!("{}/{} workers", r.active_workers, r.total_workers);
     match total {

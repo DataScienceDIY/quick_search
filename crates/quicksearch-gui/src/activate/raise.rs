@@ -20,10 +20,10 @@ pub fn is_wayland() -> bool {
     cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-/// Brings the window to the front, restoring it if it was minimised.
+/// Brings the window to the front, restoring it if it was minimized.
 /// `token` is an xdg-activation token relayed by a `--toggle` sender, the
-/// compositor's permission to take focus; only Wayland consumes it.
-pub fn raise(ctx: &egui::Context, frame: &eframe::Frame, token: Option<&str>) {
+/// compositor's permission to take focus, or empty; only Wayland consumes it.
+pub fn raise(ctx: &egui::Context, frame: &eframe::Frame, token: &str) {
     use raw_window_handle::HasWindowHandle;
 
     match frame.window_handle().map(|handle| handle.as_raw()) {
@@ -32,7 +32,7 @@ pub fn raise(ctx: &egui::Context, frame: &eframe::Frame, token: Option<&str>) {
             if x11_activate(xlib.window as u32) {
                 // Belt and braces: EWMH says activating an iconified window
                 // de-iconifies it, but not every window manager does, and a
-                // window left minimised cannot take the caret.
+                // window left minimized cannot take the caret.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 return;
             }
@@ -41,12 +41,11 @@ pub fn raise(ctx: &egui::Context, frame: &eframe::Frame, token: Option<&str>) {
         Ok(raw_window_handle::RawWindowHandle::Wayland(window)) => {
             // With a token the compositor will move focus itself; the
             // de-iconify still has to be asked for separately.
-            let token = token.filter(|t| !t.is_empty());
-            if token.is_some_and(|token| wayland::activate(frame, window.surface, token)) {
+            if !token.is_empty() && wayland::activate(frame, window.surface, token) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             } else {
                 // No token, or the compositor refused: the one request
-                // honoured from a background client is a bid for attention.
+                // honored from a background client is a bid for attention.
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                     egui::UserAttentionType::Informational,
                 ));
@@ -67,7 +66,7 @@ pub fn raise(ctx: &egui::Context, frame: &eframe::Frame, token: Option<&str>) {
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let _ = token;
 
-    // A window still minimised cannot take focus.
+    // A window still minimized cannot take focus.
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
@@ -77,7 +76,7 @@ pub fn raise(ctx: &egui::Context, frame: &eframe::Frame, token: Option<&str>) {
 ///
 /// Not `ViewportCommand::Focus`: winit's `focus_window` routes through the
 /// same `SetForegroundWindow`, but only after the event loop wakes and with
-/// its own preconditions, and it neither restores a minimised window nor
+/// its own preconditions, and it neither restores a minimized window nor
 /// reports failure. Calling the API here keeps restore-then-foreground in
 /// one place, immediately, while the `AllowSetForegroundWindow` grant from
 /// the `--toggle` sender is fresh.

@@ -14,7 +14,7 @@
 //!
 //! Measured and not adopted:
 //!
-//! - A bigger page cache for the pass. Raising `PRAGMAS_INCREMENTAL`'s 4 MiB
+//! - A bigger page cache for the pass. Raising `INCREMENTAL_CACHE_KIB`'s 4 MiB
 //!   to 64 MiB cuts misses from 79,266 to 6,499 but not the clock (927 ms
 //!   against 976): the tombstone writes behind the misses cost the time.
 //! - Range-deleting a wholly excluded directory instead of paging through it
@@ -28,10 +28,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, Transaction};
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, IgnoreSet, IndexWork};
 use crate::db::repo;
-use crate::extract::Registry;
 use crate::file_handling::{
     content_extractable, fts_begin_tombstone_burst, fts_end_tombstone_burst, RootRange,
 };
@@ -157,7 +157,7 @@ impl Scope {
 }
 
 /// Directory verdicts already reached by [`Scope::covers_cached`]. Past the
-/// cap the map is cleared outright: rows arrive in roughly insertion order, so
+/// cap the map is cleared outright: rows arrive in `(parent, name)` order, so
 /// the entries that matter are the ones just added.
 #[derive(Default)]
 pub struct CoverCache {
@@ -263,7 +263,6 @@ impl WorkCursor {
 pub fn advance(
     conn: &mut Connection,
     config: &Config,
-    registry: &Registry,
     cursor: &mut WorkCursor,
     deadline: Instant,
     cancel: &AtomicBool,
@@ -273,8 +272,17 @@ pub fn advance(
             return Ok(());
         }
         let range = RootRange::for_root(root);
-        cursor.deleted +=
-            delete_in_burst(conn, "drop-root", |tx| repo::delete_subtree(tx, &range))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin drop-root transaction: {}", e))?;
+        // Removing a root can take every posting under it, the same burst the
+        // row scan makes; the end of the pass restores the threshold and
+        // merges.
+        fts_begin_tombstone_burst(&tx);
+        let deleted = repo::delete_subtree(&tx, &range)?;
+        tx.commit()
+            .map_err(|e| format!("commit drop-root transaction: {}", e))?;
+        cursor.deleted += deleted;
         cursor.drop_idx += 1;
         if Instant::now() >= deadline {
             return Ok(());
@@ -287,12 +295,9 @@ pub fn advance(
 
     if cursor.work.scans_rows() {
         if cursor.total.is_none() {
-            if cancelled(cancel) {
-                return Ok(());
-            }
             cursor.total = Some(repo::row_count(conn)?);
         }
-        scan_rows(conn, config, registry, cursor, deadline, cancel)?;
+        scan_rows(conn, config, cursor, deadline, cancel)?;
         if !cursor.scan_done() {
             return Ok(());
         }
@@ -308,25 +313,6 @@ pub fn advance(
     fts_end_tombstone_burst(conn);
     cursor.finalized = true;
     Ok(())
-}
-
-/// Run one deletion in its own transaction with the tombstone burst on.
-/// `what` names the transaction in errors.
-fn delete_in_burst(
-    conn: &mut Connection,
-    what: &str,
-    delete: impl FnOnce(&Transaction<'_>) -> Result<usize, String>,
-) -> Result<usize, String> {
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("begin {} transaction: {}", what, e))?;
-    // Removing a root can take every posting under it, the same burst the row
-    // scan makes; `advance` restores the threshold and merges.
-    fts_begin_tombstone_burst(&tx);
-    let removed = delete(&tx)?;
-    tx.commit()
-        .map_err(|e| format!("commit {} transaction: {}", what, e))?;
-    Ok(removed)
 }
 
 /// Rows one [`advance`] call may scan before it commits and returns,
@@ -348,7 +334,6 @@ const COMMIT_ROWS: usize = 20_000;
 fn scan_rows(
     conn: &mut Connection,
     config: &Config,
-    registry: &Registry,
     cursor: &mut WorkCursor,
     deadline: Instant,
     cancel: &AtomicBool,
@@ -384,14 +369,12 @@ fn scan_rows(
         cursor.after = (last.parent.clone(), last.name.clone());
         cursor.examined += rows.len();
         buffered += rows.len();
-        let root = cursor.scope.roots[cursor.root_idx].path.clone();
         let (deleted, recontented) = apply_page(
             &tx,
             config,
-            registry,
             &cursor.scope,
             &cursor.work,
-            &root,
+            &root.path,
             &rows,
             &mut covered,
             &mut plan,
@@ -474,7 +457,6 @@ impl PagePlan {
 fn apply_page(
     tx: &Transaction<'_>,
     config: &Config,
-    registry: &Registry,
     scope: &Scope,
     work: &IndexWork,
     root: &Path,
@@ -499,7 +481,7 @@ fn apply_page(
             // placeholder's NA row goes pending here, and `decide_content`
             // puts it back unread.
             let wants = row.size <= config.processing.maximum_text_file_size
-                && content_extractable(path, row.mime.as_deref(), config, registry);
+                && content_extractable(path, row.mime.as_deref(), config);
             if !wants && row.content_state != repo::STATE_NA {
                 plan.restate(row, false);
             } else if wants && row.content_state == repo::STATE_NA {
@@ -510,39 +492,64 @@ fn apply_page(
     plan.write(tx)
 }
 
-/// The configuration the index was last built with, as far as
-/// `config_validation` records it. Unrecorded fields keep `config`'s own
-/// values, so they never read as changed.
+/// The settings the index's rows were last decided under: whether a file is
+/// walked (roots, hidden files, ignore patterns) and whether its text is read
+/// (the other two). One TOML value under [`ROW_RULES`] in `schema_info`; the
+/// settings only a rebuild applies are recorded apart, when the index is
+/// created ([`crate::db::rebuild_changes`]). A field added here needs a
+/// default for the records without it, or a new schema version.
+#[derive(Serialize, Deserialize)]
+struct RowRules {
+    roots: Vec<String>,
+    include_hidden: bool,
+    ignore_patterns: Vec<String>,
+    content_extensions: Vec<String>,
+    maximum_text_file_size: u64,
+}
+
+const ROW_RULES: &str = "row_rules";
+
+/// Record that every row is now decided under `config`, over `roots`.
+pub(crate) fn record_config(
+    conn: &Connection,
+    config: &Config,
+    roots: &[String],
+) -> Result<(), String> {
+    let rules = toml::to_string(&RowRules {
+        roots: roots.to_vec(),
+        include_hidden: config.indexing.include_hidden,
+        ignore_patterns: config.indexing.ignore_patterns.clone(),
+        content_extensions: config.indexing.content_extensions.clone(),
+        maximum_text_file_size: config.processing.maximum_text_file_size,
+    })
+    .map_err(|e| format!("encode the settings record: {}", e))?;
+    repo::set_info(conn, ROW_RULES, &rules)
+        .map_err(|e| format!("store the settings record: {}", e))?;
+    Ok(())
+}
+
+/// The configuration the index was last built with, as far as it records
+/// one. Everything else keeps `config`'s own values, so it never reads as
+/// changed: the settings no row depends on, and the rules when no run has
+/// recorded them or the record cannot be read.
 pub fn stored_config(conn: &Connection, config: &Config) -> Result<Config, String> {
     let mut stored = config.clone();
-    let recorded = crate::indexing::IndexingService::stored_validation(conn)?;
-    let lines = |value: &str| -> Vec<String> {
-        value
-            .split('\n')
-            .map(str::to_string)
-            .filter(|s| !s.is_empty())
-            .collect()
+    if let Some(n) = repo::get_info(conn, "hash_length")?.and_then(|v| v.parse().ok()) {
+        stored.processing.hash_length = n;
+    }
+    stored.processing.compact_text_index = !repo::fts_positions(conn);
+    let Some(rules) = repo::get_info(conn, ROW_RULES)? else {
+        return Ok(stored);
     };
-    for (key, value) in recorded {
-        match key.as_str() {
-            "indexing_path" => stored.paths.indexing_paths = lines(&value),
-            "ignore_patterns" => stored.indexing.ignore_patterns = lines(&value),
-            "content_extensions" => stored.indexing.content_extensions = lines(&value),
-            "include_hidden" => stored.indexing.include_hidden = value == "true",
-            // Recorded as the layout: the flag's opposite.
-            "fts_positions" => stored.processing.compact_text_index = value == "false",
-            "hash_length" => match value.parse() {
-                Ok(n) => stored.processing.hash_length = n,
-                Err(e) => crate::log_warn!("stored {} {:?} unreadable: {}", key, value, e),
-            },
-            "maximum_text_file_size" => match value.parse() {
-                Ok(n) => stored.processing.maximum_text_file_size = n,
-                Err(e) => crate::log_warn!("stored {} {:?} unreadable: {}", key, value, e),
-            },
-            // A key this build does not record (from a newer build, or the
-            // retired `hash_algorithm` and `tokenize`); ignore it.
-            _ => {}
+    match toml::from_str::<RowRules>(&rules) {
+        Ok(rules) => {
+            stored.paths.indexing_paths = rules.roots;
+            stored.indexing.include_hidden = rules.include_hidden;
+            stored.indexing.ignore_patterns = rules.ignore_patterns;
+            stored.indexing.content_extensions = rules.content_extensions;
+            stored.processing.maximum_text_file_size = rules.maximum_text_file_size;
         }
+        Err(e) => crate::log_warn!("the index's settings record is unreadable: {}", e),
     }
     Ok(stored)
 }

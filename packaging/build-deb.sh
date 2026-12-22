@@ -4,12 +4,12 @@
 #
 #   ./packaging/build-deb.sh                 build and package
 #   ./packaging/build-deb.sh --no-build      package an existing release binary
-#   ./packaging/build-deb.sh --no-strip      keep debug symbols (25 MB vs 20 MB)
+#   ./packaging/build-deb.sh --no-strip      keep debug symbols
 #   ./packaging/build-deb.sh -o /tmp/out     write the .deb somewhere else
 #
 # Environment: DEB_MAINTAINER, SOURCE_DATE_EPOCH.
 #
-# Deliberately does not use cargo-deb, debhelper, fakeroot or an SVG rasteriser:
+# Deliberately does not use cargo-deb, debhelper, fakeroot or an SVG rasterizer:
 # dpkg-deb and desktop-file-utils are the only tools required, and both are part
 # of a standard Debian or Ubuntu install.
 
@@ -64,7 +64,7 @@ install -Dm644 "$REPO_ROOT/packaging/$PKG.desktop"      "$stage/usr/share/applic
 install_docs "$stage"
 install_icons "$stage"
 
-# AppStream metadata, so software centres show a real listing rather than a bare
+# AppStream metadata, so software centers show a real listing rather than a bare
 # package name. build-appimage.sh ships the identical file and is where it gets
 # validated - appstreamcli is not something a stock Debian install has, and this
 # script deliberately needs nothing beyond dpkg-deb and desktop-file-utils.
@@ -74,13 +74,13 @@ install_metainfo "$stage"
 # repeat builds are byte-identical. quicksearch-cli.1 is a one-line .so stub
 # pointing at quicksearch.1, which documents both binaries.
 #
-# The .TH version field is rewritten from $version on the way through, so the
-# footer of an installed page tracks [workspace.package] version instead of
-# needing a hand-edit every release. The stub has no .TH, so the sed is a
-# no-op there.
+# The .TH line gets its version from $version and its date the way
+# install_metainfo dates the release, so the footer of an installed page needs
+# no hand-edit at a release. The stub has no .TH, so the sed is a no-op there.
 install -dm755 "$stage/usr/share/man/man1"
 for page in "${BINARIES[@]}"; do
-    sed "/^\.TH /s/\"quicksearch [^\"]*\"/\"quicksearch $version\"/" \
+    sed -e "/^\.TH /s/\"quicksearch [^\"]*\"/\"quicksearch $version\"/" \
+        -e "/^\.TH /s/\"[0-9-]*\"/\"$(date -u ${SOURCE_DATE_EPOCH:+-d "@$SOURCE_DATE_EPOCH"} +%F)\"/" \
         "$REPO_ROOT/packaging/$page.1" \
         | gzip -9nc > "$stage/usr/share/man/man1/$page.1.gz"
     chmod 644 "$stage/usr/share/man/man1/$page.1.gz"

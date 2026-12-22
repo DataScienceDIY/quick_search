@@ -244,7 +244,7 @@ fn nothing_is_a_cloud_placeholder_off_windows() {
 
 /// A junction, an AppExecLink stub and a OneDrive placeholder all carry this bit.
 #[test]
-fn reparse_points_are_recognised_by_attribute() {
+fn reparse_points_are_recognized_by_attribute() {
     assert!(attributes_are_reparse_point(REPARSE_POINT));
     assert!(attributes_are_reparse_point(DIRECTORY | REPARSE_POINT));
     // A dehydrated cloud file: reparse point plus the recall attributes.
@@ -342,7 +342,7 @@ fn only_the_hidden_bit_hides_an_entry() {
     assert!(!attributes_are_hidden(READONLY | DIRECTORY));
 }
 
-/// A cloud sync root carries System and *not* Hidden: Windows will not honour
+/// A cloud sync root carries System and *not* Hidden: Windows will not honor
 /// the `desktop.ini` supplying its branded icon otherwise.
 #[test]
 fn a_sync_root_marked_system_but_not_hidden_is_not_hidden() {
@@ -737,34 +737,34 @@ fn an_unreachable_volume_does_not_say_gone() {
 }
 
 /// The env var naming what [`limited_child`] should do: a number of MiB to
-/// allocate, or `spin`.
+/// allocate, `spin`, or `orphan`.
 #[cfg(unix)]
 const LIMITED_CHILD: &str = "QS_LIMITED_CHILD";
 
-/// [`spawn_limited`]'s limits reach the child from its first instruction:
-/// an allocation inside the cap goes through, one past it kills the child,
-/// and a child that will not stop runs out of CPU time. Unix only: the
-/// Windows job object is applied just after the child starts, so it needs
-/// the stdin handshake that `spawn_limited` documents and the sandbox
-/// child performs, which a test binary does not.
+/// A child that calls [`limit_self`] is held to it: an allocation inside the
+/// cap goes through, one past it kills the child, and a child that will not
+/// stop runs out of CPU time. One whose parent is gone is refused, on Linux,
+/// where nothing would kill it later. Unix only: the Windows job object is applied
+/// just after the child starts, so it needs the stdin handshake that
+/// [`spawn_limited`] documents and the sandbox child performs, which a test
+/// binary does not.
 #[cfg(unix)]
 #[test]
 fn a_limited_child_cannot_outgrow_its_limits() {
-    // Generous, because the limit counts the test binary's own mappings.
-    const CAP: u64 = 512 << 20;
-    for (ask, survives) in [("16", true), ("8192", false), ("spin", false)] {
-        let cpu = if ask == "spin" {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(60)
-        };
+    for (ask, survives) in [
+        ("16", true),
+        ("8192", false),
+        ("spin", false),
+        ("orphan", true),
+    ] {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", "platform::tests::limited_child"])
             .env(LIMITED_CHILD, ask)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let (mut child, _limits) = spawn_limited(&mut command, cpu, CAP).expect("spawn the child");
+        let (mut child, _limits) =
+            spawn_limited(&mut command, limited_cpu(ask), CAP).expect("spawn the child");
         let status = child.wait().expect("reap the child");
         assert_eq!(
             status.success(),
@@ -776,15 +776,32 @@ fn a_limited_child_cannot_outgrow_its_limits() {
     }
 }
 
+/// The memory cap, generous because it counts the test binary's own mappings.
+#[cfg(unix)]
+const CAP: u64 = 512 << 20;
+
+/// The CPU cap for a child told to `ask`.
+#[cfg(unix)]
+fn limited_cpu(ask: &str) -> Duration {
+    Duration::from_secs(if ask == "spin" { 1 } else { 60 })
+}
+
 /// The child half of [`a_limited_child_cannot_outgrow_its_limits`]: ask for
-/// that many MiB and touch every page of it, or spin. A no-op in an
-/// ordinary run.
+/// that many MiB and touch every page of it, spin, or name a parent it does
+/// not have. A no-op in an ordinary run.
 #[cfg(unix)]
 #[test]
 fn limited_child() {
     let Ok(ask) = std::env::var(LIMITED_CHILD) else {
         return;
     };
+    let parent = std::os::unix::process::parent_id();
+    if ask == "orphan" {
+        let limited = limit_self(limited_cpu(&ask), CAP, parent + 1);
+        assert_eq!(limited.is_err(), cfg!(target_os = "linux"));
+        return;
+    }
+    limit_self(limited_cpu(&ask), CAP, parent).expect("limit this process");
     if ask == "spin" {
         // Bounded, so a parent that died first cannot strand this process.
         let deadline = Instant::now() + Duration::from_secs(120);

@@ -5,6 +5,7 @@ use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,14 +13,13 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::db;
 use crate::db::repo;
-use crate::extract::Registry;
 use crate::file_handling::{
     cleanup_stale_index_entries, count_tree_entries_fast, fts_begin_bulk_write,
-    fts_finalize_after_text_indexing, mark_oversize_pending_na, normalize_root_string,
-    process_batch_inserts, process_batch_updates, store_extracted, ContentOutcome, ExtractCursor,
-    ExtractScope, FileIndexAction, OwnedNewFile, RootRange,
+    fts_begin_tombstone_burst, fts_end_tombstone_burst, fts_finalize_after_text_indexing,
+    mark_oversize_pending_na, normalize_root_string, process_batch, store_extracted,
+    ContentOutcome, ExtractScope, FileIndexAction, OwnedNewFile, RootRange,
 };
-use crate::walk::{thread_count_for, walk_indexable_files, ParallelWalk, TryNext, WalkEvent};
+use crate::walk::{thread_count_for, walk_indexable_files, ParallelWalk, WalkEvent};
 
 use super::*;
 
@@ -27,9 +27,7 @@ use super::*;
 /// deleted or newly excluded directory is never read, so no per-directory
 /// diff sees them), except under unreadable directories. Sound only after a
 /// clean walk, one that read every queued directory in full or recorded it
-/// unreadable: `seen_dirs` holds queued directories, not read ones. Uses a
-/// read connection so extracting roots keep the writer; every walk batch is
-/// already committed.
+/// unreadable: `seen_dirs` holds queued directories, not read ones.
 fn sweep_unvisited_parents(
     conn: &Connection,
     root: &str,
@@ -67,7 +65,7 @@ const DISK_FLOOR: u64 = 128 * 1024 * 1024;
 const WAL_SHARE_OF_FREE: u64 = 4;
 
 /// The configured checkpoint threshold, lowered to what the volume can
-/// absorb. A configured `0` is bounded too: not a licence to fill the disk.
+/// absorb. A configured `0` is bounded too: not a license to fill the disk.
 fn wal_cap_for_volume(configured: u64, db_path: &Path) -> u64 {
     let Some(free) = crate::platform::available_space(db_path) else {
         return configured;
@@ -119,6 +117,32 @@ impl Drop for CancelOnDrop {
 /// carries up to `maximum_text_size` of text, so 500 would be 128 MiB per root.
 const READY_TOPUP: usize = 64;
 
+/// Longest a short batch of extracted rows waits for more.
+const READY_HOLD: Duration = Duration::from_secs(1);
+
+/// Whether a turn should leave the `rows` it has for a later one; `since` is
+/// when they began to wait. Where extraction is the slow part (PDFs, Office
+/// files, a network share) rows finish one at a time, and a transaction each
+/// would rewrite the same pages and leave an FTS5 segment for every document.
+/// Measured (`indexprobe cold`, sandboxed): 865 PDF, Office and audio files
+/// 81 → 22 MiB written, 1,500 audio files 23 → 3, 20k source files 326 → 304;
+/// time within noise. A `slice` of 0 asks for a row a turn, so nothing waits.
+pub(super) fn wait_for_more(
+    rows: usize,
+    finished: bool,
+    slice: Duration,
+    since: &mut Option<Instant>,
+) -> bool {
+    let wait = rows < READY_TOPUP
+        && !finished
+        && !slice.is_zero()
+        && since.get_or_insert_with(Instant::now).elapsed() < READY_HOLD;
+    if !wait {
+        *since = None;
+    }
+    wait
+}
+
 /// One root's in-flight indexing state, owned by the writer loop.
 pub(super) struct RootPipeline {
     pub(super) root: String,
@@ -126,6 +150,10 @@ pub(super) struct RootPipeline {
     /// This root's walk denominator; 0 = not yet known.
     pub(super) count_total: Arc<AtomicUsize>,
     pub(super) workers: usize,
+    /// Kept apart from the inserts: an update writes under an old rowid where
+    /// an insert takes a new one, and FTS5 flushes at every rowid that falls
+    /// (see the sort in [`RootPipeline::service_extracting`]). Measured
+    /// (1,500 of each, batches of 500): 0.55 s of CPU apart, 0.92 s mixed.
     pub(super) pending_updates: Vec<OwnedNewFile>,
     pub(super) pending_inserts: Vec<OwnedNewFile>,
     pub(super) walked: usize,
@@ -133,6 +161,8 @@ pub(super) struct RootPipeline {
     pub(super) content: Option<crate::content::ContentPass>,
     /// Rows pulled off the pass and not yet written; a turn may leave some.
     pub(super) ready: Vec<crate::content::ExtractedRow>,
+    /// Since when `ready` has waited for more rows ([`wait_for_more`]).
+    pub(super) held_since: Option<Instant>,
     pub(super) written: usize,
     /// Of `written`, the rows stored with text.
     pub(super) with_text: usize,
@@ -149,130 +179,19 @@ pub(super) struct RootPipeline {
 /// producer wakes it at once.
 const IDLE_BACKOFF: Duration = Duration::from_millis(2);
 
-/// A batch writer: [`process_batch_updates`] or [`process_batch_inserts`].
-type WriteBatch = fn(
-    &Arc<Mutex<Connection>>,
-    &[OwnedNewFile],
-    &Arc<AtomicBool>,
-    &mut crate::db::repo::DocEncoder,
-) -> Result<(), String>;
-
-/// Write `rows` through `write`, then clear them; on an error they stay.
+/// Write `rows`, then clear them; on an error they stay.
 fn flush(
     cx: &mut RunCx<'_>,
+    action: FileIndexAction,
     rows: &mut Vec<OwnedNewFile>,
-    write: WriteBatch,
 ) -> Result<(), String> {
-    write(&cx.conn_mutex, rows, cx.stop_flag, &mut cx.encoder)?;
+    if action == FileIndexAction::Update && !rows.is_empty() && !cx.tombstones_held {
+        fts_begin_tombstone_burst(&cx.conn);
+        cx.tombstones_held = true;
+    }
+    process_batch(&cx.conn, action, rows, cx.stop_flag, &mut cx.encoder)?;
     rows.clear();
     Ok(())
-}
-
-/// What each run-scoped structure holds, for the `probe` builds only.
-///
-/// Peak RSS is one anonymous heap: `smaps` can say "the heap grew", never
-/// "the stale-candidate list grew". This says which. Sizes are estimates of
-/// the *heap* each structure owns: the point is which one dominates and
-/// whether it tracks the tree, not a byte-exact total. See `examples/memprobe.rs`.
-#[cfg(feature = "probe")]
-mod census {
-    use super::{RootPipeline, RunCx};
-    use crate::testutil::mib;
-    use std::time::{Duration, Instant};
-
-    /// Rare next to a status publish: each line walks every string in the
-    /// run-scoped sets, which is O(tree) work that must not shape what it
-    /// measures.
-    const INTERVAL: Duration = Duration::from_secs(2);
-
-    /// Owned string bytes plus the `String` headers a collection holds.
-    fn strings_bytes<'a>(it: impl Iterator<Item = &'a String>, len: usize) -> u64 {
-        let body: usize = it.map(String::len).sum();
-        body as u64 + (len * std::mem::size_of::<String>()) as u64
-    }
-
-    pub(super) fn due(last: &mut Instant) -> bool {
-        if last.elapsed() < INTERVAL {
-            return false;
-        }
-        *last = Instant::now();
-        true
-    }
-
-    /// One tail step's cost: how long it held the writer and what it left in
-    /// the log. Autocheckpoint is off across the tail, so a per-step reading
-    /// is the only way to say which step is responsible for the log's peak.
-    /// `db::repo::maintain` emits the same shape for the half that runs after
-    /// this connection has gone.
-    pub(super) fn tail(step: &str, db_path: &str, started: Instant) {
-        crate::log_info!(
-            "tail t={:.1}s  wal {}  after {}",
-            started.elapsed().as_secs_f64(),
-            mib(super::wal_len(&format!("{}-wal", db_path))),
-            step
-        );
-    }
-
-    /// One line per structure group: the log collapses embedded newlines, so
-    /// a multi-line report would arrive as one unreadable line.
-    pub(super) fn report(cx: &RunCx<'_>, pipelines: &[RootPipeline], started: Instant) {
-        let at = started.elapsed().as_secs_f64();
-        crate::log_info!(
-            "census t={:.1}s  stale {} ({})",
-            at,
-            cx.stale_candidates.len(),
-            mib(strings_bytes(
-                cx.stale_candidates.iter(),
-                cx.stale_candidates.len()
-            )),
-        );
-        for p in pipelines {
-            let (dirs, dir_bytes) = p.walk.seen_dirs_footprint();
-            let inline = |rows: &[crate::file_handling::OwnedNewFile]| -> u64 {
-                rows.iter()
-                    .map(|r| {
-                        (r.inline_text.as_ref().map_or(0, String::len) + r.path().len()) as u64
-                    })
-                    .sum()
-            };
-            let ready: u64 = p
-                .ready
-                .iter()
-                .map(|r| {
-                    (crate::file_handling::outcome_body(&r.outcome).map_or(0, str::len)
-                        + r.path().len()) as u64
-                })
-                .sum();
-            crate::log_info!(
-                "census t={:.1}s  {} [{:?}] dirs {} ({})  pending {}+{} ({})  ready {} ({})",
-                at,
-                p.root,
-                p.phase,
-                dirs,
-                mib(dir_bytes),
-                p.pending_inserts.len(),
-                p.pending_updates.len(),
-                mib(inline(&p.pending_inserts) + inline(&p.pending_updates)),
-                p.ready.len(),
-                mib(ready),
-            );
-        }
-    }
-}
-
-/// No-op stand-ins for the census outside `probe` builds.
-#[cfg(not(feature = "probe"))]
-mod census {
-    use super::{RootPipeline, RunCx};
-    use std::time::Instant;
-
-    pub(super) fn due(_last: &mut Instant) -> bool {
-        false
-    }
-
-    pub(super) fn tail(_step: &str, _db_path: &str, _started: Instant) {}
-
-    pub(super) fn report(_cx: &RunCx<'_>, _pipelines: &[RootPipeline], _started: Instant) {}
 }
 
 fn report_run_warnings() {
@@ -353,15 +272,15 @@ impl RootPipeline {
         let mut took = 0usize;
         loop {
             match self.walk.try_next() {
-                TryNext::Item(event) => {
+                Ok(event) => {
                     took += 1;
                     self.accept(event, cx)?;
                     if took.is_multiple_of(cx.batch) && Instant::now() >= deadline {
                         return Ok(true);
                     }
                 }
-                TryNext::Empty => return Ok(took > 0),
-                TryNext::Finished => {
+                Err(TryRecvError::Empty) => return Ok(took > 0),
+                Err(TryRecvError::Disconnected) => {
                     self.finish_walk(cx)?;
                     return Ok(true);
                 }
@@ -388,15 +307,14 @@ impl RootPipeline {
         let Some(rec) = file.record else {
             return Ok(());
         };
-        let (rows, write): (&mut Vec<OwnedNewFile>, WriteBatch) =
-            if file.action == FileIndexAction::Update {
-                (&mut self.pending_updates, process_batch_updates)
-            } else {
-                (&mut self.pending_inserts, process_batch_inserts)
-            };
+        let rows = if file.action == FileIndexAction::Update {
+            &mut self.pending_updates
+        } else {
+            &mut self.pending_inserts
+        };
         rows.push(rec);
         if rows.len() >= cx.batch {
-            flush(cx, rows, write)?;
+            flush(cx, file.action, rows)?;
         }
         Ok(())
     }
@@ -406,8 +324,8 @@ impl RootPipeline {
     fn finish_walk(&mut self, cx: &mut RunCx<'_>) -> Result<(), String> {
         // Join before deciding; see `ParallelWalk::finish`.
         let walk_clean = self.walk.finish();
-        flush(cx, &mut self.pending_updates, process_batch_updates)?;
-        flush(cx, &mut self.pending_inserts, process_batch_inserts)?;
+        flush(cx, FileIndexAction::Update, &mut self.pending_updates)?;
+        flush(cx, FileIndexAction::Insert, &mut self.pending_inserts)?;
 
         let walk_time = self.phase_elapsed();
         crate::log_info!(
@@ -436,30 +354,23 @@ impl RootPipeline {
         // Only when the walk saw the whole tree: the figure is sticky, and an
         // unreadable subtree would teach a too-small denominator.
         if self.walk.unreadable().is_empty() {
-            let conn = crate::lock_ok(&cx.conn_mutex);
-            if let Err(e) = crate::db::repo::set_root_walk_count(&conn, &self.root, self.walked) {
+            if let Err(e) = crate::db::repo::set_root_walk_count(&cx.conn, &self.root, self.walked)
+            {
                 crate::log_warn!("{}", e);
             }
         }
-        let cursor = ExtractCursor::for_root(&self.root);
+        let range = RootRange::for_root(&self.root);
         // Counting the range is the pass's job, on its own connection: on the
         // writer it is seconds of every other walk standing still.
         {
             let _maintaining = cx.maintaining(MaintenanceStep::SizeLimit);
-            let conn = crate::lock_ok(&cx.conn_mutex);
-            mark_oversize_pending_na(&conn, &cursor.range, cx.config)?;
+            mark_oversize_pending_na(&cx.conn, &range, cx.config)?;
         }
-        self.totals = None;
-        self.written = 0;
-        self.with_text = 0;
-        self.failures = Failures::default();
-        self.ready.clear();
         // Starts only now: the rows must exist before the feeder can page
         // over them. An empty range finishes on its own next turn.
         self.content = Some(crate::content::extract_content(
             cx.db_path,
-            &cursor,
-            cx.registry.clone(),
+            range,
             cx.config.clone(),
             cx.stop_flag.clone(),
             self.workers,
@@ -478,6 +389,7 @@ impl RootPipeline {
         let Self {
             content,
             ready,
+            held_since,
             written,
             with_text,
             failures,
@@ -490,15 +402,18 @@ impl RootPipeline {
         loop {
             while ready.len() < READY_TOPUP {
                 match pass.try_next() {
-                    TryNext::Item(row) => ready.push(row),
-                    TryNext::Empty => break,
-                    TryNext::Finished => {
+                    Ok(row) => ready.push(row),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
                         finished = true;
                         break;
                     }
                 }
             }
             if ready.is_empty() {
+                break;
+            }
+            if wait_for_more(ready.len(), finished, cx.slice, held_since) {
                 break;
             }
             // Rowid order: FTS5 flushes its pending terms to a new segment
@@ -508,13 +423,7 @@ impl RootPipeline {
             // WAL written; docs past FTS5's 1 MiB hash flush anyway, so a
             // corpus of 8–200 KiB docs gained only the WAL figure (7%).
             ready.sort_unstable_by_key(|row| row.file_id);
-            let stored = store_extracted(
-                &cx.conn_mutex,
-                ready,
-                cx.stop_flag,
-                deadline,
-                &mut cx.encoder,
-            )?;
+            let stored = store_extracted(&cx.conn, ready, cx.stop_flag, deadline, &mut cx.encoder)?;
             if stored.consumed > 0 {
                 // The last row *written*, not the last fetched. The whole path,
                 // as the walk phase publishes: the hint must not change what it
@@ -535,11 +444,10 @@ impl RootPipeline {
             }
         }
         if finished && ready.is_empty() {
-            // After the join: the feeder counts behind its last page, so the
-            // workers can finish before the count lands.
             if !pass.finish() {
                 crate::log_warn!("a content worker for {} terminated abnormally", self.root);
             }
+            // Again: the count can land after the read this turn began with.
             *totals = totals.or_else(|| pass.totals());
             self.content = None;
             self.phase = RootPhase::Done;
@@ -627,14 +535,14 @@ impl Failures {
 }
 
 pub(super) struct RunCx<'a> {
-    pub(super) conn_mutex: Arc<Mutex<Connection>>,
+    /// The run's one write connection. Owned here, so it is closed once the
+    /// run returns or unwinds, before the optimize pass opens its own.
+    pub(super) conn: Connection,
     pub(super) config: &'a Config,
     pub(super) db_path: &'a str,
     pub(super) stop_flag: &'a Arc<AtomicBool>,
     /// Where an upkeep step announces itself; see [`RunCx::maintaining`].
     pub(super) status: Arc<Mutex<IndexingStatus>>,
-    /// Walk workers use it to finish small text files without the content pass.
-    pub(super) registry: Arc<Registry>,
     /// Rows per write batch ([`crate::config::ProcessingConfig::batch`]).
     pub(super) batch: usize,
     /// Writer time one root's turn may take before the round moves on
@@ -645,28 +553,32 @@ pub(super) struct RunCx<'a> {
     /// Rows with no file behind them, per-directory plus the vanished sweep.
     pub(super) stale_candidates: Vec<String>,
     pub(super) stale_cleanup_ok: bool,
+    /// Whether an update batch switched FTS5's delete-merging off
+    /// ([`fts_begin_tombstone_burst`]): each changed text leaves a tombstone.
+    /// The tail switches it back on; after a stop, the next run does.
+    pub(super) tombstones_held: bool,
 }
 
 impl<'a> RunCx<'a> {
     pub(super) fn new(
-        conn_mutex: Arc<Mutex<Connection>>,
+        conn: Connection,
         config: &'a Config,
         db_path: &'a str,
         stop_flag: &'a Arc<AtomicBool>,
         status: Arc<Mutex<IndexingStatus>>,
     ) -> Result<RunCx<'a>, String> {
         Ok(RunCx {
-            conn_mutex,
+            conn,
             config,
             db_path,
             stop_flag,
             status,
-            registry: Arc::new(Registry::default_set()),
             batch: config.processing.batch(),
             slice: Duration::from_millis(config.processing.writer_turn_slice_ms),
             encoder: crate::db::repo::DocEncoder::new()?,
             stale_candidates: Vec::new(),
             stale_cleanup_ok: true,
+            tombstones_held: false,
         })
     }
 
@@ -694,17 +606,17 @@ impl Drop for MaintenanceGuard {
 }
 
 /// Annotate the published run, if there still is one: a status that has moved
-/// on to `Stopping` is the command thread's, and a step is not news worth
-/// resurrecting a run for.
+/// on to `Stopping` is [`IndexingService::request_stop`]'s, and a step is not
+/// news worth resurrecting a run for.
 fn set_maintenance(status: &Arc<Mutex<IndexingStatus>>, step: Option<MaintenanceStep>) {
     if let IndexingStatus::Running { maintenance, .. } = &mut *crate::lock_ok(status) {
         *maintenance = step;
     }
 }
 
-/// Publish a status snapshot. Never clobbers Stopping: the command thread
-/// owns that transition. Always clears any upkeep step, since fresh per-file
-/// figures mean the writer is back on files.
+/// Publish a status snapshot. Never clobbers Stopping:
+/// [`IndexingService::request_stop`] owns that transition. Always clears any
+/// upkeep step, since fresh per-file figures mean the writer is back on files.
 fn publish_status(
     status: &Arc<Mutex<IndexingStatus>>,
     run_start: Instant,
@@ -731,30 +643,28 @@ fn build_pipeline(
 ) -> Result<RootPipeline, String> {
     let ignore = crate::config::IgnoreSet::compile(&cx.config.indexing.ignore_patterns)
         .map_err(|e| format!("ignore patterns: {}", e))?;
-    let roots = [root.to_string()];
     let workers = worker_override
         .filter(|w| *w > 0)
-        .unwrap_or_else(|| thread_count_for(&roots))
+        .unwrap_or_else(|| thread_count_for(root))
         .clamp(1, 64);
     let walk = walk_indexable_files(
-        &roots,
+        root,
         cx.config.indexing.include_hidden,
         ignore,
         cx.db_path,
         cx.config.clone(),
-        cx.registry.clone(),
         cx.stop_flag.clone(),
         workers,
     );
 
     // A walked root needs no scan: its stored count is exact. A never-walked
     // one gets a second, count-only traversal beside the walk, kept for the
-    // first run's progress figure. Measured (`indexprobe cold`, 50k files in
-    // 5k directories, alternating runs): on a virtiofs share it cost ~4% of
-    // wall time (2.29 s against 2.20 s without it) and ~7% of CPU, and no
-    // prefetch benefit to the walk showed; on warm local disk the difference
-    // was within noise. Its figure counts directories and ignored entries
-    // too, so it runs high.
+    // first run's progress figure. Measured with `find` processes doing the
+    // count, not this thread (`indexprobe cold`, 50k files in 5k directories,
+    // alternating runs): on a virtiofs share it cost ~4% of wall time (2.29 s
+    // against 2.20 s without it) and ~7% of CPU, and no prefetch benefit to
+    // the walk showed; on warm local disk the difference was within noise.
+    // Its figure counts directories and ignored entries too, so it runs high.
     let count_total = Arc::new(AtomicUsize::new(0));
     match stored_count {
         // `max(1)`: 0 is the "unknown" sentinel; an empty root must not store it.
@@ -789,6 +699,7 @@ fn build_pipeline(
         workers,
         content: None,
         ready: Vec::new(),
+        held_since: None,
         written: 0,
         with_text: 0,
         failures: Failures::default(),
@@ -809,19 +720,15 @@ pub(super) fn cleanup_stale(pipelines: &[RootPipeline], cx: &mut RunCx<'_>) -> R
     // stored parent under every root, and the merge that ends the deletion is
     // minutes of writer time on a big index.
     let _maintaining = cx.maintaining(MaintenanceStep::RemovingStale);
-    // One read connection for the whole sweep, so the writer stays free for
-    // any root still extracting; see `sweep_unvisited_parents`.
-    let sweep_conn = crate::db::open::open_walk_reader(cx.db_path)?;
     for p in pipelines.iter() {
         sweep_unvisited_parents(
-            &sweep_conn,
+            &cx.conn,
             &p.root,
             &p.walk.seen_dirs(),
             p.walk.unreadable(),
             &mut cx.stale_candidates,
         )?;
     }
-    drop(sweep_conn);
     let stale_paths = std::mem::take(&mut cx.stale_candidates);
     let unreadable_count: usize = pipelines
         .iter()
@@ -842,12 +749,8 @@ pub(super) fn cleanup_stale(pipelines: &[RootPipeline], cx: &mut RunCx<'_>) -> R
     }
     if !stale_paths.is_empty() {
         let started = Instant::now();
-        let stale_deleted = cleanup_stale_index_entries(
-            &cx.conn_mutex,
-            stale_paths.as_slice(),
-            cx.stop_flag,
-            cx.config,
-        )?;
+        let stale_deleted =
+            cleanup_stale_index_entries(&cx.conn, &stale_paths, cx.stop_flag, cx.config)?;
         crate::log_info!(
             "stale cleanup — {}",
             phase_summary(stale_deleted, "index entries removed", started.elapsed())
@@ -899,9 +802,7 @@ impl WalGuard {
     /// Checkpoint now, then re-arm from what is on disk: a lost race costs
     /// one attempt per further `cap` of growth, not one per round.
     pub(crate) fn checkpoint(&mut self, conn: &Connection) {
-        if let Err(e) = crate::db::repo::checkpoint_truncate(conn) {
-            crate::log_warn!("{}", e);
-        }
+        repo::checkpoint_or_warn(conn);
         self.next_at = wal_len(&self.path) + self.cap;
     }
 
@@ -909,14 +810,14 @@ impl WalGuard {
     /// `next_at`, then stop the run if the disk is nearly full.
     fn after_round(&mut self, cx: &RunCx<'_>, progressed: bool) -> Result<(), String> {
         // Called after `publish_status`: the checkpoint may block for
-        // `busy_timeout`, and it must not sit in front of `stop_indexing`,
-        // hence the stop-flag check.
+        // `busy_timeout`, and a stopped run must not wait on one, hence the
+        // stop-flag check.
         if !progressed || cx.stop_flag.load(Ordering::Relaxed) || !self.due() {
             return Ok(());
         }
         {
             let _maintaining = cx.maintaining(MaintenanceStep::Checkpoint);
-            self.checkpoint(&crate::lock_ok(&cx.conn_mutex));
+            self.checkpoint(&cx.conn);
         }
         // Only here, not every round: the log is at its largest, and the
         // checkpoint above has just returned whatever it could, so what is
@@ -940,11 +841,12 @@ impl WalGuard {
 
 impl IndexingService {
     /// Open the index and ready it for `roots`: reconcile it against the
-    /// settings it was last written under, stamp the new ones, queue failed
-    /// files for a retry and apply the write-side FTS settings. Returns the
-    /// connection and the roots stamped, which hold recorded ones while a
-    /// root is offline (see [`Self::reconcile_stored_config`]). `None` when a
-    /// stop cut the reconcile short.
+    /// settings it was last written under, stamp the new ones, queue the
+    /// failed files that are due (or all, for `retry_all_failed`) for a retry
+    /// and apply the write-side FTS settings. Returns the connection and the
+    /// roots stamped, which hold recorded ones while a root is offline (see
+    /// [`Self::reconcile_stored_config`]). `None` when a stop cut the
+    /// reconcile short.
     fn prologue(
         status: &Arc<Mutex<IndexingStatus>>,
         interrupt: &db::InterruptSlot,
@@ -952,9 +854,8 @@ impl IndexingService {
         config: &Config,
         roots: &[String],
         stop_flag: &Arc<AtomicBool>,
+        retry_all_failed: bool,
     ) -> Result<Option<(Connection, Vec<String>)>, String> {
-        // A large WAL recovery happens here; announced before attempted.
-        Self::set_prep_step(status, PrepStep::OpeningIndex);
         let mut conn = db::open_or_recreate(db_path, &config.processing)?;
 
         // Reconcile against the settings the index was last written under,
@@ -970,14 +871,20 @@ impl IndexingService {
         // Everything from here to the first walk is database work of its own;
         // leaving the step on `Reconciling` reads as a reconcile that hung.
         Self::set_prep_step(status, PrepStep::Starting);
-        Self::update_config(&conn, config, &effective)?;
+        crate::scope::record_config(&conn, config, &effective)?;
 
-        // Failed files are retried once per run; only a retry can tell.
+        // The walk skips a failed file whose stamp holds, so only a retry can
+        // tell that the cause has passed.
         {
             let tx = conn
                 .transaction()
                 .map_err(|e| format!("begin failed-file retry: {}", e))?;
-            let retried = db::repo::retry_failed_files(&tx)?;
+            let min_age = if retry_all_failed {
+                0
+            } else {
+                repo::FAILED_RETRY_SECS
+            };
+            let retried = repo::retry_failed_files(&tx, min_age)?;
             tx.commit()
                 .map_err(|e| format!("commit failed-file retry: {}", e))?;
             if retried > 0 {
@@ -1006,8 +913,8 @@ impl IndexingService {
         db_path: &str,
         stop_flag: &Arc<AtomicBool>,
         config: &Config,
-        db_connection: &Arc<Mutex<Option<Arc<Mutex<Connection>>>>>,
         interrupt: &db::InterruptSlot,
+        retry_all_failed: bool,
     ) -> Result<(), String> {
         if paths.is_empty() {
             return Err("run_indexing: no paths provided".into());
@@ -1033,30 +940,29 @@ impl IndexingService {
 
         // The walks take `roots`; the record keeps `effective`, which holds
         // an offline root's recorded spelling and figures.
-        let Some((conn, effective)) =
-            Self::prologue(status, interrupt, db_path, config, &roots, stop_flag)?
+        let Some((conn, effective)) = Self::prologue(
+            status,
+            interrupt,
+            db_path,
+            config,
+            &roots,
+            stop_flag,
+            retry_all_failed,
+        )?
         else {
             return Ok(());
         };
-        let conn_mutex = Arc::new(Mutex::new(conn));
-
-        // Published so `stop_indexing` can checkpoint through it without
-        // waiting for this run's thread to unwind.
-        *crate::lock_ok(db_connection) = Some(conn_mutex.clone());
 
         let count_cancel = Arc::new(AtomicBool::new(false));
         let _count_guard = CancelOnDrop(count_cancel.clone());
 
-        let mut cx = RunCx::new(conn_mutex, config, db_path, stop_flag, status.clone())?;
+        let mut cx = RunCx::new(conn, config, db_path, stop_flag, status.clone())?;
 
-        let stored_counts: Vec<Option<usize>> = {
-            let conn = crate::lock_ok(&cx.conn_mutex);
-            let _ = crate::db::repo::prune_root_stats(&conn, &effective);
-            roots
-                .iter()
-                .map(|r| crate::db::repo::get_root_walk_count(&conn, r))
-                .collect()
-        };
+        let _ = crate::db::repo::prune_root_stats(&cx.conn, &effective);
+        let stored_counts: Vec<Option<usize>> = roots
+            .iter()
+            .map(|r| crate::db::repo::get_root_walk_count(&cx.conn, r))
+            .collect();
 
         let mut pipelines = roots
             .iter()
@@ -1070,8 +976,11 @@ impl IndexingService {
 
         let mut cleanup_done = false;
         let mut round = 0usize;
-        let mut last_census = Instant::now();
         let mut wal = WalGuard::new(&config.processing, db_path);
+        // Whether the last round's park took an event. It counts as the next
+        // round's progress: it may have landed a batch, and only a round with
+        // progress runs the WAL guard.
+        let mut parked = false;
 
         // Each round serves every walking root one slice, then one extracting
         // root one slice. Walk workers stall once their channel fills, so
@@ -1082,7 +991,7 @@ impl IndexingService {
             if stop_flag.load(Ordering::Relaxed) {
                 break true;
             }
-            let mut progressed = false;
+            let mut progressed = std::mem::take(&mut parked);
             let walking = rotated(&mut pipelines, round).filter(|p| p.phase == RootPhase::Walking);
             for p in walking {
                 progressed |= p.service_walking(&mut cx)?;
@@ -1107,10 +1016,6 @@ impl IndexingService {
 
             publish_status(status, run_start, &pipelines);
 
-            if census::due(&mut last_census) {
-                census::report(&cx, &pipelines, run_started);
-            }
-
             wal.after_round(&cx, progressed)?;
 
             if pipelines.iter().all(|p| p.phase == RootPhase::Done) {
@@ -1121,16 +1026,17 @@ impl IndexingService {
             }
             if !progressed {
                 // Park on a walking root's channel rather than sleeping; see
-                // `ParallelWalk::wait_ready`.
-                let waited = pipelines
-                    .iter_mut()
-                    .find(|p| p.phase == RootPhase::Walking)
-                    .map(|p| p.walk.wait_ready(IDLE_BACKOFF))
-                    .is_some();
-                // Measured: parking on an extracting root's channel gained
-                // nothing; don't retry without an extraction-bound corpus.
-                if !waited {
-                    thread::sleep(IDLE_BACKOFF);
+                // `ParallelWalk::next_within`. Measured: parking on an
+                // extracting root's channel gained nothing; don't retry
+                // without an extraction-bound corpus.
+                match pipelines.iter_mut().find(|p| p.phase == RootPhase::Walking) {
+                    Some(p) => {
+                        if let Some(event) = p.walk.next_within(IDLE_BACKOFF) {
+                            p.accept(event, &mut cx)?;
+                            parked = true;
+                        }
+                    }
+                    None => thread::sleep(IDLE_BACKOFF),
                 }
             }
         };
@@ -1141,12 +1047,9 @@ impl IndexingService {
         // snapshot, then fails (see [`repo::checkpoint_truncate`]). Nothing
         // below reads `pipelines`: the stale cleanup and every status publish
         // are inside the loop, and the counts iterate `roots`.
-        let tail_started = Instant::now();
         drop(pipelines);
-        census::tail("dropping the readers", db_path, tail_started);
 
         checkpoint_tail(&cx, interrupt);
-        census::tail("tail checkpoint", db_path, tail_started);
 
         report_run_warnings();
         let ended = if aborted {
@@ -1170,28 +1073,29 @@ impl IndexingService {
 
         {
             let _maintaining = cx.maintaining(MaintenanceStep::MergingText);
-            let conn = crate::lock_ok(&cx.conn_mutex);
-            fts_finalize_after_text_indexing(&conn);
+            if cx.tombstones_held {
+                fts_end_tombstone_burst(&cx.conn);
+            } else {
+                fts_finalize_after_text_indexing(&cx.conn);
+            }
         }
-        census::tail("the FTS merge", db_path, tail_started);
 
         {
             // An absent stamp reads as "never indexed" and `periodic_due`
             // starts another full run on the very next tick.
             let now = crate::log::now_unix();
-            let conn = crate::lock_ok(&cx.conn_mutex);
-            if let Err(e) = crate::db::repo::set_last_full_index(&conn, now) {
+            if let Err(e) = crate::db::repo::set_last_full_index(&cx.conn, now) {
                 crate::log_warn!("{}", e);
             }
 
             // Per-root figures, while the pages are warm; under the interrupt
             // guard because quitting should not wait out a per-root scan.
             let _maintaining = cx.maintaining(MaintenanceStep::RootCounts);
-            let _guard = db::InterruptGuard::arm(interrupt, &conn);
+            let _guard = db::InterruptGuard::arm(interrupt, &cx.conn);
             for root in &roots {
-                match repo::count_root(&conn, &RootRange::for_root(root)) {
+                match repo::count_root(&cx.conn, &RootRange::for_root(root)) {
                     Ok(counts) => {
-                        if let Err(e) = repo::set_root_counts(&conn, root, counts) {
+                        if let Err(e) = repo::set_root_counts(&cx.conn, root, counts) {
                             crate::log_warn!("{}", e);
                         }
                     }
@@ -1199,10 +1103,8 @@ impl IndexingService {
                 }
             }
         }
-        census::tail("the per-root counts", db_path, tail_started);
 
         checkpoint_tail(&cx, interrupt);
-        census::tail("tail checkpoint", db_path, tail_started);
 
         Ok(())
     }
@@ -1223,9 +1125,6 @@ impl IndexingService {
 /// is safe, since the next run lands it.
 fn checkpoint_tail(cx: &RunCx<'_>, interrupt: &db::InterruptSlot) {
     let _maintaining = cx.maintaining(MaintenanceStep::Checkpoint);
-    let conn = crate::lock_ok(&cx.conn_mutex);
-    let _guard = db::InterruptGuard::arm(interrupt, &conn);
-    if let Err(e) = crate::db::repo::checkpoint_truncate(&conn) {
-        crate::log_warn!("{}", e);
-    }
+    let _guard = db::InterruptGuard::arm(interrupt, &cx.conn);
+    repo::checkpoint_or_warn(&cx.conn);
 }

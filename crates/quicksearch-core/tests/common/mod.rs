@@ -3,16 +3,54 @@
 #![allow(dead_code)]
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use quicksearch_core::config::Config;
 use quicksearch_core::db;
-use quicksearch_core::indexing::{IndexingService, IndexingStatus};
+use quicksearch_core::indexing::IndexingService;
+use quicksearch_core::scope::{advance, WorkCursor};
+use quicksearch_core::testutil;
 
 #[allow(unused_imports)]
-pub use quicksearch_core::testutil::{touch, Lcg, BODY_TERM};
+pub use quicksearch_core::testutil::{run_to_idle, touch, Lcg, BODY_TERM};
 
 const INDEX_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A reader of the index at `db`, under the process key when a test set one.
+pub fn conn(db: &Path) -> rusqlite::Connection {
+    db::open_existing(&db.to_string_lossy(), false).unwrap()
+}
+
+/// The single integer `sql` returns.
+pub fn count(db: &Path, sql: &str) -> i64 {
+    conn(db).query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// FTS rows matching `term`, asked for as the index's layout allows.
+pub fn fts_count(db: &Path, term: &str) -> i64 {
+    testutil::fts_count(&conn(db), term)
+}
+
+/// Whether `db` holds the `last_full_index` marker, which only a run that
+/// finished writes.
+pub fn completed(db: &Path) -> bool {
+    matches!(db::repo::get_last_full_index(&conn(db)), Ok(Some(_)))
+}
+
+/// Run `cursor` to its end, `slice` at a time.
+pub fn drive(
+    conn: &mut rusqlite::Connection,
+    config: &Config,
+    cursor: &mut WorkCursor,
+    slice: Duration,
+) {
+    let run = AtomicBool::new(false);
+    while !cursor.done() {
+        let deadline = Instant::now() + slice;
+        advance(conn, config, cursor, deadline, &run).unwrap();
+    }
+}
 
 /// Delete `db`'s `last_full_index` marker, so only the next run to finish
 /// can put it back.
@@ -28,8 +66,7 @@ pub fn clear_marker(db: &Path) {
 ///
 /// `Idle` and not the marker ends the wait: the marker lands before the
 /// run's tail and the post-run VACUUM, which would otherwise still be
-/// writing when the caller's next statement runs. `Idle` is unambiguous
-/// because `start_indexing` claims the status before it returns.
+/// writing when the caller's next statement runs.
 pub struct IndexOnce<'a> {
     pub db: &'a Path,
     pub roots: Vec<String>,
@@ -37,9 +74,6 @@ pub struct IndexOnce<'a> {
     /// Delete any existing completion marker first. Off for suites indexing a
     /// database whose lifecycle they are themselves testing.
     pub fresh_marker: bool,
-    /// Read the marker through the keyed open: a plain open cannot read an
-    /// encrypted index.
-    pub encrypted: bool,
 }
 
 impl IndexOnce<'_> {
@@ -54,33 +88,11 @@ impl IndexOnce<'_> {
                 std::mem::take(&mut self.roots),
                 self.db.to_string_lossy().into_owned(),
                 self.config.clone(),
+                false,
             )
             .unwrap();
 
-        let deadline = Instant::now() + INDEX_TIMEOUT;
-        loop {
-            match service.get_status() {
-                IndexingStatus::Idle => break,
-                IndexingStatus::Error(e) => panic!("indexing failed: {}", e),
-                _ => {}
-            }
-            assert!(
-                Instant::now() < deadline,
-                "indexing did not finish within {:?}",
-                INDEX_TIMEOUT
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(self.completed(), "the run ended without finishing");
-    }
-
-    /// Whether the marker is present.
-    fn completed(&self) -> bool {
-        let conn = if self.encrypted {
-            db::open_existing(&self.db.to_string_lossy(), false).unwrap()
-        } else {
-            rusqlite::Connection::open(self.db).unwrap()
-        };
-        matches!(db::repo::get_last_full_index(&conn), Ok(Some(_)))
+        run_to_idle(&service, INDEX_TIMEOUT, Duration::from_millis(10), |_| {});
+        assert!(completed(self.db), "the run ended without finishing");
     }
 }

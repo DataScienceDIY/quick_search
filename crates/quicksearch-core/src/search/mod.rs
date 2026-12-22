@@ -29,7 +29,7 @@ pub use duplicates::{find_duplicate_groups, split_by_tail, DuplicateGroup, HeadG
 /// Idle window before the connection is released.
 ///
 /// Long, so a pause in a typing session never pays to refill the search cache
-/// ([`db::schema::pragmas_search`]) that a release drops. The refill is
+/// ([`db::schema::search_cache_kib`]) that a release drops. The refill is
 /// modest: the first keystroke on a fresh connection costs about 15 ms
 /// unencrypted and 23 ms encrypted on a 200k-file index, against 12–14 ms
 /// warm, and 71 against 36 ms encrypted at 600k, where a refill decrypts
@@ -159,8 +159,6 @@ struct SearchRequest {
     options: SearchOptions,
 }
 
-type ReleaseAck = Arc<Mutex<Option<mpsc::Sender<()>>>>;
-
 /// How long [`SearchService::release_connection`] waits for the worker's answer.
 const RELEASE_WAIT: Duration = Duration::from_secs(2);
 
@@ -168,8 +166,9 @@ const RELEASE_WAIT: Duration = Duration::from_secs(2);
 /// in `recv_timeout`, where a flag would not reach it.
 enum WorkerMsg {
     Search(SearchRequest),
-    /// Drop the held connection so the index file can be deleted or replaced.
-    ReleaseConnection,
+    /// Drop the held connection so the index file can be deleted or replaced,
+    /// then answer on the sender.
+    ReleaseConnection(mpsc::Sender<()>),
 }
 
 pub struct SearchService {
@@ -188,7 +187,6 @@ struct Control {
     req_tx: mpsc::Sender<WorkerMsg>,
     latest_gen: Arc<AtomicU64>,
     db_path: Arc<Mutex<PathBuf>>,
-    release_ack: ReleaseAck,
 }
 
 impl SearchService {
@@ -211,7 +209,6 @@ impl SearchService {
         let (update_tx, update_rx) = mpsc::channel::<SearchUpdate>();
         let latest_gen = Arc::new(AtomicU64::new(0));
         let db_path = Arc::new(Mutex::new(db_path));
-        let release_ack: ReleaseAck = Arc::new(Mutex::new(None));
 
         let worker = Worker {
             req_rx,
@@ -219,7 +216,6 @@ impl SearchService {
             notify,
             latest_gen: latest_gen.clone(),
             db_path: db_path.clone(),
-            release_ack: release_ack.clone(),
             open: None,
             idle_release,
         };
@@ -232,7 +228,6 @@ impl SearchService {
             req_tx,
             latest_gen,
             db_path,
-            release_ack,
         });
         let weak = Arc::downgrade(&control);
         let holder = db::hold_index(move |path| {
@@ -299,10 +294,8 @@ impl Control {
     fn release(&self) {
         self.cancel();
         let (ack_tx, ack_rx) = mpsc::channel();
-        *crate::lock_ok(&self.release_ack) = Some(ack_tx);
-        if self.req_tx.send(WorkerMsg::ReleaseConnection).is_err() {
-            return;
-        }
+        let _ = self.req_tx.send(WorkerMsg::ReleaseConnection(ack_tx));
+        // Returns at once when the worker is gone, which drops the sender.
         let _ = ack_rx.recv_timeout(RELEASE_WAIT);
     }
 
@@ -335,9 +328,6 @@ pub fn classify_sql_err(error_msg: &str) -> String {
              index again.",
             error_msg
         )
-    } else if error_msg.contains("fts5: syntax error") {
-        "Search syntax error: the search term contains characters that cannot be processed."
-            .to_string()
     } else {
         format!("Search failed: {}", error_msg)
     }
@@ -347,14 +337,10 @@ pub fn classify_sql_err(error_msg: &str) -> String {
 /// statement. A look is one relaxed load, and a superseded statement dies
 /// within this many instructions, microseconds.
 ///
-/// Measured neutral against the `interrupt()` it replaced (200k files,
-/// plain and keyed; a keystroke makes ~1,400 calls, a fuzzy one up to
-/// ~5,800). `benches/search_perf.rs`, medians of 6 runs before and 4 after:
-/// warm `quar`..`quartzi` at the shipped cache 10.9 → 10.6 ms keyed and
-/// 13.3 → 13.9 plain; the fuzzy pairing 46–189 → 48–197 ms keyed and
-/// 52–186 → 52–193 plain, every row inside the ±5% run-to-run spread.
-/// Interleaved on one connection, armed against unarmed over 20 rounds:
-/// best times within 1% on 34 of 40 rows, 3.6% at worst, +0.2% on average.
+/// A keystroke makes ~1,400 calls on 200k files, a fuzzy one up to ~5,800,
+/// and they cost nothing measurable: armed against unarmed, interleaved over
+/// 20 rounds, plain and keyed, best times were within 1% on 34 of 40 rows,
+/// 3.6% apart at worst and 0.2% on average.
 const PROGRESS_OPS: std::ffi::c_int = 1000;
 
 /// Have SQLite kill `conn`'s running statement once `latest` moves past
@@ -387,7 +373,6 @@ struct Worker {
     notify: Arc<dyn Fn() + Send + Sync>,
     latest_gen: Arc<AtomicU64>,
     db_path: Arc<Mutex<PathBuf>>,
-    release_ack: ReleaseAck,
     open: Option<OpenIndex>,
     /// How long `open` survives with no requests; [`IDLE_RELEASE`] outside tests.
     idle_release: Duration,
@@ -403,8 +388,8 @@ impl Worker {
     fn run(mut self) {
         loop {
             let mut req = match self.req_rx.recv_timeout(self.idle_release) {
-                Ok(WorkerMsg::ReleaseConnection) => {
-                    self.release();
+                Ok(WorkerMsg::ReleaseConnection(ack)) => {
+                    self.release(ack);
                     continue;
                 }
                 Ok(WorkerMsg::Search(req)) => req,
@@ -421,7 +406,7 @@ impl Worker {
             while let Ok(newer) = self.req_rx.try_recv() {
                 match newer {
                     WorkerMsg::Search(newer) => req = newer,
-                    WorkerMsg::ReleaseConnection => self.release(),
+                    WorkerMsg::ReleaseConnection(ack) => self.release(ack),
                 }
             }
             if req.generation != self.latest_gen.load(Ordering::SeqCst) {
@@ -439,11 +424,9 @@ impl Worker {
     }
 
     /// Drop the held connection and tell whoever asked.
-    fn release(&mut self) {
+    fn release(&mut self, ack: mpsc::Sender<()>) {
         self.drop_connection();
-        if let Some(ack) = crate::lock_ok(&self.release_ack).take() {
-            let _ = ack.send(());
-        }
+        let _ = ack.send(());
     }
 
     /// Take the connection, reopening when the path changed or the epoch
@@ -635,13 +618,12 @@ mod tests {
     }
 
     #[test]
-    fn corruption_and_syntax_classification_still_work() {
+    fn corruption_is_classified_as_damage() {
         let raw = "database disk image is malformed";
         let damaged = classify_sql_err(raw);
         assert!(damaged.starts_with("The index is damaged ("), "{damaged}");
         assert!(damaged.contains(raw), "{damaged}");
         assert!(damaged.contains("Clear index"), "{damaged}");
-        assert!(classify_sql_err("fts5: syntax error near \"NEAR\"").starts_with("Search syntax"));
         assert!(classify_sql_err("no such table: files").starts_with("Search failed:"));
         let schema = "Failed to read database at /x.sqlite: malformed database schema (files)";
         assert!(classify_sql_err(schema).starts_with("The index is damaged ("));

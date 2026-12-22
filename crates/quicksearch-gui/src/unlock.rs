@@ -16,7 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::app::QuickSearchApp;
 use crate::keychain;
-use crate::ui_util::hint;
+use crate::ui_util::{hint, spinner};
 
 /// Where this session's index key came from, for wording that refers to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,22 +59,21 @@ impl Gate {
     fn handle_activation(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if let Gate::Running(app) = self {
             // The shortcut must not reshuffle the window under a key capture.
-            // The flag is left set, not consumed: capture ends on a key
+            // The press is left pending, not consumed: capture ends on a key
             // event, which repaints, and the press is acted on that frame.
             if app.capturing_hotkey() {
                 return;
             }
         }
-        if !crate::activate::take_pending() {
-            return;
-        }
         // The token travels with the press: on Wayland it is the
         // compositor's permission for the raise below to take focus.
-        let token = crate::activate::take_token();
+        let Some(token) = crate::activate::take_pending() else {
+            return;
+        };
         if let Gate::Running(app) = self {
             app.activate_search(ctx);
         }
-        crate::activate::raise(ctx, frame, token.as_deref());
+        crate::activate::raise(ctx, frame, &token);
     }
 }
 
@@ -324,9 +323,8 @@ impl UnlockScreen {
                 });
                 if busy {
                     ui.add_space(6.0);
-                    ui.spinner();
+                    spinner(ui, 18.0);
                     ui.label(hint("Deriving key…"));
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 if let Some(error) = &self.error {
                     ui.add_space(6.0);

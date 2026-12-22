@@ -97,10 +97,12 @@ pub struct ProcessingConfig {
     pub batch_size: usize,
     /// Writer time one root's turn may take before the round moves on, in
     /// milliseconds: the bound on how long any one root can hold up the
-    /// others. `0` gives each turn one `batch_size` batch and no more.
+    /// others. `0` gives a root being walked one `batch_size` batch a turn,
+    /// and one being extracted a single file.
     pub writer_turn_slice_ms: u64,
     /// How large the WAL may grow during a run before the indexer forces a
-    /// checkpoint, in bytes; `0` disables, else raised to [`MINIMUM_WAL_SIZE`].
+    /// checkpoint, in bytes; `0` leaves it to the volume's free space, which
+    /// always limits it, and less than [`MINIMUM_WAL_SIZE`] is raised to that.
     /// Autocheckpoint alone cannot reset the log while a run keeps a reader
     /// per root busy. A low value stalls the writer on checkpoints; a high one
     /// slows every reader, which searches the log (one hash block per 4096
@@ -131,7 +133,7 @@ pub const MAX_BATCH_SIZE: usize = 100_000;
 
 /// Floor on a non-zero [`ProcessingConfig::maximum_wal_size`]: a checkpoint
 /// waits on running searches, so a cap that fires every round stalls the
-/// writer. Zero still means "never force one".
+/// writer.
 pub const MINIMUM_WAL_SIZE: u64 = 1024 * 1024 * 16;
 
 /// Fuzzy edit distances above this are allowed but warned about: matches
@@ -208,7 +210,7 @@ pub struct DuplicatesConfig {
     /// [`crate::search::DuplicateGroup::identity`]). Keyed by content rather
     /// than by path so a hidden group stays hidden when its files are renamed
     /// or moved, and comes back when their contents change. Anything else,
-    /// such as the head hash alone that earlier versions saved, is dropped
+    /// such as the longer head hash that earlier versions saved, is dropped
     /// when the config loads.
     ///
     /// Both cover `processing.hash_length` bytes, so changing that setting
@@ -334,7 +336,7 @@ pub struct UiConfig {
     /// say. It cannot fire while QuickSearch is not running: that is what a
     /// desktop binding to `quicksearch --toggle` is for.
     pub search_hotkey: String,
-    /// `dark` or `light`. An unrecognised value falls back to dark, where a
+    /// `dark` or `light`. An unrecognized value falls back to dark, where a
     /// typed-out enum would fail to deserialize and take the whole config
     /// file down with it.
     pub color_scheme: String,
@@ -369,7 +371,7 @@ impl Default for UiConfig {
     }
 }
 
-/// Build artefacts, plus the Windows entries that are actively harmful to
+/// Build artifacts, plus the Windows entries that are actively harmful to
 /// index. No `C:\Windows` pattern: it would also catch a user folder named
 /// `Windows`; `config_example.toml` documents it for drive-root users.
 fn default_ignore_patterns() -> Vec<String> {
@@ -389,9 +391,10 @@ fn default_ignore_patterns() -> Vec<String> {
 }
 
 /// Whether `id` is shaped like [`crate::search::DuplicateGroup::identity`]:
-/// two SHA-256 digests, head then tail, as 128 lowercase hex digits.
+/// the head hash, then the 32-byte tail digest, in lowercase hex.
 fn is_group_identity(id: &str) -> bool {
-    id.len() == 128 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    id.len() == 2 * (size_of::<crate::file_handling::FileHash>() + 32)
+        && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The home directory, else `.`. A home whose name is not valid Unicode
@@ -561,9 +564,9 @@ impl Config {
             let mut cfg: Config = toml::from_str(&content)
                 .map_err(|e| format!("Failed to parse config file {}: {}", path.display(), e))?;
             cfg.source = Some(path.to_path_buf());
-            // Must run before `config_check` compares `hash_length` against
-            // what the index was built with, or a clamp applied later would
-            // read as a changed setting and force a rebuild.
+            // Here, before `hash_length` is compared with the one the index
+            // was built under (`db::rebuild_changes`): a clamp applied later
+            // would read as a changed setting and force a rebuild.
             for warning in cfg.clamp_out_of_range() {
                 crate::log_warn!("config: {}", warning);
             }
@@ -650,7 +653,7 @@ impl Config {
             1024 * 1024,
         );
 
-        // Zero is meaningful (one batch per turn) and stays legal.
+        // Zero is meaningful (the shortest turn) and stays legal.
         clamp_field(
             w,
             "[processing] writer_turn_slice_ms",

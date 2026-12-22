@@ -6,10 +6,10 @@ use std::time::{Duration, Instant, SystemTime};
 use quicksearch_core::config::Config;
 use quicksearch_core::file_handling::{count_extract_scope, mark_oversize_pending_na, RootRange};
 use quicksearch_core::indexing::{IndexingService, IndexingStatus, RootPhase};
-use quicksearch_core::testutil::Scratch;
+use quicksearch_core::testutil::{set_mtime, Scratch};
 
 mod common;
-use common::{clear_marker, touch};
+use common::{clear_marker, completed, count, fts_count, touch};
 
 fn index_roots_once(roots: &[&Path], db: &Path, config: &Config) {
     common::IndexOnce {
@@ -20,7 +20,6 @@ fn index_roots_once(roots: &[&Path], db: &Path, config: &Config) {
             .collect(),
         config,
         fresh_marker: true,
-        encrypted: false,
     }
     .run()
 }
@@ -37,39 +36,16 @@ fn start(root: &Path, db: &Path, config: &Config) -> IndexingService {
             vec![root.to_string_lossy().into_owned()],
             db.to_string_lossy().into_owned(),
             config.clone(),
+            false,
         )
         .unwrap();
     service
 }
 
-/// Poll `service` until `Idle`, calling `each_poll` first every time. `Idle`
-/// is the end of the post-run maintenance pass and a resting state, so waiting
-/// for it cannot miss it however fast the pass was.
+/// Wait for `service` to finish, calling `each_poll` first at every look.
 fn run_to_idle(service: &IndexingService, mut each_poll: impl FnMut()) {
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        each_poll();
-        match service.get_status() {
-            IndexingStatus::Idle => return,
-            IndexingStatus::Error(e) => panic!("indexing failed: {}", e),
-            _ => {}
-        }
-        assert!(Instant::now() < deadline, "the run never reached Idle");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-/// The single integer `sql` returns.
-fn count(db: &Path, sql: &str) -> i64 {
-    rusqlite::Connection::open(db)
-        .unwrap()
-        .query_row(sql, [], |r| r.get(0))
-        .unwrap()
-}
-
-/// FTS rows matching `word`.
-fn hits(db: &Path, word: &str) -> i64 {
-    quicksearch_core::testutil::fts_count(&rusqlite::Connection::open(db).unwrap(), word)
+    let every = Duration::from_millis(1);
+    common::run_to_idle(service, Duration::from_secs(180), every, |_| each_poll());
 }
 
 /// Bytes in `db`'s write-ahead log; 0 when there is none.
@@ -104,16 +80,6 @@ fn names(db: &Path) -> Vec<String> {
                 .into_owned()
         })
         .collect()
-}
-
-/// Whether `db` holds the `last_full_index` marker, which only a run that
-/// finished writes.
-fn stamped(db: &Path) -> bool {
-    let conn = rusqlite::Connection::open(db).unwrap();
-    matches!(
-        quicksearch_core::db::repo::get_last_full_index(&conn),
-        Ok(Some(_))
-    )
 }
 
 #[test]
@@ -176,7 +142,7 @@ fn a_modified_file_is_updated_in_place() {
 
     touch(&target, b"second body, clearly different");
     let later = SystemTime::now() + Duration::from_secs(5);
-    filetime_set(&target, later);
+    set_mtime(&target, later).unwrap();
 
     index_once(&root, &db, &config);
     let after = rows(&db);
@@ -188,14 +154,50 @@ fn a_modified_file_is_updated_in_place() {
         Some("second body, clearly different"),
         "the stored body is the new one"
     );
-    assert_eq!(hits(&db, "clearly"), 1, "the new body is searchable");
-    assert_eq!(hits(&db, "first"), 0, "the old body's tokens are gone");
+    assert_eq!(fts_count(&db, "clearly"), 1, "the new body is searchable");
+    assert_eq!(fts_count(&db, "first"), 0, "the old body's tokens are gone");
+    // An update batch holds FTS5's delete-merging off; left at 0 it would
+    // outlive the run, and no tombstone would be reclaimed again.
+    let deletemerge = "SELECT v FROM searchabletext_config WHERE k = 'deletemerge'";
+    assert_eq!(count(&db, deletemerge), 10, "the threshold is back");
 }
 
-fn filetime_set(path: &Path, when: SystemTime) {
-    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    f.set_modified(when).unwrap();
-    f.sync_all().unwrap();
+/// More changed files than one batch, met in no useful order: every row must
+/// carry its own new text, whatever order the batch was written in.
+#[test]
+fn a_changed_tree_keeps_each_files_own_text() {
+    const FILES: usize = 1_100;
+    let root = Scratch::dir("modify-many");
+    let (_db_dir, db) = Scratch::db("modify-many-db");
+    let config = Config::default();
+    let path = |i: usize| root.join(format!("d{}/f{i:04}.txt", i % 7));
+    for i in 0..FILES {
+        std::fs::create_dir_all(path(i).parent().unwrap()).unwrap();
+        touch(&path(i), format!("before{i:04}x").as_bytes());
+    }
+    index_once(&root, &db, &config);
+
+    let later = SystemTime::now() + Duration::from_secs(5);
+    for i in (0..FILES).filter(|i| i % 3 != 0) {
+        touch(&path(i), format!("after{i:04}x changed").as_bytes());
+        set_mtime(&path(i), later).unwrap();
+    }
+    index_once(&root, &db, &config);
+    assert_eq!(rows(&db).len(), FILES);
+    for i in (0..FILES).step_by(37) {
+        let (now, gone) = if i % 3 == 0 {
+            (format!("before{i:04}x"), format!("after{i:04}x"))
+        } else {
+            (format!("after{i:04}x"), format!("before{i:04}x"))
+        };
+        assert_eq!(
+            (fts_count(&db, &now), fts_count(&db, &gone)),
+            (1, 0),
+            "file {i}"
+        );
+        let stored = stored_text(&db, &format!("f{i:04}.txt")).unwrap();
+        assert!(stored.starts_with(&now), "file {i} holds {stored:?}");
+    }
 }
 
 #[test]
@@ -242,7 +244,7 @@ fn stopping_mid_run_deletes_nothing() {
     service.request_stop();
     run_to_idle(&service, || {});
     assert!(
-        !stamped(&db),
+        !completed(&db),
         "the stopped run stamped itself complete: the stop landed after the walk"
     );
 
@@ -285,7 +287,7 @@ fn a_stamped_run_has_finished_its_stale_cleanup() {
         .chain([None])
     {
         clear_marker(&db);
-        assert!(!stamped(&db), "stamp cleared before the run");
+        assert!(!completed(&db), "stamp cleared before the run");
 
         // To `Idle` either way: the next rung's run must not start beside
         // this one's tail or optimize pass.
@@ -296,7 +298,7 @@ fn a_stamped_run_has_finished_its_stale_cleanup() {
         }
         run_to_idle(&service, || {});
 
-        if stamped(&db) {
+        if completed(&db) {
             assert_eq!(
                 rows(&db).len(),
                 0,
@@ -336,6 +338,7 @@ fn starting_a_run_claims_the_status_before_it_returns() {
             vec![root.to_string_lossy().into_owned()],
             db.to_string_lossy().into_owned(),
             config.clone(),
+            false,
         )
         .unwrap_err();
     assert!(err.contains("already running"), "got: {}", err);
@@ -396,7 +399,7 @@ fn two_roots_walk_extract_and_clean_independently() {
     );
     for word in ["xylophone", "quagmire"] {
         assert!(
-            hits(&db, word) > 0,
+            fts_count(&db, word) > 0,
             "content from both roots must be indexed ({})",
             word
         );
@@ -578,7 +581,7 @@ fn a_root_with_nothing_mounted_keeps_its_entries() {
 // ---------------------------------------------------------------------------
 // Inline extraction: the walk finishes files whose head is the whole file.
 // `hash_length` decides how much the walk reads, so 0 leaves nothing to
-// inline and serves as the control the optimised path must match.
+// inline and serves as the control the optimized path must match.
 // ---------------------------------------------------------------------------
 
 type ContentRow = (String, i64, Option<String>, Option<i64>);
@@ -650,10 +653,10 @@ fn inline_extraction_produces_an_identical_index_to_the_two_pass_path() {
     let db_control = db_dir.join("control.sqlite");
     index_once(&root, &db_control, &control);
 
-    // Optimised: the default head covers every small file in the tree.
-    let optimised = Config::default();
-    let db_opt = db_dir.join("optimised.sqlite");
-    index_once(&root, &db_opt, &optimised);
+    // Optimized: the default head covers every small file in the tree.
+    let optimized = Config::default();
+    let db_opt = db_dir.join("optimized.sqlite");
+    index_once(&root, &db_opt, &optimized);
 
     assert_eq!(
         content_rows(&db_control),
@@ -748,46 +751,49 @@ fn an_unreadable_legacy_office_file_fails_with_a_reason() {
     assert!(msg.contains("compound file"), "says what went wrong: {msg}");
 }
 
-/// The fix keeps size and mtime identical, so the walk sees an unchanged file
-/// and only the run-start retry of failed files can rescue it.
+/// `flaky.txt` is repaired with its size and mtime kept, so the walk sees an
+/// unchanged file and only the once-a-day retry of failed files can rescue
+/// it. `changed.txt` fails too, and its new stamp alone brings it back, with
+/// no wait.
 #[test]
-fn a_failed_file_is_retried_on_the_next_run() {
+fn a_failed_file_is_retried_after_a_day_or_once_it_changes() {
     let root = Scratch::dir("retry-failed");
     let (_db_dir, db) = Scratch::db("retry-failed-db");
 
-    let flaky = root.join("flaky.txt");
+    let (flaky, changed) = (root.join("flaky.txt"), root.join("changed.txt"));
     // The NUL keeps this undecodable (see the inline-badutf8 test).
-    touch(&flaky, &[0x68, 0x00, 0x69, 0xff]);
+    let undecodable = [0x68, 0x00, 0x69, 0xff];
+    touch(&flaky, &undecodable);
+    touch(&changed, &undecodable);
     index_once(&root, &db, &Config::default());
+    let recorded = |name: &str| failure(&db, name).1.is_some();
+    assert!(recorded("flaky.txt") && recorded("changed.txt"));
 
-    let probe = |db: &Path| -> (i64, i64) {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        conn.query_row(
-            "SELECT f.content_state,
-                    (SELECT COUNT(*) FROM failed_files) FROM files f \
-              WHERE f.name = 'flaky.txt'",
-            [],
-            |r| Ok((r.get(0).unwrap(), r.get(1).unwrap())),
-        )
-        .unwrap()
+    // As if every failure on record were a day old.
+    let backdate = || {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE failed_files SET ts = ts - 24 * 60 * 60", [])
+            .unwrap()
     };
-    assert_eq!(probe(&db), (2, 1), "the first run records the failure");
+    let reindex = || index_once(&root, &db, &Config::default());
+
+    // A retry that fails starts the day again.
+    assert_eq!(backdate(), 2);
+    reindex();
+    assert!(recorded("flaky.txt") && recorded("changed.txt"));
 
     let mtime = std::fs::metadata(&flaky).unwrap().modified().unwrap();
     touch(&flaky, b"hiya");
-    std::fs::File::options()
-        .write(true)
-        .open(&flaky)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(mtime))
-        .unwrap();
+    set_mtime(&flaky, mtime).unwrap();
+    touch(&changed, b"another length");
+    reindex();
+    assert_eq!(failure(&db, "changed.txt"), (1, None), "its stamp moved");
+    assert_eq!(failure(&db, "flaky.txt").0, 2, "failed within the day");
 
-    index_once(&root, &db, &Config::default());
-    assert_eq!(
-        probe(&db),
-        (1, 0),
-        "the retry re-extracted the fixed file and cleared the record"
-    );
+    assert_eq!(backdate(), 1);
+    reindex();
+    assert_eq!(failure(&db, "flaky.txt"), (1, None), "the day is over");
     assert_eq!(stored_text(&db, "flaky.txt").as_deref(), Some("hiya"));
 }
 
@@ -1033,7 +1039,7 @@ fn either_index_layout_stores_and_finds_the_same_files() {
             2,
             "every body is stored (compact = {compact})"
         );
-        assert_eq!(hits(&db, "xylophone"), 1, "compact = {compact}");
+        assert_eq!(fts_count(&db, "xylophone"), 1, "compact = {compact}");
         let detail_none = count(
             &db,
             "SELECT COUNT(*) FROM sqlite_master \
@@ -1049,28 +1055,19 @@ fn either_index_layout_stores_and_finds_the_same_files() {
 //
 // A stall is counted in work, not milliseconds: while the heavy root's
 // content pass runs, how many files the light root's walk was drained of,
-// against how many heavy rows landed. The same writer loop advances both
-// counters (`service_walking` / `service_extracting` in
-// `indexing/pipeline.rs`), each root's turn bounded by one slice, so their
-// ratio is the interleaving, and a slow host freezes both together.
+// against how many heavy rows landed. One writer loop advances both counters
+// (`indexing/pipeline.rs`), so a slow host freezes both together.
 //
-// `writer_turn_slice_ms = 0` makes the verdict arithmetic rather than a
-// measurement of the host: with no time in a turn, a writer round is one
-// bounded piece of work per root (`service_walking` runs one `batch_size`
-// batch, `store_extracted` consumes one row). The round is the unit, the
-// interleave floor is `BATCH : 1` on any host, and load can only raise it.
-// The ratio is also uniform across the pass, so the observed window may be a
-// partial sample of it.
+// `writer_turn_slice_ms = 0` makes the verdict arithmetic, not a measurement
+// of the host: with no time in a turn, a writer round is one `batch_size`
+// batch of the walk and one extracted row, so the floor is `BATCH : 1` on any
+// host and in any part of the pass, and load can only raise it.
 //
-// The bound: a serialised writer, which reads the heavy batch itself and
-// drains nobody meanwhile, manages one batch of each per round, so it obeys
-// `light < heavy + BATCH`. Each test demands
-// `light_drained ≥ MIN_INTERLEAVE × (heavy_stored + BATCH)`: three times a
-// bound the serialised design cannot reach, against a floor of 16:1.
-//
-// `MIN_ROWS_SAMPLED`: a window of `n` rows drains `BATCH × n` light files at
-// the floor and must beat `MIN_INTERLEAVE × (n + BATCH)`, so under four rows
-// the constant `+ BATCH` term decides the comparison instead of the design.
+// A writer that read the heavy batch itself, draining nobody meanwhile, would
+// manage one batch of each per round: `light < heavy + BATCH`. Each test
+// demands `light_drained ≥ MIN_INTERLEAVE × (heavy_stored + BATCH)`, three
+// times that. Under `MIN_ROWS_SAMPLED` rows the constant `+ BATCH` term would
+// decide the comparison instead of the design.
 // ---------------------------------------------------------------------------
 
 /// What one watch of a heavy/light overlap saw; see [`observe_overlap`].
@@ -1250,7 +1247,7 @@ fn watch_heavy_beside_light(
 
     let service = IndexingService::new();
     service
-        .start_indexing(roots, db.to_string_lossy().into_owned(), config)
+        .start_indexing(roots, db.to_string_lossy().into_owned(), config, false)
         .unwrap();
     let seen = observe_overlap(&service, &heavy_tag, &light_tag);
     drop(service);
@@ -1319,7 +1316,7 @@ fn a_heavy_root_does_not_stall_a_light_one() {
         "light files drained while the heavy root extracted: {} against {} heavy \
          rows (batch {}) landing over {} rounds, worst watcher gap {:?} — \
          {}x the {}x required; the \
-         serialised design cannot exceed 1x",
+         serialized design cannot exceed 1x",
         seen.light_drained,
         seen.heavy_stored,
         BATCH,
@@ -1341,14 +1338,14 @@ fn a_heavy_root_does_not_stall_a_light_one() {
 }
 
 /// [`a_heavy_root_does_not_stall_a_light_one`] for the cost that test keeps
-/// small: the writer's own tokenising. Each heavy row carries the default
+/// small: the writer's own tokenizing. Each heavy row carries the default
 /// 256 KiB of text, and its FTS5 trigram insert runs on the writer thread
 /// inside the transaction, so only the turn's slice bounds it. An extraction
 /// turn that writes everything it finds brings the ratio below one.
 #[test]
 fn a_heavy_root_does_not_stall_a_light_one_at_the_writer() {
     // Over the walk's inline threshold, with the full 256 KiB of stored text,
-    // so the tokenising is what is measured.
+    // so the tokenizing is what is measured.
     const HEAVY_FILES: usize = 32;
     let body = "sphinx of black quartz judge my vow ".repeat(9_000);
 
@@ -1364,7 +1361,7 @@ fn a_heavy_root_does_not_stall_a_light_one_at_the_writer() {
     );
 
     eprintln!(
-        "light files drained while the heavy root tokenised: {} against {} heavy \
+        "light files drained while the heavy root tokenized: {} against {} heavy \
          rows (batch {}) landing over {} rounds, worst watcher gap {:?} — \
          {}x the {}x required",
         seen.light_drained,
@@ -1403,9 +1400,9 @@ fn seed_text_tree(tag: &str) -> Scratch {
 /// keeps a reader per root querying continuously (the prompting case: a
 /// 12.5 GiB index carrying a 21.6 GiB log).
 ///
-/// The assertion is about the peak while running: `stop_indexing` and the
-/// post-run maintenance both truncate the log on the way out, so a reading
-/// taken afterwards proves nothing.
+/// The assertion is about the peak while running: the run's tail and the
+/// maintenance after it both truncate the log, so a reading taken afterwards
+/// proves nothing.
 #[test]
 fn the_wal_stays_bounded_during_a_run() {
     let root = seed_text_tree("wal-bound");
@@ -1460,17 +1457,13 @@ fn the_wal_stays_bounded_during_a_run() {
 /// A stopped run still runs the optimize pass: a run cut short is when the log
 /// is largest, and nothing else lands it.
 ///
-/// Asserted through `repo::optimize_count`, a latch, because the transient
-/// `Optimizing` status is gone too fast to poll for.
+/// Asserted through `sqlite_stat1`, which nothing but `PRAGMA optimize`
+/// writes here, because the transient `Optimizing` status is gone too fast to
+/// poll for.
 #[test]
 fn a_stopped_run_is_still_optimized() {
     let root = seed_text_tree("stop-optimize");
-    let (db_dir, db) = Scratch::db("stop-optimize-db");
-    let dir_key = db_dir.to_string_lossy().into_owned();
-
-    // Per-directory, so a sibling test optimizing its own scratch index on
-    // another thread cannot satisfy this.
-    let before = quicksearch_core::db::repo::optimize_count(&dir_key);
+    let (_db_dir, db) = Scratch::db("stop-optimize-db");
 
     let service = start(&root, &db, &Config::default());
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -1486,10 +1479,18 @@ fn a_stopped_run_is_still_optimized() {
     service.request_stop();
     run_to_idle(&service, || {});
 
-    assert!(!stamped(&db), "the run finished before the stop landed");
-    assert_eq!(
-        quicksearch_core::db::repo::optimize_count(&dir_key),
-        before + 1,
+    assert!(!completed(&db), "the run finished before the stop landed");
+    // The table does not exist until statistics are first written.
+    let analyzed: i64 = quicksearch_core::db::open_existing(&db.to_string_lossy(), false)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'files'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    assert!(
+        analyzed > 0,
         "a stopped run must still run PRAGMA optimize against its index"
     );
     assert_eq!(
@@ -1590,7 +1591,7 @@ fn reindex_sampling_the_log(root: &Path, db: &Path, config: &Config) -> u64 {
 /// because the value is gone before a test could sample it; this fails without
 /// the tail checkpoints. The peak guards the reported symptom, but a fixture
 /// this size cannot build a tail large enough to breach the ceiling on its own,
-/// so it pins the current behaviour rather than reproducing the bug.
+/// so it pins the current behavior rather than reproducing the bug.
 #[test]
 fn the_wal_stays_bounded_through_the_tail_of_a_warm_reindex() {
     let root = seed_text_tree("wal-tail");
@@ -1757,7 +1758,7 @@ fn a_media_heavy_presentation_is_indexed_under_the_default_cap() {
     );
 
     assert_eq!(
-        hits(&db, "chalcedony"),
+        fts_count(&db, "chalcedony"),
         1,
         "a word inside the deck is not searchable"
     );
@@ -1769,8 +1770,6 @@ fn a_media_heavy_presentation_is_indexed_under_the_default_cap() {
 /// the deck stays findable by name only, with no failure to explain it.
 #[test]
 fn raising_the_size_cap_reaches_files_already_written_off() {
-    use std::sync::atomic::AtomicBool;
-
     let root = Scratch::dir("cap-raise");
     let (_db_dir, db) = Scratch::db("cap-raise-db");
     media_heavy_deck(&root.join("quarterly.pptx"), 5 * 1024 * 1024);
@@ -1798,20 +1797,8 @@ fn raising_the_size_cap_reaches_files_already_written_off() {
     );
 
     let mut conn = rusqlite::Connection::open(&db).unwrap();
-    let registry = quicksearch_core::extract::Registry::default_set();
     let mut cursor = quicksearch_core::scope::WorkCursor::new(work, &raised).unwrap();
-    let cancel = AtomicBool::new(false);
-    while !cursor.done() {
-        quicksearch_core::scope::advance(
-            &mut conn,
-            &raised,
-            &registry,
-            &mut cursor,
-            Instant::now(),
-            &cancel,
-        )
-        .unwrap();
-    }
+    common::drive(&mut conn, &raised, &mut cursor, Duration::ZERO);
     drop(conn);
 
     index_once(&root, &db, &raised);

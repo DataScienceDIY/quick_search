@@ -152,24 +152,16 @@ const PDFDocEncoding: &'static [u16] = &[
 
 fn pdf_to_utf8(s: &[u8]) -> String {
     if s.len() > 2 && s[0] == 0xfe && s[1] == 0xff {
-        return UTF_16BE.decode_without_bom_handling_and_without_replacement(&s[2..]).unwrap().to_string()
+        UTF_16BE.decode_without_bom_handling_and_without_replacement(&s[2..]).unwrap().to_string()
     } else {
-        let r : Vec<u8> = s.iter().map(|x| *x).flat_map(|x| {
-               let k = PDFDocEncoding[x as usize];
-               vec![(k>>8) as u8, k as u8].into_iter()}).collect();
-        return UTF_16BE.decode_without_bom_handling_and_without_replacement(&r).unwrap().to_string()
+        s.iter().map(|&code| table_char(&PDFDocEncoding, code)).collect()
     }
 }
 
-fn to_utf8(encoding: &[u16], s: &[u8]) -> String {
-    if s.len() > 2 && s[0] == 0xfe && s[1] == 0xff {
-        return UTF_16BE.decode_without_bom_handling_and_without_replacement(&s[2..]).unwrap().to_string()
-    } else {
-        let r : Vec<u8> = s.iter().map(|x| *x).flat_map(|x| {
-            let k = encoding[x as usize];
-            vec![(k>>8) as u8, k as u8].into_iter()}).collect();
-        return UTF_16BE.decode_without_bom_handling_and_without_replacement(&r).unwrap().to_string()
-    }
+/// The character `encoding` gives `code`. Panics on the surrogates a few
+/// glyph names map to.
+fn table_char(encoding: &[u16], code: u8) -> char {
+    char::from_u32(encoding[code as usize].into()).unwrap()
 }
 
 
@@ -431,12 +423,6 @@ impl<'a> PdfSimpleFont<'a> {
                 _ => { dlog!("unexpected") }
             }
 
-            let charset = maybe_get_obj(doc, descriptor, b"CharSet");
-            let _charset = match charset {
-                Some(&Object::String(ref s, _)) => { Some(pdf_to_utf8(&s)) }
-                _ => { None }
-            };
-            //dlog!("charset {:?}", charset);
         }
 
         // LOCAL PATCH (QuickSearch): layered, not merged; see UnicodeMap.
@@ -776,7 +762,9 @@ impl<'a> Iterator for PdfFontIter<'a> {
 trait PdfFont : Debug {
     fn get_width(&self, id: CharCode) -> f64;
     fn next_char(&self, iter: &mut Iter<u8>) -> Option<(CharCode, u8)>;
-    fn decode_char(&self, char: CharCode) -> String;
+    /// LOCAL PATCH (QuickSearch): append `char`'s text to `out`. Upstream
+    /// returned a String of its own for every glyph.
+    fn decode_char(&self, char: CharCode, out: &mut String);
 
         /*fn char_codes<'a>(&'a self, chars: &'a [u8]) -> PdfFontIter {
             let p = self;
@@ -789,11 +777,20 @@ impl<'a> dyn PdfFont + 'a {
     fn char_codes(&'a self, chars: &'a [u8]) -> PdfFontIter {
         PdfFontIter{i: chars.iter(), font: self}
     }
-    fn decode(&self, chars: &[u8]) -> String {
-        let strings = self.char_codes(chars).map(|x| self.decode_char(x.0)).collect::<Vec<_>>();
-        strings.join("")
-    }
+}
 
+/// LOCAL PATCH (QuickSearch): [`PdfFont::decode_char`] for the simple and the
+/// Type3 fonts, which upstream spelled out twice. `mapped` is what the font's
+/// unicode map holds for `char`, if the font has one.
+fn decode_simple(mapped: Option<Option<&String>>, encoding: Option<&[u16]>, char: CharCode, out: &mut String) {
+    let encoding = match mapped {
+        Some(Some(s)) => return out.push_str(s),
+        // some pdf's like http://arxiv.org/pdf/2312.00064v1 are missing entries in their unicode map but do have
+        // entries in the encoding.
+        Some(None) => encoding.expect("missing unicode map and encoding"),
+        None => encoding.unwrap_or(&PDFDocEncoding),
+    };
+    out.push(table_char(encoding, char as u8));
 }
 
 
@@ -811,28 +808,9 @@ impl<'a> PdfFont for PdfSimpleFont<'a> {
     fn next_char(&self, iter: &mut Iter<u8>) -> Option<(CharCode, u8)> {
         iter.next().map(|x| (*x as CharCode, 1))
     }
-    fn decode_char(&self, char: CharCode) -> String {
-        let slice = [char as u8];
-        if let Some(ref unicode_map) = self.unicode_map {
-            let s = unicode_map.get(&char);
-            let s = match s {
-                None => {
-                    debug!("missing char {:?} in unicode map {:?} for {:?}", char, unicode_map, self.font);
-                    // some pdf's like http://arxiv.org/pdf/2312.00064v1 are missing entries in their unicode map but do have
-                    // entries in the encoding.
-                    let encoding = self.encoding.as_ref().map(|x| &x[..]).expect("missing unicode map and encoding");
-                    let s = to_utf8(encoding, &slice);
-                    debug!("falling back to encoding {} -> {:?}", char, s);
-                    s
-                }
-                Some(s) => { s.clone() }
-            };
-            return s
-        }
-        let encoding = self.encoding.as_ref().map(|x| &x[..]).unwrap_or(&PDFDocEncoding);
-        //dlog!("char_code {:?} {:?}", char, self.encoding);
-        let s = to_utf8(encoding, &slice);
-        s
+    fn decode_char(&self, char: CharCode, out: &mut String) {
+        let mapped = self.unicode_map.as_ref().map(|map| map.get(&char));
+        decode_simple(mapped, self.encoding.as_deref(), char, out);
     }
 }
 
@@ -861,28 +839,9 @@ impl<'a> PdfFont for PdfType3Font<'a> {
     fn next_char(&self, iter: &mut Iter<u8>) -> Option<(CharCode, u8)> {
         iter.next().map(|x| (*x as CharCode, 1))
     }
-    fn decode_char(&self, char: CharCode) -> String {
-        let slice = [char as u8];
-        if let Some(ref unicode_map) = self.unicode_map {
-            let s = unicode_map.get(&char);
-            let s = match s {
-                None => {
-                    debug!("missing char {:?} in unicode map {:?} for {:?}", char, unicode_map, self.font);
-                    // some pdf's like http://arxiv.org/pdf/2312.00577v1 are missing entries in their unicode map but do have
-                    // entries in the encoding.
-                    let encoding = self.encoding.as_ref().map(|x| &x[..]).expect("missing unicode map and encoding");
-                    let s = to_utf8(encoding, &slice);
-                    debug!("falling back to encoding {} -> {:?}", char, s);
-                    s
-                }
-                Some(s) => { s.clone() }
-            };
-            return s
-        }
-        let encoding = self.encoding.as_ref().map(|x| &x[..]).unwrap_or(&PDFDocEncoding);
-        //dlog!("char_code {:?} {:?}", char, self.encoding);
-        let s = to_utf8(encoding, &slice);
-        s
+    fn decode_char(&self, char: CharCode, out: &mut String) {
+        let mapped = self.unicode_map.as_ref().map(|map| map.get(&char));
+        decode_simple(mapped, self.encoding.as_deref(), char, out);
     }
 }
 
@@ -902,6 +861,8 @@ struct PdfCIDFont<'a> {
     encoding: Rc<ByteMapping>,
     to_unicode: Option<Rc<HashMap<u32, String>>>,
     widths: HashMap<CharCode, f64>, // should probably just use i32 here
+    /// LOCAL PATCH (QuickSearch): `/W`'s `first last width` entries.
+    width_ranges: RangeMap<f64>,
     default_width: Option<f64>, // only used for CID fonts and we should probably brake out the different font types
 }
 
@@ -913,8 +874,8 @@ struct ByteMapping {
     /// Scanned for every character shown, up to four times (once per code
     /// width), so at most [`MAX_CODESPACE_RANGES`].
     codespace: Vec<CodeRange>,
-    /// Sorted by `src_code_lo`, so a code's range is found by binary search.
-    cid: Vec<CIDRange>,
+    /// Each code range's first CID.
+    cid: RangeMap<u32>,
 }
 
 struct CodeRange {
@@ -923,13 +884,47 @@ struct CodeRange {
     end: u32,
 }
 
-struct CIDRange {
-    src_code_lo: u32,
-    src_code_hi: u32,
-    dst_cid_lo: u32,
-    /// LOCAL PATCH (QuickSearch): the highest `src_code_hi` of this range and
-    /// of every range sorted before it (see PdfCIDFont::cid).
+/// LOCAL PATCH (QuickSearch): a value for each range of codes, found by binary
+/// search and kept as written: three numbers in a file can name 65,536 codes.
+/// Upstream scanned every range for every character.
+struct RangeMap<T>(Vec<ValueRange<T>>);
+
+struct ValueRange<T> {
+    first: u32,
+    last: u32,
+    /// The highest `last` of this range and of every range sorted before it.
     reach: u32,
+    value: T,
+}
+
+impl<T: Copy> RangeMap<T> {
+    fn new(ranges: Vec<(u32, u32, T)>) -> RangeMap<T> {
+        let range = |(first, last, value)| ValueRange { first, last, reach: last, value };
+        let mut ranges: Vec<_> = ranges.into_iter().map(range).collect();
+        ranges.sort_by_key(|range| range.first);
+        let mut reach = 0;
+        for range in &mut ranges {
+            reach = reach.max(range.last);
+            range.reach = reach;
+        }
+        RangeMap(ranges)
+    }
+
+    /// The first code and the value of the range holding `code`: the last to
+    /// start at or below it. When that one ends below the code, an earlier,
+    /// wider one may still hold it (`<0000> <FFFF>` around a nested
+    /// `<0020> <007E>`): the first whose `reach` gets there does, since
+    /// `reach` only grows.
+    fn get(&self, code: u32) -> Option<(u32, T)> {
+        let below = &self.0[..self.0.partition_point(|range| range.first <= code)];
+        let last = below.last()?;
+        let range = if code <= last.last {
+            last
+        } else {
+            below.get(below.partition_point(|range| range.reach < code))?
+        };
+        Some((range.first, range.value))
+    }
 }
 
 /// LOCAL PATCH (QuickSearch): the widest `beginbfrange` range read, in codes;
@@ -1057,35 +1052,29 @@ fn to_unicode_map(content: &[u8]) -> Option<HashMap<u32, String>> {
 /// A Type0 font's `/Encoding` CMap. One the tokenizer rejects maps no codes,
 /// so the font's strings decode to nothing.
 fn byte_mapping(content: &[u8]) -> ByteMapping {
-    let mut mapping = ByteMapping { codespace: Vec::new(), cid: Vec::new() };
+    let (mut codespace, mut cids) = (Vec::new(), Vec::new());
     for op in cmap_operations(content).unwrap_or_default() {
         match op.operator.as_str() {
             "endcodespacerange" => {
                 for entry in op.operands.chunks_exact(2) {
                     if let (Ok(start), Ok(end)) = (entry[0].as_str(), entry[1].as_str()) {
-                        mapping.codespace.push(CodeRange { width: start.len() as u32, start: cmap_code(start), end: cmap_code(end) });
+                        codespace.push(CodeRange { width: start.len() as u32, start: cmap_code(start), end: cmap_code(end) });
                     }
                 }
             }
             "endcidrange" => {
                 for entry in op.operands.chunks_exact(3) {
                     if let (Ok(lo), Ok(hi), Ok(cid)) = (entry[0].as_str(), entry[1].as_str(), entry[2].as_i64()) {
-                        mapping.cid.push(CIDRange { src_code_lo: cmap_code(lo), src_code_hi: cmap_code(hi), dst_cid_lo: cid as u32, reach: 0 });
+                        cids.push((cmap_code(lo), cmap_code(hi), cid as u32));
                     }
                 }
             }
             _ => {}
         }
     }
-    mapping.codespace.truncate(MAX_CODESPACE_RANGES);
-    mapping.cid.truncate(MAX_CMAP_ENTRIES);
-    mapping.cid.sort_by_key(|range| range.src_code_lo);
-    let mut reach = 0;
-    for range in &mut mapping.cid {
-        reach = reach.max(range.src_code_hi);
-        range.reach = reach;
-    }
-    mapping
+    codespace.truncate(MAX_CODESPACE_RANGES);
+    cids.truncate(MAX_CMAP_ENTRIES);
+    ByteMapping { codespace, cid: RangeMap::new(cids) }
 }
 
 /// LOCAL PATCH (QuickSearch): what fonts parse out of their sub-streams,
@@ -1148,7 +1137,7 @@ impl<'a> PdfCIDFont<'a> {
                 let name = pdf_to_utf8(name);
                 dlog!("encoding {:?}", name);
                 if name == "Identity-H" || name == "Identity-V" {
-                    Rc::new(ByteMapping { codespace: vec![CodeRange{width: 2, start: 0, end: 0xffff }], cid: vec![CIDRange{ src_code_lo: 0, src_code_hi: 0xffff, dst_cid_lo: 0, reach: 0xffff }]})
+                    Rc::new(ByteMapping { codespace: vec![CodeRange{width: 2, start: 0, end: 0xffff }], cid: RangeMap::new(vec![(0, 0xffff, 0)])})
                 } else {
                     panic!("unsupported encoding {}", name);
                 }
@@ -1174,31 +1163,27 @@ impl<'a> PdfCIDFont<'a> {
         let default_width = get::<Option<i64>>(doc, ciddict, b"DW").unwrap_or(1000);
         let w: Option<Vec<&Object>> = get(doc, ciddict, b"W");
         dlog!("widths {:?}", w);
+        // LOCAL PATCH (QuickSearch): `first [w1 w2 ...]` or `first last w`.
+        // Upstream read `first` for all three of the second form, over an
+        // empty range, so those CIDs fell back to `/DW` and the words after
+        // them ran together. An entry cut short or of the wrong type ends its
+        // list.
         let mut widths = HashMap::new();
-        let mut i = 0;
-        if let Some(w) = w {
-            while i < w.len() {
-                if let &Object::Array(ref wa) = w[i+1] {
-                    let cid = w[i].as_i64().expect("id should be num");
-                    let mut j = 0;
-                    dlog!("wa: {:?} -> {:?}", cid, wa);
-                    for w in wa {
-                        widths.insert((cid + j) as CharCode, as_num(w) );
-                        j += 1;
-                    }
-                    i += 2;
-                } else {
-                    let c_first = w[i].as_i64().expect("first should be num");
-                    let c_last = w[i].as_i64().expect("last should be num");
-                    let c_width = as_num(&w[i]);
-                    for id in c_first..c_last {
-                        widths.insert(id as CharCode, c_width);
-                    }
-                    i += 3;
+        let mut width_ranges = Vec::new();
+        let mut w = w.unwrap_or_default().into_iter();
+        while let (Some(Ok(first)), Some(next)) = (w.next().map(Object::as_i64), w.next()) {
+            if let Object::Array(list) = next {
+                for (cid, width) in (first..).zip(list.iter().map_while(number)) {
+                    widths.insert(cid as CharCode, width);
                 }
+            } else {
+                let (Ok(last), Some(width)) = (next.as_i64(), w.next().and_then(number)) else { break };
+                let cid = |n: i64| n.clamp(0, u32::MAX.into()) as u32;
+                width_ranges.push((cid(first), cid(last), width));
             }
         }
-        PdfCIDFont{doc, font, widths, to_unicode: unicode_map, encoding, default_width: Some(default_width as f64) }
+        let width_ranges = RangeMap::new(width_ranges);
+        PdfCIDFont{doc, font, widths, width_ranges, to_unicode: unicode_map, encoding, default_width: Some(default_width as f64) }
     }
 }
 
@@ -1206,22 +1191,10 @@ impl<'a> PdfCIDFont<'a> {
     /// LOCAL PATCH (QuickSearch): the CID `/Encoding` maps `code` to: its
     /// offset into its range from the range's first CID. Upstream added the
     /// code itself to that CID, which only an Identity CMap (every range from
-    /// code 0 to CID 0) gets right. The ranges are sorted (see byte_mapping),
-    /// so the one to try is the last starting at or below the code; upstream
-    /// scanned every range for every character. When that range ends below
-    /// the code, an earlier, wider one may still hold it (`<0000> <FFFF>`
-    /// around a nested `<0020> <007E>`): the first whose `reach` gets there
-    /// does, since `reach` only grows.
+    /// code 0 to CID 0) gets right.
     fn cid(&self, code: u32) -> Option<u32> {
-        let cid = &self.encoding.cid;
-        let below = &cid[..cid.partition_point(|range| range.src_code_lo <= code)];
-        let last = below.last()?;
-        let range = if code <= last.src_code_hi {
-            last
-        } else {
-            below.get(below.partition_point(|range| range.reach < code))?
-        };
-        (code - range.src_code_lo).checked_add(range.dst_cid_lo)
+        let (first, cid) = self.encoding.cid.get(code)?;
+        (code - first).checked_add(cid)
     }
 }
 
@@ -1229,10 +1202,13 @@ impl<'a> PdfFont for PdfCIDFont<'a> {
     /// LOCAL PATCH (QuickSearch): `id` is the character code (see
     /// next_char); `/W` is keyed by CID.
     fn get_width(&self, id: CharCode) -> f64 {
-        let width = self.cid(id).and_then(|cid| self.widths.get(&cid));
+        let width = self.cid(id).and_then(|cid| {
+            let range = || self.width_ranges.get(cid).map(|(_, width)| width);
+            self.widths.get(&cid).copied().or_else(range)
+        });
         if let Some(width) = width {
-            dlog!("GetWidth {} -> {}", id, *width);
-            return *width;
+            dlog!("GetWidth {} -> {}", id, width);
+            return width;
         } else {
             dlog!("missing width for {} falling back to default_width", id);
             return self.default_width.unwrap();
@@ -1269,13 +1245,11 @@ impl<'a> PdfFont for PdfCIDFont<'a> {
         self.cid(code.0)?;
         Some((code.0, code.1 as u8))
     }
-    fn decode_char(&self, char: CharCode) -> String {
-        let s = self.to_unicode.as_ref().and_then(|x| x.get(&char));
-        if let Some(s) = s {
-            s.clone()
+    fn decode_char(&self, char: CharCode, out: &mut String) {
+        if let Some(s) = self.to_unicode.as_ref().and_then(|x| x.get(&char)) {
+            out.push_str(s);
         } else {
             dlog!("Unknown character {:?} in {:?} {:?}", char, self.font, self.to_unicode);
-            "".to_string()
         }
     }
 }
@@ -1307,12 +1281,23 @@ impl<'a> fmt::Debug for PdfFontDescriptor<'a> {
     }
 }
 
-fn as_num(o: &Object) -> f64 {
+fn number(o: &Object) -> Option<f64> {
     match o {
-        &Object::Integer(i) => { i as f64 }
-        &Object::Real(f) => { f.into() }
-        _ => { panic!("not a number") }
+        &Object::Integer(i) => Some(i as f64),
+        &Object::Real(f) => Some(f.into()),
+        _ => None,
     }
+}
+
+fn as_num(o: &Object) -> f64 {
+    number(o).expect("not a number")
+}
+
+/// Move to the start of the next line, `ts.leading` below this one's (`T*`).
+fn next_line(ts: &mut TextState, tlm: &mut Transform) {
+    *tlm = tlm.pre_transform(&Transform2D::create_translation(0., -ts.leading));
+    ts.tm = *tlm;
+    dlog!("next line: matrix {:?}", ts.tm);
 }
 
 #[derive(Clone)]
@@ -1337,16 +1322,16 @@ fn get_contents(contents: &Stream) -> Vec<u8> {
     }
 }
 
-/// LOCAL PATCH (QuickSearch): colour, colour space and soft mask are gone,
-/// with everything that resolved them. Nothing read them, and resolving them
-/// panicked on legitimate documents (an Indexed colour space, a `gs` naming
-/// no ExtGState), which lost the whole document's text.
+/// LOCAL PATCH (QuickSearch): color, color space, soft mask, line width and
+/// the vector path are gone, with everything that resolved them and the HTML
+/// and SVG outputs that drew paths. Nothing here read them, and resolving them
+/// panicked on legitimate documents (an Indexed color space, a `gs` naming no
+/// ExtGState, a `v` right after `re`), which lost the whole document's text.
 #[derive(Clone)]
 struct GraphicsState<'a>
 {
     ctm: Transform,
     ts: TextState<'a>,
-    line_width: f64,
 }
 
 fn show_text(gs: &mut GraphicsState, s: &[u8],
@@ -1356,11 +1341,10 @@ fn show_text(gs: &mut GraphicsState, s: &[u8],
     let ts = &mut gs.ts;
     let font = ts.font.as_ref().unwrap();
     //let encoding = font.encoding.as_ref().map(|x| &x[..]).unwrap_or(&PDFDocEncoding);
-    dlog!("{:?}", font.decode(s));
-    dlog!("{:?}", font.decode(s).as_bytes());
     dlog!("{:?}", s);
     output.begin_word()?;
 
+    let mut text = String::new();
     for (c, length) in font.char_codes(s) {
         // 5.3.3 Text Space Details
         let tsm = Transform2D::row_major(ts.horizontal_scaling,
@@ -1387,7 +1371,9 @@ fn show_text(gs: &mut GraphicsState, s: &[u8],
         let is_space = c == 32 && length == 1;
         if is_space { spacing += ts.word_spacing }
 
-        output.output_character(&trm, w0, spacing, ts.font_size, &font.decode_char(c))?;
+        text.clear();
+        font.decode_char(c, &mut text);
+        output.output_character(&trm, w0, spacing, ts.font_size, &text)?;
         let tj = 0.;
         let ty = 0.;
         let tx = ts.horizontal_scaling * ((w0 - tj/1000.)* ts.font_size + spacing);
@@ -1408,35 +1394,6 @@ pub struct MediaBox {
     pub lly: f64,
     pub urx: f64,
     pub ury: f64
-}
-
-#[derive(Debug)]
-pub enum PathOp {
-    MoveTo(f64, f64),
-    LineTo(f64, f64),
-    // XXX: is it worth distinguishing the different kinds of curve ops?
-    CurveTo(f64, f64, f64, f64, f64, f64),
-    Rect(f64, f64, f64, f64),
-    Close,
-}
-
-#[derive(Debug)]
-pub struct Path {
-    pub ops: Vec<PathOp>
-}
-
-impl Path {
-    fn new() -> Path {
-        Path { ops: Vec::new() }
-    }
-    fn current_point(&self) -> (f64, f64) {
-        match self.ops.last().unwrap() {
-            &PathOp::MoveTo(x, y) => { (x, y) }
-            &PathOp::LineTo(x, y) => { (x, y) }
-            &PathOp::CurveTo(_, _, _, _, x, y) => { (x, y) }
-            _ => { panic!() }
-        }
-    }
 }
 
 /// LOCAL PATCH (QuickSearch): the saved graphics states one content stream
@@ -1532,17 +1489,14 @@ impl<'a> Processor<'a> {
                 rise: 0.,
                 tm: Transform2D::identity(),
             },
-            line_width: 1.,
             ctm: Transform2D::identity(),
         };
         //let mut ts = &mut gs.ts;
         let mut gs_stack = Vec::new();
         // LOCAL PATCH (QuickSearch): `q`s past MAX_GS_STACK not yet matched.
         let mut gs_overflow = 0usize;
-        let mut mc_stack = Vec::new();
         // XXX: replace tlm with a point for text start
         let mut tlm = Transform2D::identity();
-        let mut path = Path::new();
         let flip_ctm = Transform2D::row_major(1., 0., 0., -1., 0., media_box.ury - media_box.lly);
         dlog!("MediaBox {:?}", media_box);
         for operation in &content.operations {
@@ -1567,10 +1521,6 @@ impl<'a> Processor<'a> {
                                                    as_num(&operation.operands[5]));
                     gs.ctm = gs.ctm.pre_transform(&m);
                     dlog!("matrix {:?}", gs.ctm);
-                }
-                // LOCAL PATCH (QuickSearch): colour is not tracked; see GraphicsState.
-                "CS" | "cs" | "SC" | "SCN" | "sc" | "scn" | "G" | "g" | "RG" | "rg" | "K" | "k" => {
-                    dlog!("unhandled color operation {:?}", operation);
                 }
                 "TJ" => {
                     match operation.operands[0] {
@@ -1692,13 +1642,23 @@ impl<'a> Processor<'a> {
                 }
 
                 "T*" => {
-                    let tx = 0.0;
-                    let ty = -gs.ts.leading;
-
-                    tlm = tlm.pre_transform(&Transform2D::create_translation(tx, ty));
-                    gs.ts.tm = tlm;
-                    dlog!("T* matrix {:?}", gs.ts.tm);
+                    next_line(&mut gs.ts, &mut tlm);
                     output.end_line()?;
+                }
+                // LOCAL PATCH (QuickSearch): `'` is `T*` then `Tj`, and `"`
+                // sets the word and character spacing before that. Upstream
+                // had neither, so their text was lost without a word. An
+                // operand missing or of the wrong type is skipped.
+                "'" | "\"" => {
+                    if let ("\"", [word, character, _]) = (operation.operator.as_ref(), &operation.operands[..]) {
+                        gs.ts.word_spacing = number(word).unwrap_or(gs.ts.word_spacing);
+                        gs.ts.character_spacing = number(character).unwrap_or(gs.ts.character_spacing);
+                    }
+                    next_line(&mut gs.ts, &mut tlm);
+                    output.end_line()?;
+                    if let (Some(Object::String(s, _)), Some(_)) = (operation.operands.last(), &gs.ts.font) {
+                        show_text(&mut gs, s, &tlm, &flip_ctm, output)?;
+                    }
                 }
                 "q" => {
                     if gs_stack.len() < MAX_GS_STACK {
@@ -1715,68 +1675,6 @@ impl<'a> Processor<'a> {
                     } else {
                         warn!("No state to pop");
                     }
-                }
-                "i" => { dlog!("unhandled graphics state flattness operator {:?}", operation); }
-                "w" => { gs.line_width = as_num(&operation.operands[0]); }
-                "J" | "j" | "M" | "d" | "ri" | "gs" => { dlog!("unknown graphics state operator {:?}", operation); }
-                "m" => { path.ops.push(PathOp::MoveTo(as_num(&operation.operands[0]), as_num(&operation.operands[1]))) }
-                "l" => { path.ops.push(PathOp::LineTo(as_num(&operation.operands[0]), as_num(&operation.operands[1]))) }
-                "c" => {
-                    path.ops.push(PathOp::CurveTo(
-                        as_num(&operation.operands[0]),
-                        as_num(&operation.operands[1]),
-                        as_num(&operation.operands[2]),
-                        as_num(&operation.operands[3]),
-                        as_num(&operation.operands[4]),
-                        as_num(&operation.operands[5])))
-                }
-                "v" => {
-                    let (x, y) = path.current_point();
-                    path.ops.push(PathOp::CurveTo(
-                        x,
-                        y,
-                        as_num(&operation.operands[0]),
-                        as_num(&operation.operands[1]),
-                        as_num(&operation.operands[2]),
-                        as_num(&operation.operands[3])))
-                }
-                "y" => {
-                    path.ops.push(PathOp::CurveTo(
-                        as_num(&operation.operands[0]),
-                        as_num(&operation.operands[1]),
-                        as_num(&operation.operands[2]),
-                        as_num(&operation.operands[3]),
-                        as_num(&operation.operands[2]),
-                        as_num(&operation.operands[3])))
-                }
-                "h" => { path.ops.push(PathOp::Close) }
-                "re" => {
-                    path.ops.push(PathOp::Rect(as_num(&operation.operands[0]),
-                                               as_num(&operation.operands[1]),
-                                               as_num(&operation.operands[2]),
-                                               as_num(&operation.operands[3])))
-                }
-                "s" | "f*" | "B" | "B*" | "b" => {
-                    dlog!("unhandled path op {:?}", operation);
-                }
-                "S" => {
-                    output.stroke(&gs.ctm, &path)?;
-                    path.ops.clear();
-                }
-                "F" | "f" => {
-                    output.fill(&gs.ctm, &path)?;
-                    path.ops.clear();
-                }
-                "W" | "w*" => { dlog!("unhandled clipping operation {:?}", operation); }
-                "n" => {
-                    dlog!("discard {:?}", path);
-                    path.ops.clear();
-                }
-                "BMC" | "BDC" => {
-                    mc_stack.push(operation);
-                }
-                "EMC" => {
-                    mc_stack.pop();
                 }
                 "Do" => {
                     // `Do` process an entire subdocument, so we do a recursive call to `process_stream`
@@ -1809,7 +1707,9 @@ impl<'a> Processor<'a> {
                         r?;
                     }
                 }
-                _ => { dlog!("unknown operation {:?}", operation); }
+                // LOCAL PATCH (QuickSearch): color, line style, path, clipping
+                // and marked-content operators end here too; see GraphicsState.
+                _ => { dlog!("unhandled operation {:?}", operation); }
 
             }
         }
@@ -1819,215 +1719,14 @@ impl<'a> Processor<'a> {
 
 
 pub trait OutputDev {
-    fn begin_page(&mut self, page_num: u32, media_box: &MediaBox, art_box: Option<(f64, f64, f64, f64)>)-> Result<(), OutputError>;
+    fn begin_page(&mut self, page_num: u32, media_box: &MediaBox)-> Result<(), OutputError>;
     fn end_page(&mut self)-> Result<(), OutputError>;
     fn output_character(&mut self, trm: &Transform, width: f64, spacing: f64, font_size: f64, char: &str) -> Result<(), OutputError>;
     fn begin_word(&mut self)-> Result<(), OutputError>;
     fn end_word(&mut self)-> Result<(), OutputError>;
     fn end_line(&mut self)-> Result<(), OutputError>;
-    // LOCAL PATCH (QuickSearch): no colour arguments; see GraphicsState.
-    fn stroke(&mut self, _ctm: &Transform, _path: &Path)-> Result<(), OutputError> {Ok(())}
-    fn fill(&mut self, _ctm: &Transform, _path: &Path)-> Result<(), OutputError> {Ok(())}
 }
 
-
-pub struct HTMLOutput<'a>  {
-    file: &'a mut dyn std::io::Write,
-    flip_ctm: Transform,
-    last_ctm: Transform,
-    buf_ctm: Transform,
-    buf_font_size: f64,
-    buf: String
-}
-
-fn insert_nbsp(input: &str) -> String {
-    let mut result = String::new();
-    let mut word_end = false;
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == ' ' {
-            if !word_end || chars.peek().filter(|x| **x != ' ').is_none() {
-                result += "&nbsp;";
-            } else {
-                result += " ";
-            }
-            word_end = false;
-        } else {
-            word_end = true;
-            result.push(c);
-        }
-    }
-    result
-}
-
-impl<'a> HTMLOutput<'a> {
-    pub fn new(file: &mut dyn std::io::Write) -> HTMLOutput {
-        HTMLOutput {
-            file,
-            flip_ctm: Transform2D::identity(),
-            last_ctm: Transform2D::identity(),
-            buf_ctm: Transform2D::identity(),
-            buf: String::new(),
-            buf_font_size: 0.,
-        }
-    }
-    fn flush_string(&mut self) -> Result<(), OutputError>{
-        if self.buf.len() != 0 {
-
-            let position = self.buf_ctm.post_transform(&self.flip_ctm);
-            let transformed_font_size_vec = self.buf_ctm.transform_vector(vec2(self.buf_font_size, self.buf_font_size));
-            // get the length of one sized of the square with the same area with a rectangle of size (x, y)
-            let transformed_font_size = (transformed_font_size_vec.x * transformed_font_size_vec.y).sqrt();
-            let (x, y) = (position.m31, position.m32);
-            warn!("flush {} {:?}", self.buf, (x,y));
-
-            write!(self.file, "<div style='position: absolute; left: {}px; top: {}px; font-size: {}px'>{}</div>\n",
-                   x, y, transformed_font_size, insert_nbsp(&self.buf))?;
-        }
-        Ok(())
-    }
-}
-
-type ArtBox = (f64, f64, f64, f64);
-
-impl<'a> OutputDev for HTMLOutput<'a> {
-    fn begin_page(&mut self, page_num: u32, media_box: &MediaBox, _: Option<ArtBox>) -> Result<(), OutputError> {
-        write!(self.file, "<meta charset='utf-8' /> ")?;
-        write!(self.file, "<!-- page {} -->", page_num)?;
-        write!(self.file, "<div id='page{}' style='position: relative; height: {}px; width: {}px; border: 1px black solid'>", page_num, media_box.ury - media_box.lly, media_box.urx - media_box.llx)?;
-        self.flip_ctm = Transform::row_major(1., 0., 0., -1., 0., media_box.ury - media_box.lly);
-        Ok(())
-    }
-    fn end_page(&mut self) -> Result<(), OutputError> {
-        self.flush_string()?;
-        self.buf = String::new();
-        self.last_ctm = Transform::identity();
-        write!(self.file, "</div>")?;
-        Ok(())
-    }
-    fn output_character(&mut self, trm: &Transform, width: f64, spacing: f64, font_size: f64, char: &str) -> Result<(), OutputError>{
-        if trm.approx_eq(&self.last_ctm) {
-            let position = trm.post_transform(&self.flip_ctm);
-            let (x, y) = (position.m31, position.m32);
-
-            warn!("accum {} {:?}", char, (x,y));
-            self.buf += char;
-        } else {
-            warn!("flush {} {:?} {:?} {} {} {}", char, trm, self.last_ctm, width, font_size, spacing);
-            self.flush_string()?;
-            self.buf = char.to_owned();
-            self.buf_font_size = font_size;
-            self.buf_ctm = *trm;
-        }
-        let position = trm.post_transform(&self.flip_ctm);
-        let transformed_font_size_vec = trm.transform_vector(vec2(font_size, font_size));
-        // get the length of one sized of the square with the same area with a rectangle of size (x, y)
-        let transformed_font_size = (transformed_font_size_vec.x * transformed_font_size_vec.y).sqrt();
-        let (x, y) = (position.m31, position.m32);
-        write!(self.file, "<div style='position: absolute; color: red; left: {}px; top: {}px; font-size: {}px'>{}</div>",
-               x, y, transformed_font_size, char)?;
-        self.last_ctm = trm.pre_transform(&Transform2D::create_translation(width * font_size + spacing, 0.));
-
-        Ok(())
-    }
-    fn begin_word(&mut self) -> Result<(), OutputError> {Ok(())}
-    fn end_word(&mut self) -> Result<(), OutputError> {Ok(())}
-    fn end_line(&mut self) -> Result<(), OutputError> {Ok(())}
-}
-
-pub struct SVGOutput<'a>  {
-    file: &'a mut dyn std::io::Write
-}
-impl<'a> SVGOutput<'a> {
-    pub fn new(file: &mut dyn std::io::Write) -> SVGOutput {
-        SVGOutput{file}
-    }
-}
-
-impl<'a> OutputDev for SVGOutput<'a> {
-    fn begin_page(&mut self, _page_num: u32, media_box: &MediaBox, art_box: Option<(f64, f64, f64, f64)>) -> Result<(), OutputError> {
-        let ver = 1.1;
-        write!(self.file, "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n")?;
-        if ver == 1.1 {
-            write!(self.file, r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">"#)?;
-        } else {
-            write!(self.file, r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.0//EN" "http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd">"#)?;
-        }
-        if let Some(art_box) = art_box {
-            let width = art_box.2 - art_box.0;
-            let height = art_box.3 - art_box.1;
-            let y = media_box.ury - art_box.1 - height;
-            write!(self.file, "<svg width=\"{}\" height=\"{}\" xmlns=\"http://www.w3.org/2000/svg\" version=\"{}\" viewBox='{} {} {} {}'>", width, height, ver, art_box.0, y, width, height)?;
-        } else {
-            let width = media_box.urx - media_box.llx;
-            let height = media_box.ury - media_box.lly;
-            write!(self.file, "<svg width=\"{}\" height=\"{}\" xmlns=\"http://www.w3.org/2000/svg\" version=\"{}\" viewBox='{} {} {} {}'>", width, height, ver, media_box.llx, media_box.lly, width, height)?;
-        }
-        write!(self.file, "\n")?;
-        type Mat = Transform;
-
-        let ctm = Mat::create_scale(1., -1.).post_translate(vec2(0., media_box.ury));
-        write!(self.file, "<g transform='matrix({}, {}, {}, {}, {}, {})'>\n",
-               ctm.m11,
-               ctm.m12,
-               ctm.m21,
-               ctm.m22,
-               ctm.m31,
-               ctm.m32,
-        )?;
-        Ok(())
-    }
-    fn end_page(&mut self) -> Result<(), OutputError>{
-        write!(self.file, "</g>\n")?;
-        write!(self.file, "</svg>")?;
-        Ok(())
-    }
-    fn output_character(&mut self, _trm: &Transform, _width: f64, _spacing: f64, _font_size: f64, _char: &str) -> Result<(), OutputError>{
-        Ok(())
-    }
-    fn begin_word(&mut self) -> Result<(), OutputError> {Ok(())}
-    fn end_word(&mut self) -> Result<(), OutputError> {Ok(())}
-    fn end_line(&mut self) -> Result<(), OutputError> {Ok(())}
-    fn fill(&mut self, ctm: &Transform, path: &Path) -> Result<(), OutputError>{
-        write!(self.file, "<g transform='matrix({}, {}, {}, {}, {}, {})'>",
-               ctm.m11,
-               ctm.m12,
-               ctm.m21,
-               ctm.m22,
-               ctm.m31,
-               ctm.m32,
-        )?;
-
-        /*if path.ops.len() == 1 {
-            if let PathOp::Rect(x, y, width, height) = path.ops[0] {
-                write!(self.file, "<rect x={} y={} width={} height={} />\n", x, y, width, height);
-                write!(self.file, "</g>");
-                return;
-            }
-        }*/
-        let mut d = Vec::new();
-        for op in &path.ops {
-            match op {
-                &PathOp::MoveTo(x, y) => { d.push(format!("M{} {}", x, y))}
-                &PathOp::LineTo(x, y) => { d.push(format!("L{} {}", x, y))},
-                &PathOp::CurveTo(x1, y1, x2, y2, x, y) => { d.push(format!("C{} {} {} {} {} {}", x1, y1, x2, y2, x, y))},
-                &PathOp::Close => { d.push(format!("Z"))},
-                &PathOp::Rect(x, y, width, height) => {
-                    d.push(format!("M{} {}", x, y));
-                    d.push(format!("L{} {}", x + width, y));
-                    d.push(format!("L{} {}", x + width, y + height));
-                    d.push(format!("L{} {}", x, y + height));
-                    d.push(format!("Z"));
-                }
-
-            }
-        }
-        write!(self.file, "<path d='{}' />", d.join(" "))?;
-        write!(self.file, "</g>")?;
-        write!(self.file, "\n")?;
-        Ok(())
-    }
-}
 
 /*
 File doesn't implement std::fmt::Write so we have
@@ -2094,7 +1793,7 @@ impl<W: ConvertToFmt> PlainTextOutput<W> {
 /* There are some structural hints that PDFs can use to signal word and line endings:
  * however relying on these is not likely to be sufficient. */
 impl<W: ConvertToFmt> OutputDev for PlainTextOutput<W> {
-    fn begin_page(&mut self, _page_num: u32, media_box: &MediaBox, _: Option<ArtBox>) -> Result<(), OutputError> {
+    fn begin_page(&mut self, _page_num: u32, media_box: &MediaBox) -> Result<(), OutputError> {
         self.flip_ctm = Transform2D::row_major(1., 0., 0., -1., 0., media_box.ury - media_box.lly);
         Ok(())
     }
@@ -2125,7 +1824,7 @@ impl<W: ConvertToFmt> OutputDev for PlainTextOutput<W> {
             }
         }
         //let norm = unicode_normalization::UnicodeNormalization::nfkc(char);
-        write!(self.writer, "{}", char)?;
+        self.writer.write_str(char)?;
         self.first_char = false;
         self.last_y = y;
         self.last_end = x + width * transformed_font_size;
@@ -2433,9 +2132,7 @@ fn output_doc_inner<'a>(page_num: u32, object_id: ObjectId, doc: &'a Document, p
     // pdfium searches up the page tree for MediaBoxes as needed
     let media_box: Vec<f64> = get_inherited(doc, page_dict, b"MediaBox", 0).expect("MediaBox");
     let media_box = MediaBox { llx: media_box[0], lly: media_box[1], urx: media_box[2], ury: media_box[3] };
-    let art_box = get::<Option<Vec<f64>>>(&doc, page_dict, b"ArtBox")
-        .map(|x| (x[0], x[1], x[2], x[3]));
-    output.begin_page(page_num, &media_box, art_box)?;
+    output.begin_page(page_num, &media_box)?;
     let content = p.page_content(doc, object_id)?;
     p.process_stream(&doc, content, resources, &media_box, output, page_num)?;
     output.end_page()?;

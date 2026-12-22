@@ -104,8 +104,8 @@ fn remove_tree_skips_the_scan_for_a_path_that_is_not_watched() {
 }
 
 /// Nothing holds an event back: a directory's second change reaches the
-/// sink as promptly as its first. A per-directory throttle once held it for
-/// 30 s; the coordinator's queue does the debouncing now.
+/// sink as promptly as its first. The coordinator's queue does the
+/// debouncing.
 #[test]
 fn every_event_reaches_the_sink_as_it_happens() {
     let dir = crate::testutil::scratch_dir("prompt");

@@ -111,7 +111,7 @@ impl SearchTab {
                 });
             ui.label(hint(
                 "Session filters hide results immediately. Persisted filters also \
-                 exclude files from the index at the next reindex.",
+                 remove the files they match from the index, and keep them out.",
             ));
             let cancel = ui.button("Cancel").clicked();
             (chosen, cancel)

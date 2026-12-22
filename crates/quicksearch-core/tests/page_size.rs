@@ -20,8 +20,8 @@ use quicksearch_core::testutil::{
 /// The sweep, plus 16384 to keep one size above anything considered.
 const SWEPT: [i64; 5] = [1024, 2048, 4096, 8192, 16384];
 
-/// Every authenticator `benches/cipher_hmac.rs` prices. The reserve is the
-/// other half of the layout, and just as fatal to get wrong.
+/// Every authenticator SQLCipher offers. The reserve is the other half of the
+/// layout, and just as fatal to get wrong.
 const MODES: [HmacMode; 3] = [HmacMode::Off, HmacMode::Sha256, HmacMode::Sha512];
 
 /// Enough documents to fill real FTS5 leaves at the largest page size here;
@@ -83,9 +83,9 @@ fn every_swept_page_size_round_trips_keyed_and_plain() {
 }
 
 /// A keyed file written under one authenticator and read under another does
-/// not decrypt at all, so `benches/cipher_hmac.rs` can compare modes only if
-/// each survives its own open, and the FTS5 derivation has to follow the
-/// reserve or the measured arm is full of overflow pages.
+/// not decrypt at all, so each must survive its own open, and the FTS5
+/// derivation has to follow the reserve or the index is full of overflow
+/// pages.
 fn every_hmac_mode_round_trips() {
     round_trips(MODES.map(|hmac| Profile {
         page_size: db::schema::PAGE_SIZE,
@@ -221,8 +221,7 @@ fn check_previous_profile(previous: Profile, keyed: bool, stale_version: bool) {
     }
 
     // Back to the shipped layout, as a new build would be.
-    db::set_page_size_override(db::schema::PAGE_SIZE);
-    db::set_hmac_mode_override(db::schema::HMAC_MODE);
+    db::set_profile_override(db::schema::PROFILE);
 
     // A plain file at the current version stays usable: it has no reserve, so
     // the HMAC half never applied to it, and SQLite ignores `PRAGMA page_size`

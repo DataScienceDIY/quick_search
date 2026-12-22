@@ -1,7 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::config::Config;
-use crate::extract::{Registry, Scratch};
+use crate::extract::Scratch;
 use crate::mime::guess_mime_from_head;
 
 #[cfg(windows)]
@@ -22,8 +22,8 @@ fn count_normal_small_tree() {
     }
     let cancel = AtomicBool::new(false);
     let n = count_tree_entries_fast(root.to_str().unwrap(), &cancel).unwrap();
-    // Unix counts through `find`, which also lists the root it was given;
-    // the Windows directory read only sees entries *inside* it.
+    // Unix counts the root it was given too; the Windows directory read only
+    // sees entries *inside* it.
     assert_eq!(n, if cfg!(windows) { 4 } else { 5 });
     std::fs::remove_dir_all(&root).ok();
 }
@@ -128,7 +128,7 @@ fn the_bulk_directory_read_stops_when_cancelled() {
 
 #[test]
 fn count_cancelled_returns_promptly() {
-    // A pre-set token must kill the subprocesses on the first poll.
+    // A pre-set token must end the count before it lists anything.
     let cancel = AtomicBool::new(true);
     let started = std::time::Instant::now();
     let result = count_tree_entries_fast("/", &cancel);
@@ -154,7 +154,6 @@ fn content_extractable_agrees_with_decide_content() {
     let root = tmp("extractable");
     std::fs::create_dir_all(&root).unwrap();
     let mut cfg = Config::default();
-    let registry = Registry::default_set();
 
     // The last two are identical non-UTF-8 bytes behind a known and an
     // unknown extension, so both sides of the claimed line are exercised.
@@ -185,8 +184,8 @@ fn content_extractable_agrees_with_decide_content() {
             let p = root.join(name);
             let path = p.to_str().unwrap();
             let mime = guess_mime_from_head(&p, body);
-            let claimed = content_extractable(&p, mime, &cfg, &registry);
-            let outcome = decide_content(path, mime, &registry, &cfg, &mut Scratch::new(&cfg));
+            let claimed = content_extractable(&p, mime, &cfg);
+            let outcome = decide_content(path, mime, &cfg, &mut Scratch::new(&cfg));
             assert_eq!(
                 claimed,
                 outcome != ContentOutcome::NotApplicable,
@@ -215,9 +214,8 @@ fn a_file_marked_offline_is_never_read_by_the_content_pass() {
     std::fs::write(&p, b"sphinx of black quartz").unwrap();
     let path = p.to_str().unwrap();
     let cfg = Config::default();
-    let registry = Registry::default_set();
     let mime = Some("text/plain");
-    let decide = || decide_content(path, mime, &registry, &cfg, &mut Scratch::new(&cfg));
+    let decide = || decide_content(path, mime, &cfg, &mut Scratch::new(&cfg));
     assert!(
         matches!(decide(), ContentOutcome::Done { .. }),
         "hydrated, the same file extracts"
@@ -225,7 +223,7 @@ fn a_file_marked_offline_is_never_read_by_the_content_pass() {
 
     crate::testutil::mark_offline(&p).unwrap();
     let meta = std::fs::metadata(&p).unwrap();
-    let record = prepare_file_record(path, &meta, &cfg, &registry, &mut Scratch::new(&cfg))
+    let record = prepare_file_record(path, &meta, &cfg, &mut Scratch::new(&cfg))
         .expect("a placeholder is still a regular file");
     assert!(!record.needs_content, "the walk writes it NA");
     assert!(record.hash.is_none(), "and never opens it to hash");
@@ -238,13 +236,17 @@ fn a_file_marked_offline_is_never_read_by_the_content_pass() {
 fn prepare_file_record_marks_only_claimable_files() {
     let root = tmp("claimable");
     std::fs::create_dir_all(&root).unwrap();
-    let registry = Registry::default_set();
     let needs = |cfg: &Config, name: &str| -> bool {
         let p = root.join(name);
         let meta = std::fs::metadata(&p).unwrap();
-        prepare_file_record(p.to_str().unwrap(), &meta, cfg, &registry, &mut Scratch::new(&Config::default()))
-            .expect("regular file")
-            .needs_content
+        prepare_file_record(
+            p.to_str().unwrap(),
+            &meta,
+            cfg,
+            &mut Scratch::new(&Config::default()),
+        )
+        .expect("regular file")
+        .needs_content
     };
 
     for name in ["notes.txt", "song.mp3", "movie.mp4", "README"] {
@@ -303,24 +305,27 @@ fn extract_scope_counts_only_files_an_extractor_claims() {
     }
 
     let config = Config::default();
-    let registry = Registry::default_set();
     let records: Vec<OwnedNewFile> = claimed
         .iter()
         .chain(unclaimed.iter())
         .map(|name| {
             let p = root.join(name);
             let meta = std::fs::metadata(&p).unwrap();
-            prepare_file_record(p.to_str().unwrap(), &meta, &config, &registry, &mut Scratch::new(&Config::default()))
-                .expect("regular file")
+            prepare_file_record(
+                p.to_str().unwrap(),
+                &meta,
+                &config,
+                &mut Scratch::new(&Config::default()),
+            )
+            .expect("regular file")
         })
         .collect();
 
-    let conn_mutex = Arc::new(Mutex::new(
-        crate::db::open_or_recreate(db.to_str().unwrap(), &Default::default()).unwrap(),
-    ));
+    let conn = crate::db::open_or_recreate(db.to_str().unwrap(), &Default::default()).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    process_batch_inserts(
-        &conn_mutex,
+    process_batch(
+        &conn,
+        FileIndexAction::Insert,
         &records,
         &stop,
         &mut crate::db::repo::DocEncoder::new().unwrap(),
@@ -328,7 +333,7 @@ fn extract_scope_counts_only_files_an_extractor_claims() {
     .unwrap();
 
     let range = RootRange::for_root(root.to_str().unwrap());
-    let scope = extract_scope_prepare(&conn_mutex, &range, &config).unwrap();
+    let scope = extract_scope_prepare(&conn, &range, &config).unwrap();
 
     // The three small text files were finished inline by the walk; the mp3
     // needs the disk pass. Either way the denominator is the claimed set.
@@ -339,9 +344,7 @@ fn extract_scope_counts_only_files_an_extractor_claims() {
     );
     assert_eq!(scope.pending + scope.already_done, claimed.len());
 
-    let total: i64 = conn_mutex
-        .lock()
-        .unwrap()
+    let total: i64 = conn
         .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
         .unwrap();
     assert_eq!(total as usize, claimed.len() + unclaimed.len());
@@ -350,12 +353,10 @@ fn extract_scope_counts_only_files_an_extractor_claims() {
     std::fs::remove_file(&db).ok();
 }
 
-/// A `find` that fails writes nothing and `wc -l` prints `0`. That zero is
-/// the error, since `find` always prints its start point, and on Linux it is
-/// what sends a `find` without `-printf` to the plain listing.
+/// A root that is not there is a failure to report, not a tree of one entry.
 #[test]
 #[cfg(unix)]
-fn a_failing_find_is_an_error_not_a_count_of_zero() {
+fn a_missing_root_is_an_error_not_a_count() {
     let missing = tmp("count-missing").join("no-such-tree");
     let cancel = AtomicBool::new(false);
     let result = count_tree_entries_fast(missing.to_str().unwrap(), &cancel);
@@ -366,8 +367,7 @@ fn a_failing_find_is_an_error_not_a_count_of_zero() {
     );
 }
 
-/// GNU `find` exits 1 after one unreadable subdirectory, having listed the
-/// rest of the tree: that is a count, not a failure.
+/// The rest of the tree is still counted: that is a count, not a failure.
 #[test]
 fn an_unreadable_subdirectory_costs_only_its_own_entries() {
     let root = tmp("count-unreadable");
@@ -389,12 +389,12 @@ fn an_unreadable_subdirectory_costs_only_its_own_entries() {
     crate::platform::restore_read(&sealed).unwrap();
     std::fs::remove_dir_all(&root).ok();
 
-    // `a.txt` and `sealed` itself; Unix's `find` also lists the root.
+    // `a.txt` and `sealed` itself; Unix also counts the root.
     assert_eq!(result, Ok(if cfg!(windows) { 2 } else { 3 }));
 }
 
-/// An empty directory is a count, not the error above: Unix's `find` lists
-/// the root itself, and Windows counts only the entries inside it.
+/// An empty directory is a count, not the error above: Unix counts the root
+/// itself, and Windows only the entries inside it.
 #[test]
 fn an_empty_tree_still_counts() {
     let root = tmp("count-empty");
@@ -402,5 +402,10 @@ fn an_empty_tree_still_counts() {
     let cancel = AtomicBool::new(false);
     let n = count_tree_entries_fast(root.to_str().unwrap(), &cancel).unwrap();
     assert_eq!(n, if cfg!(windows) { 0 } else { 1 });
+
+    // And it still cancels, with no entry to check the token at.
+    cancel.store(true, Ordering::Relaxed);
+    let err = count_tree_entries_fast(root.to_str().unwrap(), &cancel).unwrap_err();
+    assert!(err.contains("cancelled"), "{err}");
     std::fs::remove_dir_all(&root).ok();
 }

@@ -70,17 +70,24 @@ fn a_stale_draft_cannot_revert_acknowledgements() {
 }
 
 /// A navigation on hold wins: a later request, from a click, the tour or the
-/// search shortcut, leaves the tab and the held navigation as they are, and
-/// does not even ask the guard.
+/// search shortcut, leaves the tab and the held navigation as they are.
 #[test]
 fn a_held_navigation_drops_a_later_tab_request() {
-    assert_eq!(
-        route_tab_request(true, || panic!("the guard was asked")),
-        TabRoute::Drop
-    );
-    // With nothing held, the guard decides.
-    assert_eq!(route_tab_request(false, || true), TabRoute::Hold);
-    assert_eq!(route_tab_request(false, || false), TabRoute::Switch);
+    let (_dir, db) = quicksearch_core::testutil::Scratch::db("held-nav");
+    let mut cfg = Config::default();
+    cfg.paths.database_path = db.to_string_lossy().into_owned();
+    cfg.paths.indexing_paths = Vec::new();
+    cfg.indexing.auto_index = false;
+    let ctx = crate::test_ui::ctx();
+    let mut app = QuickSearchApp::new(&ctx, cfg, None, None, KeySource::Unprotected).unwrap();
+
+    app.pending_nav = Some(NavIntent::Quit);
+    app.request_tab(&ctx, Tab::Settings);
+    assert!(app.tab == Tab::Search && app.pending_nav == Some(NavIntent::Quit));
+
+    app.pending_nav = None;
+    app.request_tab(&ctx, Tab::Settings);
+    assert!(app.tab == Tab::Settings && app.pending_nav.is_none());
 }
 
 /// The one decision both `request_tab` and the prompt make. Both
@@ -239,12 +246,6 @@ fn an_index_that_changed_invalidates_what_the_tab_holds() {
             DupInvalidation::WhenItLands
         );
     }
-}
-
-#[test]
-fn the_holder_s_pid_is_named_when_known() {
-    assert_eq!(held_by(Some(4242)), " (process 4242)");
-    assert_eq!(held_by(None), "");
 }
 
 /// The two values the Settings tab's color-scheme box writes, plus

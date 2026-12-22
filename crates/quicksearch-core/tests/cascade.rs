@@ -8,13 +8,12 @@ use std::sync::Arc;
 use quicksearch_core::config::ProcessingConfig;
 use quicksearch_core::db::open_or_recreate;
 use quicksearch_core::db::repo::{insert_file, store_pending_text, NewFile};
-use quicksearch_core::mime::FileType;
 use quicksearch_core::query::split::split_for_cascade;
 use quicksearch_core::search::rank;
 use quicksearch_core::search::{
     cascade, MatchField, SearchHit, SearchOptions, SearchService, SearchUpdate,
 };
-use quicksearch_core::testutil::{zstd_of, Scratch};
+use quicksearch_core::testutil::{na_row, text_row, zstd_of, Scratch};
 
 struct Seeder {
     conn: rusqlite::Connection,
@@ -55,14 +54,9 @@ impl Seeder {
         let id = insert_file(
             &tx,
             &NewFile {
-                name,
-                parent,
                 size: 42,
                 mtime,
-                mime: Some("text/plain"),
-                ftype: FileType::TEXT,
-                hash: None,
-                needs_content: true,
+                ..text_row(parent, name)
             },
         )
         .unwrap()
@@ -210,8 +204,56 @@ fn rank_classification_across_all_stages() {
     }
 }
 
-/// Found through the `parent LIKE` half of the one-piece prefilter; see
-/// [`a_wildcard_spanning_the_directory_boundary_is_still_found`] for the rest.
+/// Past 4096 held-back path hits, the buffer is cut to the display limit's
+/// room each time it fills. The cut must keep what sorting every hit would:
+/// the best by rank, then name, then path, behind the name hits.
+#[test]
+fn a_flood_of_path_hits_keeps_the_best_ones() {
+    const PATHS: usize = 6_000;
+    let (_dir, p) = Scratch::db("path-flood");
+    let mut conn = open_or_recreate(p.to_str().unwrap(), &Default::default()).unwrap();
+    let tx = conn.transaction().unwrap();
+    let add = |parent: String, name: String| {
+        insert_file(&tx, &na_row(&parent, &name))
+            .unwrap()
+            .expect("unique path");
+        format!("{parent}{name}")
+    };
+    let mut want: Vec<(u8, String, String)> = Vec::new();
+    for n in 0..PATHS {
+        // Coprime with PATHS, so scan order is not name order.
+        let i = n * 3571 % PATHS;
+        // One in three only in another case, which ranks behind the rest; few
+        // enough distinct names that the path decides many ties.
+        let (stage, dir) = if i.is_multiple_of(3) {
+            (10, "Harbor")
+        } else {
+            (9, "harbor")
+        };
+        let name = format!("f{:04}.txt", i / 4);
+        let path = add(format!("/w/{dir}/d{}/", i % 4), name.clone());
+        want.push((stage, name, path));
+        if n % 400 == 0 {
+            let name = format!("harbor-{i:04}.txt");
+            let path = add("/names/".into(), name.clone());
+            want.push((3, name, path));
+        }
+    }
+    tx.commit().unwrap();
+
+    want.sort();
+    let options = SearchOptions::default();
+    want.truncate(options.limit);
+    let (hits, outcome) = run_collect(&conn, "harbor", &options);
+    let got: Vec<(u8, String, String)> = hits
+        .into_iter()
+        .map(|h| (h.stage, h.name, h.path))
+        .collect();
+    assert_eq!(got, want);
+    assert!(outcome.limited, "hits were dropped");
+}
+
+/// The term is in the parent alone, which the prefilter's joined path covers.
 #[test]
 fn path_substring_tiers_split_by_case() {
     let (_dir, p) = Scratch::db("pathcase");
@@ -290,6 +332,26 @@ fn term_with_separator_matches_across_the_path() {
         vec![(nested, 9)],
         "a term spanning a separator can only match the full path"
     );
+}
+
+/// SQLite refuses a `LIKE` pattern over 50,000 bytes. A pasted text is a term
+/// that long, and still finds the document that holds it.
+#[test]
+fn a_term_too_long_for_like_is_still_searched() {
+    let term = |unit: &str| unit.repeat(60_000 / unit.len());
+    let (_dir, p) = Scratch::db("longterm");
+    let mut s = Seeder::new(&p);
+    let (slashed, plain) = (term("docs/a report "), term("quarterly figures "));
+    let with_separator = s.add("one.txt", "/home/docs", 1, Some(&slashed));
+    let without = s.add("two.txt", "/home/docs", 2, Some(&plain));
+    let conn = s.done();
+
+    for (text, id) in [(&slashed, with_separator), (&plain, without)] {
+        for options in [SearchOptions::default(), fuzzy_options()] {
+            let (hits, _) = run_collect(&conn, &format!("\"{}\"", text.trim()), &options);
+            assert_eq!(ids(&hits), [id]);
+        }
+    }
 }
 
 #[test]
@@ -830,8 +892,8 @@ fn wildcard_name_ranks_through_the_same_tiers() {
 }
 
 /// A wildcard's classifier folds Unicode case, so pass A's `LIKE` must admit
-/// every case partner it accepts, in both branches: the anchor segment (path
-/// tiers on) and the joined name pattern (under the trigram floor).
+/// every case partner it accepts, on the path (path tiers on) and on the name
+/// alone (under the trigram floor).
 #[test]
 fn a_wildcard_finds_unicode_case_variants_by_name() {
     let (_dir, p) = Scratch::db("wildunicode");
@@ -936,13 +998,11 @@ fn a_wildcard_prefilter_never_loses_a_hit_the_full_scan_finds() {
     let across = s.add("q3.txt", "/reports", 3, None);
     let folded = s.add("REPORT-Q3.TXT", "/upper", 4, None);
     let miss = s.add("summary.txt", "/data", 5, None);
-    // The trap the separator-free rule exists for: the only way to read this
-    // row as a match spans the boundary, and the spanning text contains the
-    // separator itself.
+    // The only way to read this row as a match spans the boundary, and the
+    // spanning text contains the separator itself.
     let boundary = s.add("q3.txt", "/x/rep", 6, None);
-    // Makes the separator-free rule load-bearing: against `e/pq*txt` the
-    // longest segment `e/pq` occurs in `parent || name` only across the
-    // join, so anchoring on it would drop this row; the rule falls to `txt`.
+    // Against `e/pq*txt` the segment `e/pq` itself occurs only across the
+    // boundary: a filter on either column alone would drop this row.
     let straddling = s.add("pq.txt", "/a/re", 7, None);
     let conn = s.done();
 
@@ -1038,12 +1098,10 @@ fn a_fuzzy_prefilter_never_loses_a_hit_the_full_scan_finds() {
     );
 }
 
-/// A term carrying a separator disqualifies every chunk set
-/// (`prefilter::Required::like_predicate`), so the fuzzy pass falls back to
-/// the full scan, and still finds a hit whose only match spans the
+/// A fuzzy term carrying a separator finds a hit whose only match spans the
 /// `parent‖name` join.
 #[test]
-fn a_fuzzy_term_with_a_separator_still_scans_and_matches() {
+fn a_fuzzy_term_with_a_separator_matches_across_the_join() {
     let (_dir, p) = Scratch::db("fuzzysep");
     let mut s = Seeder::new(&p);
     let hit = s.add("orts.txt", "/a/rep", 1, None);
@@ -1060,11 +1118,10 @@ fn a_fuzzy_term_with_a_separator_still_scans_and_matches() {
     assert_eq!(ids(&hits), vec![hit]);
 }
 
-/// A pattern every segment of which carries a separator has nothing to anchor
-/// on, so the pass falls back to scanning, and still finds its hits.
+/// So does a pattern every segment of which carries a separator.
 #[test]
-fn a_wildcard_with_only_separator_segments_still_scans_and_matches() {
-    let (_dir, p) = Scratch::db("wildnoanchor");
+fn a_wildcard_with_only_separator_segments_matches_across_the_join() {
+    let (_dir, p) = Scratch::db("wildseparators");
     let mut s = Seeder::new(&p);
     let hit = s.add("q3.txt", "/a/reports", 1, None);
     let _miss = s.add("q3.txt", "/a/summaries", 2, None);
@@ -1893,18 +1950,16 @@ fn a_fuzzy_mark_is_not_truncated_to_a_leading_part_of_the_term() {
     );
 }
 
-/// `files` stores `parent` and `name` with no concatenation, so a one-piece
-/// term uses `name LIKE ? OR parent LIKE ?`, which is equivalent because a
-/// separator-free term cannot span the boundary. A multi-segment wildcard can
-/// span it and neither half fires; those fall back to scanning, and this
-/// fixture fails if that fallback is ever optimised away.
+/// `files` stores `parent` and `name` apart, and a wildcard can match across
+/// the boundary: the prefilter tests them joined (`prefilter::PATH_LIKE`),
+/// since a `LIKE` on either column alone would drop such a row.
 #[test]
 fn a_wildcard_spanning_the_directory_boundary_is_still_found() {
     let (_dir, p) = Scratch::db("pathstraddle");
     let mut s = Seeder::new(&p);
     let straddling = s.add("q3.txt", "/x/docs", 1, None);
-    // Same two pieces, both inside the name: found either way, so it proves
-    // the query ran rather than that the fallback was reached.
+    // Same two pieces, both inside the name: a `LIKE` on the name alone finds
+    // it, so it proves only that the query ran.
     let in_name = s.add("doc-q3.txt", "/other", 2, None);
     let _miss = s.add("q3.txt", "/x/plans", 3, None);
     let conn = s.done();

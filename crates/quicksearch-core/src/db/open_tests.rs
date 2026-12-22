@@ -1,5 +1,6 @@
 use super::*;
 use crate::testutil::Scratch;
+use rusqlite::{params, OptionalExtension};
 
 /// A database path that does not exist yet, in its own scratch directory.
 fn db() -> (Scratch, String) {
@@ -50,13 +51,16 @@ fn write_v1_index(p: &str, name: &str) {
 }
 
 /// Another application's database, in the rollback journal mode SQLite
-/// defaults to, so nothing of SQLite's sits beside it at rest.
+/// defaults to, so nothing of SQLite's sits beside it at rest. It has a
+/// `files` table, as an index does: the name alone must not make it ours.
 fn write_foreign_db(p: &str) {
     Connection::open(p)
         .unwrap()
         .execute_batch(
             "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
-             INSERT INTO moz_places(url) VALUES('https://example.invalid/');",
+             INSERT INTO moz_places(url) VALUES('https://example.invalid/');
+             CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO files(name) VALUES('photo.raw');",
         )
         .unwrap();
 }
@@ -159,32 +163,9 @@ fn older_versioned_db_is_wiped_and_recreated() {
     assert_eq!(file_count(&conn), 0, "old rows should be wiped");
 }
 
-#[test]
-fn legacy_layout_db_is_wiped_and_recreated() {
-    let (_dir, p) = db();
-    {
-        let conn = Connection::open(&p).unwrap();
-        conn.execute(
-            "CREATE TABLE files (name TEXT, path TEXT, size INTEGER, moddate INTEGER, hash BLOB)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO files VALUES ('a.txt', '/tmp/a.txt', 1, 2, X'00')",
-            [],
-        )
-        .unwrap();
-    }
-    let conn = open_or_recreate(&p, &Default::default()).unwrap();
-    assert_eq!(file_count(&conn), 0);
-    // An unknown column name fails to prepare.
-    conn.prepare("SELECT content_state, type, mime FROM files LIMIT 0")
-        .unwrap();
-}
-
-/// Trigram is the only tokenizer and `schema_info` no longer records one, so
-/// an index a v11 build made under a word tokenizer goes with the version
-/// bump and comes back as trigram.
+/// Trigram is the only tokenizer and `schema_info` records none, so an index
+/// a v11 build made under a word tokenizer goes by its version and comes back
+/// as trigram.
 #[test]
 fn a_word_tokenizer_index_from_v11_is_rebuilt_as_trigram() {
     let (_dir, p) = db();
@@ -242,34 +223,6 @@ fn position_drift_wipes_db_and_the_layout_is_recorded() {
     assert!(crate::db::repo::fts_positions(&conn));
 }
 
-/// An index from before the layout was recorded kept positions.
-#[test]
-fn an_unrecorded_layout_reads_as_positions() {
-    let (_dir, p) = db();
-    let conn = open_or_recreate(&p, &Default::default()).unwrap();
-    conn.execute("DELETE FROM schema_info WHERE key = 'fts_positions'", [])
-        .unwrap();
-    assert!(crate::db::repo::fts_positions(&conn));
-}
-
-/// An index holding one `files` row whose record names `hash_length` as
-/// `recorded`, as a run's stamp does; no record for `None`.
-fn with_recorded_hash_length(p: &str, recorded: Option<&str>) {
-    let conn = open_or_recreate(p, &Default::default()).unwrap();
-    conn.execute(
-        "INSERT INTO files (name, parent, size, mtime) VALUES ('x', '/', 0, 0)",
-        [],
-    )
-    .unwrap();
-    if let Some(value) = recorded {
-        conn.execute(
-            "INSERT INTO config_validation (key, value) VALUES ('hash_length', ?1)",
-            [value],
-        )
-        .unwrap();
-    }
-}
-
 fn hashing(hash_length: usize) -> ProcessingConfig {
     ProcessingConfig {
         hash_length,
@@ -278,39 +231,53 @@ fn hashing(hash_length: usize) -> ProcessingConfig {
 }
 
 /// Stored hashes cover `hash_length` bytes and no scan re-hashes an
-/// unchanged file, so a declined change is a rebuild at the next open.
+/// unchanged file, so a declined change is a rebuild at the next open, on an
+/// index no run has finished too. A record no length can match, or none, is
+/// a difference.
 #[test]
 fn hash_length_drift_wipes_db() {
     let (_dir, p) = db();
-    with_recorded_hash_length(&p, Some("8192"));
+    let with_one_row = || {
+        let conn = open_or_recreate(&p, &hashing(8192)).unwrap();
+        conn.execute(
+            "INSERT INTO files (name, parent, size, mtime) VALUES ('x', '/', 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn
+    };
+    drop(with_one_row());
     let conn = open_or_recreate(&p, &hashing(8192)).unwrap();
     assert_eq!(file_count(&conn), 1, "the same length keeps the rows");
+    let changes = rebuild_changes(&conn, &hashing(4096)).unwrap();
+    let change = |stored: &str, current: &str| ConfigChange {
+        key: "hash_length",
+        stored: stored.into(),
+        current: current.into(),
+    };
+    assert_eq!(changes, [change("8192", "4096")]);
     drop(conn);
 
     let conn = open_or_recreate(&p, &hashing(4096)).unwrap();
     assert_eq!(file_count(&conn), 0, "hash_length drift should wipe rows");
-    let records: i64 = conn
-        .query_row("SELECT COUNT(*) FROM config_validation", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(records, 0, "nothing is recorded until a run");
-}
+    assert_eq!(info(&conn, "hash_length"), "4096");
+    drop(conn);
 
-/// A fresh or never-run index has no record to differ from.
-#[test]
-fn an_unrecorded_hash_length_keeps_the_db() {
-    let (_dir, p) = db();
-    with_recorded_hash_length(&p, None);
-    let conn = open_or_recreate(&p, &hashing(4096)).unwrap();
-    assert_eq!(file_count(&conn), 1);
-}
-
-/// A record no length can match is a difference, not a match.
-#[test]
-fn an_unreadable_recorded_hash_length_wipes_db() {
-    let (_dir, p) = db();
-    with_recorded_hash_length(&p, Some("x"));
-    let conn = open_or_recreate(&p, &hashing(8192)).unwrap();
-    assert_eq!(file_count(&conn), 0);
+    for (spoil, stored) in [
+        (
+            "UPDATE schema_info SET value = 'x' WHERE key = 'hash_length'",
+            "x",
+        ),
+        ("DELETE FROM schema_info WHERE key = 'hash_length'", ""),
+    ] {
+        let conn = with_one_row();
+        assert_eq!(conn.execute(spoil, []).unwrap(), 1);
+        let changes = rebuild_changes(&conn, &hashing(8192)).unwrap();
+        assert_eq!(changes, [change(stored, "8192")]);
+        drop(conn);
+        let conn = open_or_recreate(&p, &hashing(8192)).unwrap();
+        assert_eq!(file_count(&conn), 0, "{spoil}");
+    }
 }
 
 /// `open_existing` has no settings to compare against, so it never rebuilds
@@ -411,7 +378,7 @@ fn maintain_leaves_memory_temporaries() {
         drop(conn);
 
         let conn = open_existing(&p, true).unwrap();
-        assert_eq!(temp_store(&conn), 2, "the writer's profile is MEMORY");
+        assert_eq!(temp_store(&conn), 2, "a writer's temporaries are in MEMORY");
         assert_eq!(
             crate::db::repo::maintain(&conn, &p),
             Ok(slack),
@@ -430,7 +397,7 @@ type Fixture = fn(&str);
 /// announces a wipe that is not happening.
 #[test]
 fn index_needs_rebuild_only_when_the_schema_really_differs() {
-    let cases: [(Fixture, bool, &str); 8] = [
+    let cases: [(Fixture, bool, &str); 7] = [
         (|_| {}, false, "no file yet is a fresh install, not a reset"),
         (
             |p| std::fs::write(p, b"").unwrap(),
@@ -455,16 +422,6 @@ fn index_needs_rebuild_only_when_the_schema_really_differs() {
             },
             true,
             "an older schema version is rebuilt",
-        ),
-        (
-            |p| {
-                Connection::open(p)
-                    .unwrap()
-                    .execute("CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT)", [])
-                    .unwrap();
-            },
-            true,
-            "a legacy layout is rebuilt",
         ),
         (
             |p| std::fs::write(p, [0x5a; 4096]).unwrap(),
@@ -554,6 +511,23 @@ fn keyed_create_reopen_and_header_is_encrypted() {
     drop(conn);
     let conn = open_existing_keyed(&p, false, Some(&key)).unwrap();
     assert_eq!(file_count(&conn), 1);
+}
+
+/// SQLCipher switches `secure_delete` on with the key; every way in switches
+/// it back off, or each page FTS5 frees costs an encrypted write.
+#[test]
+fn a_keyed_connection_does_not_wipe_the_pages_it_frees() {
+    let (_dir, p) = Scratch::db("secure-delete");
+    let p = p.to_string_lossy().into_owned();
+    let key = test_key(0xa1);
+    let created = open_or_recreate_keyed(&p, &Default::default(), Some(&key)).unwrap();
+    let writer = open_existing_keyed(&p, true, Some(&key)).unwrap();
+    for conn in [created, writer] {
+        assert_eq!(
+            crate::db::repo::pragma_number(&conn, "secure_delete"),
+            Ok(0)
+        );
+    }
 }
 
 #[test]
@@ -842,8 +816,7 @@ fn derived_fts_pgsz_fits_inline_at_every_swept_page_size() {
     use crate::db::schema::{fts_pgsz_for, HmacMode, Profile};
     for page_size in [1024i64, 2048, 4096, 8192, 16384, 32768, 65536] {
         // Every HMAC mode, not just the shipped one: the reserve moves with
-        // it, and `benches/cipher_hmac.rs` must measure authentication rather
-        // than overflow.
+        // it.
         for hmac in [HmacMode::Off, HmacMode::Sha256, HmacMode::Sha512] {
             let profile = Profile { page_size, hmac };
             for keyed in [false, true] {
@@ -914,31 +887,15 @@ fn a_plain_index_gets_the_derived_pgsz_for_its_page_size() {
 #[test]
 fn a_foreign_database_is_refused_not_wiped() {
     let (_dir, p) = db();
-    {
-        let conn = Connection::open(&p).unwrap();
-        conn.execute(
-            "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO moz_places(url) VALUES('https://example.invalid/')",
-            [],
-        )
-        .unwrap();
-    }
+    write_foreign_db(&p);
+    let before = file_bytes(&p);
     let err = open_or_recreate(&p, &Default::default()).unwrap_err();
-    assert!(err.starts_with(FOREIGN_DB_PREFIX), "got: {err}");
+    assert!(err.contains("not a QuickSearch index"), "got: {err}");
     assert!(
         err.contains("moz_places"),
         "the message must name what is in the way: {err}"
     );
-
-    let conn = Connection::open(&p).unwrap();
-    let url: String = conn
-        .query_row("SELECT url FROM moz_places", [], |r| r.get(0))
-        .expect("the foreign database must survive intact");
-    assert_eq!(url, "https://example.invalid/");
+    assert_eq!(file_bytes(&p), before, "the foreign database must survive");
 }
 
 /// The refusal must not extend to a file that is ours to create.
@@ -949,21 +906,6 @@ fn an_empty_database_file_is_still_ours_to_build() {
     drop(Connection::open(&p).unwrap());
     let conn = open_or_recreate(&p, &Default::default()).unwrap();
     assert_eq!(info(&conn, "version"), CURRENT_SCHEMA_VERSION.to_string());
-}
-
-/// Each pre-`schema_info` table name marks a file as ours: wiped, not
-/// refused.
-#[test]
-fn a_legacy_table_marks_a_file_as_ours() {
-    for table in LEGACY_TABLES {
-        let (_dir, p) = db();
-        Connection::open(&p)
-            .unwrap()
-            .execute(&format!("CREATE TABLE {} (x INTEGER)", table), [])
-            .unwrap();
-        open_or_recreate(&p, &Default::default())
-            .unwrap_or_else(|e| panic!("{table} should read as ours, got: {e}"));
-    }
 }
 
 /// A `schema_info` with our columns but no version row is an interrupted
@@ -993,7 +935,7 @@ fn a_foreign_schema_info_is_refused() {
             .unwrap();
     }
     let err = open_or_recreate(&p, &Default::default()).unwrap_err();
-    assert!(err.starts_with(FOREIGN_DB_PREFIX), "got: {err}");
+    assert!(err.contains("not a QuickSearch index"), "got: {err}");
 
     let conn = Connection::open(&p).unwrap();
     let revision: i64 = conn
@@ -1026,10 +968,10 @@ fn as_found(p: &str) -> AsFound {
     }
 }
 
-/// Opening a file is not permission to change it: before the refusal, a
-/// chmod to 0600 and `journal_mode = WAL` (which rewrites the header and
-/// leaves a `-wal` and `-shm` behind) used to land on whatever
-/// `database_path` named.
+/// Opening a file is not permission to change it: a chmod to 0600 or
+/// `journal_mode = WAL` (which rewrites the header and leaves a `-wal` and
+/// `-shm` behind) before the refusal would land on whatever `database_path`
+/// names.
 #[test]
 fn a_refused_foreign_database_is_left_byte_identical() {
     type Opener = fn(&str, Option<&IndexKey>) -> Result<Connection, String>;
@@ -1041,7 +983,7 @@ fn a_refused_foreign_database_is_left_byte_identical() {
             open_existing_keyed(p, true, key)
         }),
         ("open_incremental_writer", |p, key| {
-            open_keyed_with_pragmas(p, true, key, PRAGMAS_INCREMENTAL)
+            open_keyed_with_cache(p, true, key, INCREMENTAL_CACHE_KIB)
         }),
     ];
     let files: [(&str, Fixture, u32); 2] = [
@@ -1169,7 +1111,7 @@ fn removing_refuses_a_foreign_sqlite_database() {
     );
 
     let err = remove_index_files(Path::new(&p)).unwrap_err();
-    assert!(err.starts_with(FOREIGN_DB_PREFIX), "got: {err}");
+    assert!(err.contains("not a QuickSearch index"), "got: {err}");
     assert!(err.contains("moz_places"), "got: {err}");
     assert!(Path::new(&p).exists());
     for sidecar in &sidecars {
@@ -1381,6 +1323,19 @@ fn removing_deletes_our_index_and_sidecars_but_not_the_lock() {
         lock.exists(),
         "the instance lock is not the index's to delete"
     );
+}
+
+/// [`check_replaceable`] takes a headerless file for an index only in whole
+/// pages of [`MIN_PAGE_SIZE`], so no layout ever shipped may use smaller ones.
+#[test]
+fn min_page_size_is_the_smallest_of_every_profile() {
+    use crate::db::schema::{PROFILE, PROFILES_PREVIOUS};
+    assert!(
+        !PROFILES_PREVIOUS.contains(&PROFILE),
+        "the current profile is listed as previous: list the one it replaced"
+    );
+    let sizes = PROFILES_PREVIOUS.iter().chain([&PROFILE]);
+    assert_eq!(sizes.map(|p| p.page_size as u64).min(), Some(MIN_PAGE_SIZE));
 }
 
 /// Without the key the file is noise, but whole pages of it.

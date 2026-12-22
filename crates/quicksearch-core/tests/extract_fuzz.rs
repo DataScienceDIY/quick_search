@@ -1,36 +1,29 @@
 //! Mutation fuzzing for the extractors. Every corpus sample is damaged at the
-//! byte level, deterministically, and each damaged file must come back from
-//! its extractor as text or an error: within the watchdog
-//! ([`extract::on_worker`]), and never as a panic, not even one the
-//! registry's guard contains. The PDF extractor is the one that may return a
-//! panic as its error: it runs `pdf_extract`, which panics on malformed input
-//! by design, behind a guard of its own (`extract::pdf::PdfExtractor`).
+//! byte level ([`damage`]), and each damaged file must come back from its
+//! extractor as text or an error: within the watchdog
+//! ([`extract::on_worker`]), and never as a panic, not even one the guard
+//! around every extraction contains. Only the PDF extractor may return a
+//! panic as its error: `pdf_extract` panics on malformed input by design,
+//! behind a guard of its own (`extract::pdf::extract`).
 //!
-//! The extractors run in-process here, as in core's other tests, while the
-//! app and the MCP server parse PDF, audio and legacy Office files in a
-//! sandbox child (`extract::sandbox`). A damaged file a parser answers by
-//! aborting the process is the sandbox's to contain, and would end this run,
-//! so a known one is skipped ([`aborts_in_process`]);
+//! The extractors run in-process here, where the app and the MCP server parse
+//! PDF, audio and legacy Office files in a sandbox child (`extract::sandbox`).
+//! Damage a parser answers by aborting the process would end this run, so the
+//! known case is skipped ([`aborts_in_process`]);
 //! `quicksearch-gui/tests/extract_sandbox.rs` runs it through the sandbox.
 //!
-//! The damage is what a cut-short copy, a bad sector or a hostile writer
-//! leaves: a byte flipped, the tail cut off, a run deleted, a run repeated in
-//! place. A damaged file stays within a few KiB of its sample, so a hang or a
-//! runaway allocation is the extractor's doing, not the input's size.
-//!
 //! Each damaged file is dispatched by the MIME its intact sample sniffs as,
-//! so the damage reaches its own format's parser rather than whichever one a
-//! damaged head sniffs as. It goes through both entry points the indexer
-//! uses: the content pass ([`Registry::extract`]) and, for the formats that
-//! opt in, the walk-time head ([`Registry::extract_complete_head`]).
+//! so the damage reaches its own format's parser, through both entry points
+//! the indexer uses: the content pass ([`extract::extract`]) and, for the
+//! formats that need no file, the walk-time head
+//! ([`extract::extract_complete_head`]).
 //!
-//! The damage comes from an LCG with a fixed seed per sample, so a failure
-//! reproduces by rerunning: it names the sample and the iteration, and keeps
-//! the damaged file. The kept file is the one reproduction for a sample
-//! whose writer stamps the time into it, as `rust_xlsxwriter` does. An
-//! abort (a stack overflow, a failed allocation) ends the process before a
-//! case is named; the damaged file it leaves under the `extract-fuzz`
-//! scratch directory is the evidence.
+//! Each sample has a fixed seed, so a failure reproduces by rerunning: it
+//! names the sample and the iteration, and keeps the damaged file. That file
+//! is the only reproduction for a sample whose writer stamps the time into
+//! it, as `rust_xlsxwriter` does. An abort (a stack overflow, a failed
+//! allocation) names no case; the damaged file is then the one left under the
+//! `extract-fuzz` scratch directory.
 //!
 //! ```text
 //! cargo test --release -p quicksearch-core --test extract_fuzz
@@ -43,7 +36,7 @@ mod corpus;
 use std::panic::AssertUnwindSafe;
 
 use quicksearch_core::config::Config;
-use quicksearch_core::extract::{self, on_worker, Registry};
+use quicksearch_core::extract::{self, on_worker};
 use quicksearch_core::mime;
 use quicksearch_core::testutil::{Lcg, Scratch};
 
@@ -67,7 +60,7 @@ const MAX_COPIES: usize = 16;
 /// `extraction_corpus.rs`.
 const HEAD: usize = 8 * 1024;
 
-/// How an extractor's panic reads once the registry's guard has caught it.
+/// How an extractor's panic reads once the guard has caught it.
 const CONTAINED_PANIC: &str = "extractor panicked on ";
 
 fn iters_per_sample() -> usize {
@@ -82,11 +75,13 @@ fn below(lcg: &mut Lcg, n: usize) -> usize {
     lcg.next_u64() as usize % n
 }
 
-/// One damage, chosen and placed by `lcg`. Half are flipped bytes: a flip
-/// keeps every offset, so it is the damage that gets past a zip's or an
-/// OLE2 file's directory to the parser behind it; a cut, a deletion or a
-/// repeat mostly breaks the directory. An empty file, which a cut can leave,
-/// takes no further damage.
+/// One damage, chosen and placed by `lcg`: what a cut-short copy, a bad
+/// sector or a hostile writer leaves. It adds at most 1 KiB, so a hang or a
+/// runaway allocation is the extractor's doing, not the input's size. Half
+/// are flipped bytes: a flip keeps every offset, so it is the damage that
+/// gets past a zip's or an OLE2 file's directory to the parser behind it; a
+/// cut, a deletion or a repeat mostly breaks the directory. An empty file,
+/// which a cut can leave, takes no further damage.
 fn damage(bytes: &mut Vec<u8>, lcg: &mut Lcg) {
     if bytes.is_empty() {
         return;
@@ -167,7 +162,7 @@ fn every_mutated_sample_returns_without_panicking() {
             .unwrap_or_else(|| panic!("{}: no MIME resolved", sample.label));
         // Or the damage would reach no parser at all.
         assert!(
-            Registry::default_set().supports(mime),
+            extract::supports(mime),
             "{}: MIME {mime:?} is claimed by no extractor",
             sample.label
         );
@@ -193,21 +188,16 @@ fn every_mutated_sample_returns_without_panicking() {
             let job = {
                 let path = path.clone();
                 move || {
-                    let registry = Registry::default_set();
                     let mut scratch = extract::Scratch::new(&Config::default());
-                    let mut out = String::new();
-                    let content = registry
-                        .extract(&path, mime, &mut out, &mut scratch)
-                        .map(drop);
-                    out.clear();
-                    let head = registry.extract_complete_head(&path, mime, &bytes, &mut out);
-                    (content, head)
+                    let content = extract::extract(&path, mime, &mut scratch).map(drop);
+                    let head = extract::extract_complete_head(&path, mime, &bytes);
+                    (content, head.map(|r| r.map(drop)))
                 }
             };
-            // `on_worker` panics on a hang, or on a panic the registry did
-            // not catch; caught here only to name the case.
+            // `on_worker` panics on a hang, or on a panic the guard did not
+            // catch; caught here only to name the case.
             let (content, head) = std::panic::catch_unwind(AssertUnwindSafe(|| on_worker(job)))
-                .unwrap_or_else(|_| panic!("{case}: hung, or panicked past the registry"));
+                .unwrap_or_else(|_| panic!("{case}: hung, or panicked past the guard"));
             check(&case, "content extraction", content);
             if let Some(head) = head {
                 check(&case, "head extraction", head);

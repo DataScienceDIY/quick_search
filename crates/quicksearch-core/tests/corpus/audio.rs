@@ -2,7 +2,7 @@
 //! Audio "text" is the five tag values `extract::audio` concatenates, in
 //! its emit order — order is load-bearing, so the ordered match really
 //! checks it. `id3` and `metaflac` write the tags, `lofty` reads them; the
-//! audio data is hand-rolled, since neither crate synthesises any.
+//! audio data is hand-rolled, since neither crate synthesizes any.
 
 use std::path::Path;
 
@@ -66,10 +66,10 @@ fn mp3(dir: &Path, lcg: &mut Lcg, body: &mut BodyFn<'_>, out: &mut Vec<Sample>) 
     });
 }
 
-/// Fifty milliseconds of committed silence: a FLAC frame carries CRCs over
-/// bit-packed subframes and `lofty` reads the first frame for stream
-/// properties, so a metadata-only file is rejected. The *tags* are written
-/// per run by `metaflac` — the fixture carries no text. Produced once with:
+/// Fifty milliseconds of committed silence, so that the tags sit in a real
+/// stream: a FLAC frame carries CRCs over bit-packed subframes, too much to
+/// assemble by hand. The *tags* are written per run by `metaflac`; the
+/// fixture carries no text. Produced once with:
 ///
 /// ```text
 /// ffmpeg -f lavfi -i anullsrc=r=44100:cl=mono -t 0.05 \

@@ -1,8 +1,10 @@
-//! The one place `#[cfg]` lives. Two rules: every function is defined for
-//! every target, so callers never wrap a call site in `#[cfg]`; and anything
-//! decidable from a string is split out and testable on Linux ([`is_unc_string`]).
+//! Where platform differences belong. Two rules: a public function is defined
+//! for every target unless it is marked `#[cfg(unix)]`, so callers rarely wrap a
+//! call site in `#[cfg]`; and anything decidable from a string is split out and
+//! testable on Linux ([`is_unc_string`]).
 
 use std::ffi::OsString;
+use std::fs::TryLockError;
 use std::path::{Component, Path, PathBuf};
 
 /// The user's home directory. On Windows `%USERPROFILE%` is checked first:
@@ -62,7 +64,7 @@ const _: () = assert!(
 );
 
 /// Only `FILE_ATTRIBUTE_HIDDEN` counts, never System: cloud-sync clients set
-/// System on visible sync roots (Windows honours `desktop.ini` icons only
+/// System on visible sync roots (Windows honors `desktop.ini` icons only
 /// then), and the system files worth skipping (`$RECYCLE.BIN`,
 /// `pagefile.sys`) are Hidden too.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -526,18 +528,63 @@ impl Drop for ChildLimits {
     }
 }
 
-/// Spawn `command` with its CPU time capped at `cpu` and the memory it may
-/// allocate at `memory`, writing no core file: for a child that parses
-/// untrusted input ([`crate::extract::sandbox`]). Past the CPU limit
-/// the OS kills it; past the memory limit its allocations fail, which aborts
-/// it.
+/// Cap this process's CPU time at `cpu` and the memory it may allocate at
+/// `memory`, and write no core file: the child's half of [`spawn_limited`].
+/// Each limit is lowered to the hard one already in force. Memory is
+/// `RLIMIT_AS`: `RLIMIT_DATA` would count mimalloc's arena reservation the
+/// same way (it is mapped writable up front) and miss nothing more.
 ///
-/// Unix: `setrlimit` between fork and exec, so the limits hold from the
-/// child's first instruction, each lowered to the hard limit already in
-/// force. Memory is `RLIMIT_AS`: `RLIMIT_DATA` would count mimalloc's arena
-/// reservation the same way (it is mapped writable up front) and miss
-/// nothing more. On Linux the child also dies with the thread that spawned
-/// it (`PR_SET_PDEATHSIG`), so no parse outlives the process.
+/// On Linux this process then dies with the thread of process `parent` that
+/// spawned it, which waits on it until it exits, so an indexer that dies or
+/// is killed leaves no parse running. Windows: a no-op, its job holds them.
+pub fn limit_self(cpu: std::time::Duration, memory: u64, parent: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    for (resource, value) in [
+        (libc::RLIMIT_CPU, cpu.as_secs().max(1)),
+        (libc::RLIMIT_CORE, 0),
+        (
+            libc::RLIMIT_AS,
+            memory.saturating_add(RESERVED_ADDRESS_SPACE),
+        ),
+    ] {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: both calls get a valid `rlimit`; a failed read leaves it
+        // reading as unlimited.
+        unsafe { libc::getrlimit(resource, &mut limit) };
+        limit.rlim_max = limit.rlim_max.min(value as libc::rlim_t);
+        limit.rlim_cur = limit.rlim_max;
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let signal = libc::SIGKILL as libc::c_ulong;
+        // SAFETY: neither call touches memory.
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // A parent gone before that call sends no signal.
+        if unsafe { libc::getppid() } as u32 != parent {
+            return Err(std::io::Error::other("the parent process is gone"));
+        }
+    }
+    let _ = (cpu, memory, parent);
+    Ok(())
+}
+
+/// Spawn `command` with its CPU time capped at `cpu` and the memory it may
+/// allocate at `memory`, for a child that parses untrusted input
+/// ([`crate::extract::sandbox`]). Past the CPU limit the OS kills it; past
+/// the memory limit its allocations fail, which aborts it.
+///
+/// Unix: the child sets the limits on itself, so it must call [`limit_self`]
+/// before it reads any input. Set from here they would need a `pre_exec`
+/// hook, which makes std fork the whole indexer in place of `posix_spawn`:
+/// 1,500 audio files indexed for 23% less CPU without one.
 ///
 /// Windows: a job object of the child's own, with per-process memory
 /// (commit) and user-time limits, killing the child when [`ChildLimits`]
@@ -552,62 +599,7 @@ pub fn spawn_limited(
 ) -> std::io::Result<(std::process::Child, ChildLimits)> {
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-
-        let limits = [
-            (libc::RLIMIT_CPU, cpu.as_secs().max(1)),
-            (libc::RLIMIT_CORE, 0),
-            (
-                libc::RLIMIT_AS,
-                memory.saturating_add(RESERVED_ADDRESS_SPACE),
-            ),
-        ]
-        .map(|(resource, value)| {
-            let mut current = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            let hard = if unsafe { libc::getrlimit(resource, &mut current) } == 0 {
-                current.rlim_max
-            } else {
-                libc::RLIM_INFINITY
-            };
-            let value = (value as libc::rlim_t).min(hard);
-            (
-                resource,
-                libc::rlimit {
-                    rlim_cur: value,
-                    rlim_max: value,
-                },
-            )
-        });
-        #[cfg(target_os = "linux")]
-        let parent = std::process::id();
-        // SAFETY: only `setrlimit`, `prctl` and `getppid` run between fork
-        // and exec, and each is async-signal-safe.
-        unsafe {
-            command.pre_exec(move || {
-                for (resource, limit) in &limits {
-                    if libc::setrlimit(*resource, limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                // Killed with the thread that spawned it, which waits on it
-                // until it exits, so an indexer that dies or is killed leaves
-                // no parse running. A parent gone before this call is caught
-                // by the check after it.
-                #[cfg(target_os = "linux")]
-                {
-                    let signal = libc::SIGKILL as libc::c_ulong;
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, signal) != 0
-                        || libc::getppid() as u32 != parent
-                    {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
+        let _ = (cpu, memory);
         Ok((command.spawn()?, ChildLimits {}))
     }
     #[cfg(windows)]
@@ -666,11 +658,6 @@ pub fn spawn_limited(
         drop(child.stdin.take());
         Ok((child, limits))
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (cpu, memory);
-        Ok((command.spawn()?, ChildLimits {}))
-    }
 }
 
 /// The allocator every shipped binary, bench and timing probe installs.
@@ -688,11 +675,10 @@ pub fn spawn_limited(
 /// ```
 ///
 /// Why not glibc: it gives each thread a 64 MiB arena and never shrinks one
-/// below its high-water mark. A multi-million-file run settled at 985 MB RSS,
-/// 871 MB of it anonymous slack that `malloc_trim` could not coalesce (it
-/// returns only pages that are wholly free, and one live chunk pins 4 KiB).
-/// Capping arenas at 2 cut the floor to 146 MB but made indexing dramatically
-/// slower, because two arenas serialise every worker. mimalloc has
+/// below its high-water mark, so a multi-million-file run settled at 985 MB
+/// RSS, 871 MB of it slack that `malloc_trim` could not return (one live
+/// chunk pins its page). Capped at two arenas it settled at 146 MB, but they
+/// serialize every worker and indexing slowed dramatically. mimalloc has
 /// per-thread heaps with no lock on the fast path and decommits freed
 /// segments.
 ///
@@ -707,9 +693,9 @@ pub use mimalloc::MiMalloc as Allocator;
 pub fn release_free_heap() {
     // `libmimalloc-sys` binds this only behind its `extended` feature, which
     // adds the `cty` crate for one declaration, so it is declared here. The
-    // symbol is in the static library that crate links for `mimalloc`. It
-    // reaches only what mimalloc holds, not the system `malloc` the C
-    // libraries use (see `Allocator`).
+    // symbol is in the static library that crate links for `mimalloc`. Not
+    // reached: what the C libraries hold of the system `malloc` (see
+    // `Allocator`).
     extern "C" {
         /// `void mi_collect(bool force)`. C `_Bool` and Rust `bool` are the
         /// same one byte.
@@ -979,10 +965,10 @@ impl IndexLock {
             // An unwritable index directory is not a second instance: carry on.
             .map_err(|e| LockError::Unsupported(format!("{}: {}", path.display(), e)))?;
         lock_exclusive_nonblocking(&file).map_err(|e| match e {
-            LockAttempt::Held => LockError::Held {
+            TryLockError::WouldBlock => LockError::Held {
                 pid: read_recorded_pid(&path),
             },
-            LockAttempt::Unsupported(msg) => LockError::Unsupported(msg),
+            TryLockError::Error(e) => LockError::Unsupported(e.to_string()),
         })?;
         let lock = IndexLock {
             _file: file,
@@ -1054,37 +1040,22 @@ fn read_recorded_pid(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-enum LockAttempt {
-    Held,
-    Unsupported(String),
-}
-
 /// Nowhere near the PID at offset 0. The Unix arm has no equivalent: `flock`
 /// locks the open file description, not a byte range.
 #[cfg(windows)]
 const LOCK_BYTE_OFFSET: u64 = 1 << 63;
 
 #[cfg(unix)]
-fn lock_exclusive_nonblocking(file: &std::fs::File) -> Result<(), LockAttempt> {
-    use std::os::unix::io::AsRawFd;
-
+fn lock_exclusive_nonblocking(file: &std::fs::File) -> Result<(), TryLockError> {
     // `flock`, not `fcntl`: a POSIX record lock would be cancelled by any
     // `close` this process makes on the same inode (see
-    // `file_handling::index_file_set`). A `flock` belongs to the open file
-    // description and is immune to it.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::EWOULDBLOCK) => Err(LockAttempt::Held),
-        _ => Err(LockAttempt::Unsupported(err.to_string())),
-    }
+    // `file_handling::index_file_set`). A `flock`, which std's `try_lock`
+    // takes, belongs to the open file description and is immune to it.
+    file.try_lock()
 }
 
 #[cfg(windows)]
-fn lock_exclusive_nonblocking(file: &std::fs::File) -> Result<(), LockAttempt> {
+fn lock_exclusive_nonblocking(file: &std::fs::File) -> Result<(), TryLockError> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1120,8 +1091,8 @@ fn lock_exclusive_nonblocking(file: &std::fs::File) -> Result<(), LockAttempt> {
     }
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
-        Some(code) if code == ERROR_LOCK_VIOLATION as i32 => Err(LockAttempt::Held),
-        _ => Err(LockAttempt::Unsupported(err.to_string())),
+        Some(code) if code == ERROR_LOCK_VIOLATION as i32 => Err(TryLockError::WouldBlock),
+        _ => Err(TryLockError::Error(err)),
     }
 }
 
@@ -1229,11 +1200,6 @@ pub fn deny_read(dir: &Path) -> std::io::Result<()> {
         dir,
         &["/deny", &format!("{}:(OI)(CI)(RD)", current_user()?)],
     );
-    #[cfg(not(any(unix, windows)))]
-    let denied: std::io::Result<()> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "deny_read is not supported on this target",
-    ));
     denied?;
     if std::fs::read_dir(dir).is_ok() {
         restore_read(dir).ok();
@@ -1256,11 +1222,6 @@ pub fn restore_read(dir: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         icacls(dir, &["/remove:d", &current_user()?])
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = dir;
-        Ok(())
     }
 }
 

@@ -95,12 +95,7 @@ impl WildcardPattern {
         text: &str,
         case_insensitive: bool,
     ) -> (usize, Option<Range<usize>>) {
-        let mut found = self
-            .search(case_insensitive)
-            .find_iter(text)
-            .take(COUNT_CAP);
-        let first = found.next().map(|m| m.range());
-        (first.as_ref().map_or(0, |_| 1 + found.count()), first)
+        count_and_first(self.search(case_insensitive), text)
     }
 }
 
@@ -271,12 +266,35 @@ impl TermPattern {
                 let pos = if case_insensitive {
                     Self::find_ascii_ci(text, &l.folded)?
                 } else {
-                    text.find(&l.text)?
+                    memchr::memmem::find(text.as_bytes(), l.text.as_bytes())?
                 };
                 Some(pos..pos + l.text.len())
             }
             TermPattern::Wildcard(w) => w.search(case_insensitive).find(text).map(|m| m.range()),
         }
+    }
+
+    /// The filename pass's rank for one file, and the range that matched: 1
+    /// and 2 the whole name, 3 and 4 part of it, 9 and 10 the path, each pair
+    /// as typed and then in any case. `path` is `None` with the path tiers
+    /// off. The name is first searched in any case, because a miss there rules
+    /// out all four of its ranks: most rows of a term that names a folder
+    /// match by path alone.
+    pub fn file_rank(&self, name: &str, path: Option<&str>) -> Option<(u8, Range<usize>)> {
+        if let Some(any_case) = self.find_first(name, true) {
+            return Some(if self.whole_match(name, false) {
+                (1, 0..name.len())
+            } else if self.whole_match(name, true) {
+                (2, 0..name.len())
+            } else if let Some(as_typed) = self.find_first(name, false) {
+                (3, as_typed)
+            } else {
+                (4, any_case)
+            });
+        }
+        let path = path?;
+        let as_typed = self.find_first(path, false).map(|r| (9, r));
+        as_typed.or_else(|| self.find_first(path, true).map(|r| (10, r)))
     }
 }
 
@@ -376,23 +394,23 @@ impl RegexQuery {
     /// in one sweep. Against a count and then a second search for the first
     /// (`searchtime`, cargo registry): within noise to 3% faster.
     pub fn count_and_first(&self, text: &str) -> (usize, Option<Range<usize>>) {
-        let mut found = self.re.find_iter(text).take(COUNT_CAP);
-        let first = found.next().map(|m| m.range());
-        (first.as_ref().map_or(0, |_| 1 + found.count()), first)
+        count_and_first(&self.re, text)
     }
+}
+
+/// The one sweep behind both `count_and_first` methods.
+fn count_and_first(re: &Regex, text: &str) -> (usize, Option<Range<usize>>) {
+    let mut found = re.find_iter(text).take(COUNT_CAP);
+    let first = found.next().map(|m| m.range());
+    (first.as_ref().map_or(0, |_| 1 + found.count()), first)
 }
 
 /// Cap a match range at `max_len` bytes, aligned back to a char boundary but
 /// never below its start: a greedy regex can match megabytes, and the snippet
 /// window wants the start.
 pub fn clamp_match_range(text: &str, range: Range<usize>, max_len: usize) -> Range<usize> {
-    let end = range.end.min(range.start + max_len);
-    let end = if end > range.start {
-        text.floor_char_boundary(end).max(range.start)
-    } else {
-        end
-    };
-    range.start..end
+    let end = text.floor_char_boundary(range.end.min(range.start + max_len));
+    range.start..end.max(range.start)
 }
 
 #[cfg(test)]
@@ -622,15 +640,19 @@ mod tests {
         assert_eq!(TermPattern::find_ascii_ci("abc", ""), Some(0));
     }
 
-    /// The ladder in `search/cascade/passes.rs` `pass_filename` (ranks 1–4 on
-    /// the name, 9–10 on the path), with the case-insensitive find swappable.
+    /// Whether the filename pass ranks `p` by path too.
+    fn with_paths(p: &TermPattern) -> bool {
+        p.literal_char_count() >= crate::search::prefilter::TRIGRAM_FLOOR
+    }
+
+    /// [`TermPattern::file_rank`] spelled out: each rank tried in turn, with
+    /// the any-case find swappable.
     fn ladder(
         p: &TermPattern,
         name: &str,
         path: &str,
         find_ci: &dyn Fn(&str) -> Option<Range<usize>>,
     ) -> Option<(u8, Range<usize>)> {
-        let with_paths = p.literal_char_count() >= crate::search::prefilter::TRIGRAM_FLOOR;
         if p.whole_match(name, false) {
             Some((1, 0..name.len()))
         } else if p.whole_match(name, true) {
@@ -639,7 +661,7 @@ mod tests {
             Some((3, r))
         } else if let Some(r) = find_ci(name) {
             Some((4, r))
-        } else if !with_paths {
+        } else if !with_paths(p) {
             None
         } else if let Some(r) = p.find_first(path, false) {
             Some((9, r))
@@ -684,7 +706,7 @@ mod tests {
             let p = literal(term);
             let needle = term.to_ascii_lowercase();
             for (name, path) in rows {
-                let shipped = ladder(&p, name, path, &|f| p.find_first(f, true));
+                let shipped = p.file_rank(name, with_paths(&p).then_some(path));
                 let reference = ladder(&p, name, path, &|f| {
                     folded_reference(&f.to_ascii_lowercase(), &needle)
                 });
@@ -693,6 +715,18 @@ mod tests {
             }
         }
         assert_eq!(ranks.into_iter().collect::<Vec<_>>(), [1, 2, 3, 4, 9, 10]);
+
+        // A wildcard has no folded form; its own any-case search stands in.
+        for stars in [
+            "rep*t", "Rep*rt*", "*.txt", "r*s*m*", "RÉS*É", "h*notes", "e*",
+        ] {
+            let p = TermPattern::build(&[part(stars, true)]).unwrap();
+            for (name, path) in rows {
+                let shipped = p.file_rank(name, with_paths(&p).then_some(path));
+                let reference = ladder(&p, name, path, &|f| p.find_first(f, true));
+                assert_eq!(shipped, reference, "{stars:?} against {path:?}");
+            }
+        }
     }
 
     #[test]

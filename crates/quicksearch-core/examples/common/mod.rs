@@ -82,6 +82,31 @@ pub fn evict(_tree: &Path, _db: Option<&Path>) -> (usize, u64) {
     (0, 0)
 }
 
+/// User plus system time this process and the children it has reaped (the
+/// extraction sandbox's) have used.
+#[cfg(unix)]
+pub fn cpu_time() -> Duration {
+    [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN]
+        .into_iter()
+        .flat_map(|who| {
+            // SAFETY: all-zero is a valid `rusage`, and the call only writes to it.
+            let usage = unsafe {
+                let mut usage: libc::rusage = std::mem::zeroed();
+                libc::getrusage(who, &mut usage);
+                usage
+            };
+            [usage.ru_utime, usage.ru_stime]
+        })
+        .map(|t| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000))
+        .sum()
+}
+
+/// Not measured off Unix.
+#[cfg(not(unix))]
+pub fn cpu_time() -> Duration {
+    Duration::ZERO
+}
+
 /// This process's I/O accounting, from `/proc/self/io`. `read_bytes` counts
 /// what reached the block layer (the disk, not the page cache); `syscr`
 /// separates "read a lot" from "read a little, many times". Filesystems that
@@ -240,7 +265,7 @@ pub const CHUNK: usize = 512;
 /// Output leaf pages per `'merge'` call, matching `FINALIZE_MERGE_PAGES`.
 pub const MERGE_PAGES: i64 = 1000;
 
-/// The page cache `PRAGMAS_INCREMENTAL` gives a reconcile, in MiB: the first
+/// The page cache `INCREMENTAL_CACHE_KIB` gives a reconcile, in MiB: the first
 /// row of a cache sweep.
 pub const SHIPPED_MIB: i64 = 4;
 
@@ -307,9 +332,9 @@ pub fn clone_arm(master: &Arm, tag: &str) -> Arm {
     }
 }
 
-/// Open `arm` on the coordinator's writer profile, `PRAGMAS_INCREMENTAL`,
-/// which a reconcile runs on. `open_existing(.., true)` would measure
-/// `PRAGMAS_FAST`'s 8 MiB page cache instead and flatter every figure.
+/// Open `arm` as the coordinator's writer, which a reconcile runs on.
+/// `open_existing(.., true)` would measure `WRITER_CACHE_KIB`'s 8 MiB page
+/// cache instead and flatter every figure.
 pub fn open(arm: &Arm) -> Connection {
     arm.with_key(|| {
         db::open::open_incremental_writer(&arm.path.to_string_lossy()).expect("open the copy")

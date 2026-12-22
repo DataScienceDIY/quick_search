@@ -11,7 +11,7 @@
 #   ./build.sh --installer     build the Windows installer instead of running
 #   ./build.sh -- <args>       pass everything after -- to the launched binary
 #
-# Anything the script does not recognise ends its own option parsing, so a bare
+# Anything the script does not recognize ends its own option parsing, so a bare
 # search term reaches the binary; use -- for arguments that look like flags.
 #
 # On a fresh Linux machine this installs the C toolchain, Perl and pkg-config
@@ -83,7 +83,7 @@ ensure_rust() {
 
 # Sets $missing to the space-separated tools that are absent. Probing for the
 # command rather than for a package keeps this identical across distributions
-# and honours toolchains installed outside the package manager.
+# and honors toolchains installed outside the package manager.
 #
 # Perl is not optional despite never being named in the source: rusqlite's
 # bundled-sqlcipher-vendored-openssl feature builds OpenSSL, whose Configure is

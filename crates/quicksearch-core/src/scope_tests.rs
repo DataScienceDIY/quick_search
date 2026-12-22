@@ -1,5 +1,5 @@
 use super::*;
-use crate::testutil::{touch, Scratch};
+use crate::testutil::{text_row, touch, Scratch};
 use crate::walk::{walk_indexable_files, WalkEvent};
 use rusqlite::OptionalExtension;
 use std::collections::HashSet;
@@ -14,14 +14,12 @@ fn empty_db(dir: &Path) -> PathBuf {
 
 /// Every file the walker actually emits under `config`'s single root.
 fn walked(config: &Config, db: &Path) -> HashSet<PathBuf> {
-    let root = config.paths.indexing_paths[0].clone();
     walk_indexable_files(
-        &[root],
+        &config.paths.indexing_paths[0],
         config.indexing.include_hidden,
         IgnoreSet::compile(&config.indexing.ignore_patterns).unwrap(),
         db.to_str().unwrap(),
         config.clone(),
-        Arc::new(Registry::default_set()),
         Arc::new(AtomicBool::new(false)),
         2,
     )
@@ -42,14 +40,8 @@ fn seed(conn: &mut Connection, paths: &[PathBuf]) {
         repo::insert_file(
             &tx,
             &repo::NewFile {
-                name,
-                parent,
-                size: 1,
-                mtime: 1,
-                mime: Some("text/plain"),
-                ftype: crate::mime::FileType::TEXT,
-                hash: None,
                 needs_content: false,
+                ..text_row(parent, name)
             },
         )
         .unwrap()
@@ -74,7 +66,6 @@ struct LogPrune {
     conn: Connection,
     narrowed: Config,
     work: IndexWork,
-    registry: Registry,
     _db_dir: Scratch,
     _root: Scratch,
 }
@@ -102,7 +93,6 @@ impl LogPrune {
             conn,
             narrowed,
             work,
-            registry: Registry::default_set(),
             _db_dir: db_dir,
             _root: root,
         }
@@ -113,15 +103,7 @@ impl LogPrune {
     }
 
     fn advance(&mut self, cursor: &mut WorkCursor, deadline: Instant, cancel: &AtomicBool) {
-        advance(
-            &mut self.conn,
-            &self.narrowed,
-            &self.registry,
-            cursor,
-            deadline,
-            cancel,
-        )
-        .unwrap();
+        advance(&mut self.conn, &self.narrowed, cursor, deadline, cancel).unwrap();
     }
 }
 
@@ -195,6 +177,8 @@ fn a_root_is_never_filtered_but_its_children_still_are() {
     config.indexing.ignore_patterns = vec![root.to_string_lossy().into_owned()];
     let scope = Scope::from_config(&config).unwrap();
     assert!(!scope.covers(&root, &root.join("keep.txt")));
+    let emitted = walked(&config, &empty_db(&db_dir));
+    assert!(emitted.is_empty(), "{emitted:?}");
 }
 
 /// Containment as `upsert_path` asks it: by whole components, innermost root
@@ -363,7 +347,7 @@ fn stamped(tag: &str, roots: &[String]) -> (Connection, Scratch) {
     let dir = Scratch::dir(tag);
     let db = empty_db(&dir);
     let conn = crate::db::open_existing(db.to_str().unwrap(), true).unwrap();
-    crate::indexing::IndexingService::stamp_reconciled(&conn, &Config::default(), roots).unwrap();
+    record_config(&conn, &Config::default(), roots).unwrap();
     (conn, dir)
 }
 
@@ -430,9 +414,8 @@ fn hold_offline_roots_changes_nothing_without_recorded_roots() {
 }
 
 /// What [`outstanding_work`] owes the default config over one root, against
-/// a record of that same config except `maximum_text_file_size`, recorded as
-/// `cap` (no row for `None`).
-fn owed_with_recorded_cap(tag: &str, cap: Option<&str>) -> IndexWork {
+/// a record of that same config with `from` spelled `to`.
+fn owed_with_record(tag: &str, from: &str, to: &str) -> IndexWork {
     let dir = Scratch::canonical(tag);
     let db_path = empty_db(&dir);
     let db = db_path.to_str().unwrap();
@@ -440,18 +423,10 @@ fn owed_with_recorded_cap(tag: &str, cap: Option<&str>) -> IndexWork {
     let config = with_roots(&[&root]);
     let roots: Vec<String> = config.normalized_indexing_paths().into_iter().collect();
     let conn = crate::db::open_existing(db, true).unwrap();
-    crate::indexing::IndexingService::stamp_reconciled(&conn, &config, &roots).unwrap();
-    let changed = match cap {
-        Some(cap) => conn.execute(
-            "UPDATE config_validation SET value = ?1 WHERE key = 'maximum_text_file_size'",
-            [cap],
-        ),
-        None => conn.execute(
-            "DELETE FROM config_validation WHERE key = 'maximum_text_file_size'",
-            [],
-        ),
-    };
-    assert_eq!(changed.unwrap(), 1, "the stamp records the cap");
+    record_config(&conn, &config, &roots).unwrap();
+    let record = repo::get_info(&conn, ROW_RULES).unwrap().unwrap();
+    assert!(record.contains(from), "{from:?} is not in {record}");
+    repo::set_info(&conn, ROW_RULES, &record.replace(from, to)).unwrap();
     drop(conn);
     outstanding_work(db, &config).unwrap()
 }
@@ -461,26 +436,50 @@ fn owed_with_recorded_cap(tag: &str, cap: Option<&str>) -> IndexWork {
 /// from the record alone.
 #[test]
 fn a_recorded_cap_below_the_config_is_owed_a_content_pass() {
-    let owed = owed_with_recorded_cap("cap-raised", Some("1024"));
+    let cap = Config::default().processing.maximum_text_file_size;
+    let owed = owed_with_record("cap-raised", &cap.to_string(), "1024");
     assert!(owed.reconcile_content, "{:?}", owed);
     assert!(owed.touches_index());
 }
 
-/// An index from before the cap was recorded has nothing to differ from.
+/// A record that cannot be read keeps the configured settings rather than
+/// reading as some other ones, which would drop roots and restate rows.
 #[test]
-fn an_unrecorded_cap_reads_as_unchanged() {
-    let owed = owed_with_recorded_cap("cap-unrecorded", None);
+fn an_unreadable_record_is_ignored() {
+    let cap = Config::default()
+        .processing
+        .maximum_text_file_size
+        .to_string();
+    for garbage in ["x", "-1", "", "1e6", "[]"] {
+        let owed = owed_with_record("cap-garbage", &cap, garbage);
+        assert!(owed.is_empty(), "{:?} read as {:?}", garbage, owed);
+    }
+    let owed = owed_with_record("cap-unnamed", "maximum_text_file_size", "retired");
     assert!(owed.is_empty(), "{:?}", owed);
 }
 
-/// Garbage in the record keeps the configured cap rather than reading as
-/// some other one and restating rows.
+/// Every setting comes back as it was recorded, whatever its text holds, and
+/// so do the two recorded when the index was created.
 #[test]
-fn a_non_numeric_recorded_cap_is_ignored() {
-    for garbage in ["x", "-1", "", "1e6"] {
-        let owed = owed_with_recorded_cap("cap-garbage", Some(garbage));
-        assert!(owed.is_empty(), "{:?} read as {:?}", garbage, owed);
-    }
+fn the_record_returns_every_setting_it_was_given() {
+    let dir = Scratch::dir("record");
+    let db = empty_db(&dir);
+    let conn = crate::db::open_existing(db.to_str().unwrap(), true).unwrap();
+    let unrun = stored_config(&conn, &Config::default()).unwrap();
+    assert_eq!(unrun, Config::default(), "no run has recorded anything");
+
+    let mut built = Config::default();
+    built.indexing.include_hidden = !built.indexing.include_hidden;
+    built.indexing.ignore_patterns = vec!["b\n\"c\"".into(), "a'''".into(), String::new()];
+    built.indexing.content_extensions = Vec::new();
+    built.processing.maximum_text_file_size = i64::MAX as u64;
+    let roots = ["/new\nline".to_string(), "/z".into(), "/é".into()];
+    record_config(&conn, &built, &roots).unwrap();
+    built.paths.indexing_paths = roots.to_vec();
+    let mut asking = Config::default();
+    asking.processing.hash_length *= 2;
+    asking.processing.compact_text_index = !asking.processing.compact_text_index;
+    assert_eq!(stored_config(&conn, &asking).unwrap(), built);
 }
 
 /// A cloud placeholder's NA row records nothing that tells it from a file
@@ -490,8 +489,8 @@ fn a_non_numeric_recorded_cap_is_ignored() {
 #[cfg(windows)]
 #[test]
 fn a_reconciled_offline_file_goes_pending_and_the_content_pass_leaves_it_unread() {
-    use crate::file_handling::{store_extracted, ContentOutcome, ExtractCursor};
-    use crate::walk::TryNext;
+    use crate::file_handling::{store_extracted, ContentOutcome};
+    use std::sync::mpsc::TryRecvError;
 
     let root = Scratch::canonical("offline-reconcile");
     let file = root.join("notes.txt");
@@ -515,12 +514,11 @@ fn a_reconciled_offline_file_goes_pending_and_the_content_pass_leaves_it_unread(
     narrowed.indexing.content_extensions = vec!["txt".into()];
     let work = crate::config::diff_actions(&config, &narrowed).work;
     assert!(work.reconcile_content, "{:?}", work);
-    let registry = Arc::new(Registry::default_set());
     let run = AtomicBool::new(false);
     let far = Instant::now() + Duration::from_secs(60);
     let mut cursor = WorkCursor::new(work, &narrowed).unwrap();
     while !cursor.done() {
-        advance(&mut conn, &narrowed, &registry, &mut cursor, far, &run).unwrap();
+        advance(&mut conn, &narrowed, &mut cursor, far, &run).unwrap();
     }
     assert_eq!(state(&conn), repo::STATE_PENDING, "the row wants content");
     drop(conn);
@@ -528,8 +526,7 @@ fn a_reconciled_offline_file_goes_pending_and_the_content_pass_leaves_it_unread(
     let stop = Arc::new(AtomicBool::new(false));
     let mut pass = crate::content::extract_content(
         db,
-        &ExtractCursor::for_root(&root.to_string_lossy()),
-        registry,
+        RootRange::for_root(&root.to_string_lossy()),
         narrowed,
         stop.clone(),
         1,
@@ -537,9 +534,9 @@ fn a_reconciled_offline_file_goes_pending_and_the_content_pass_leaves_it_unread(
     let mut rows = Vec::new();
     loop {
         match pass.try_next() {
-            TryNext::Item(row) => rows.push(row),
-            TryNext::Empty => std::thread::sleep(Duration::from_millis(1)),
-            TryNext::Finished => break,
+            Ok(row) => rows.push(row),
+            Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
+            Err(TryRecvError::Disconnected) => break,
         }
     }
     assert!(pass.finish());
@@ -548,9 +545,8 @@ fn a_reconciled_offline_file_goes_pending_and_the_content_pass_leaves_it_unread(
     // file was read.
     assert_eq!(rows[0].outcome, ContentOutcome::NotApplicable);
 
-    let writer = std::sync::Mutex::new(crate::db::open_existing(db, true).unwrap());
-    let writer = Arc::new(writer);
+    let writer = crate::db::open_existing(db, true).unwrap();
     let mut encoder = repo::DocEncoder::new().unwrap();
     store_extracted(&writer, &rows, &stop, far, &mut encoder).unwrap();
-    assert_eq!(state(&crate::lock_ok(&writer)), repo::STATE_NA);
+    assert_eq!(state(&writer), repo::STATE_NA);
 }

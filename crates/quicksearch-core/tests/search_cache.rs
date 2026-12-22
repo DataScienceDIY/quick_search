@@ -4,12 +4,14 @@
 //! which is where it can silently do nothing: the ceiling is resolved inside
 //! `open_search_reader` from the per-root counts a completed run stores and a
 //! process-global, and a break anywhere along that path leaves a connection
-//! quietly running on the read-only profile's 4 MiB with every test still
-//! green. That a completed run stores counts equal to its rows is asserted in
+//! quietly running on `READER_CACHE_KIB`'s 4 MiB with every test still green.
+//! That a completed run stores counts equal to its rows is asserted in
 //! `tests/full_index.rs`.
 //!
 //! Its own integration binary, with one `#[test]`, because it sets the
 //! process-global key and cache override; see `tests/encrypted.rs`.
+
+use std::path::Path;
 
 use quicksearch_core::db;
 use quicksearch_core::db::repo::RootCounts;
@@ -19,21 +21,18 @@ use quicksearch_core::db::schema::{
 use quicksearch_core::testutil::{measurement_key, seed_index, Scratch, SeedSpec};
 
 /// Enough files that the recommendation clears the floor and is derived rather
-/// than clamped: at 150 B/file, 16 MiB is reached around 112k. `seed_index`
-/// stores that count, as a run over the index would. Seeded without content:
-/// the FTS write is the slow part and this measures nothing about it.
+/// than clamped: at 132 B/file, 16 MiB is reached around 127k.
 const FILES: usize = 150_000;
 
-fn spec() -> SeedSpec {
-    SeedSpec {
-        files: FILES,
-        // No document bodies at all; `content_every` past `files` never fires.
-        content_every: FILES + 1,
-        commit_every: 25_000,
-        dup_every: 2,
-        dir_depth: 6,
+/// An index of a few rows that says it holds [`FILES`]: the ceiling is sized
+/// from the stored count, never from the rows.
+fn seed(path: &Path) {
+    let spec = SeedSpec {
+        files: 10,
         ..SeedSpec::default()
-    }
+    };
+    seed_index(path, &spec);
+    set_files(&path.to_string_lossy(), FILES);
 }
 
 /// Store `files` as the seed root's count, as a completed run does.
@@ -79,14 +78,13 @@ fn the_search_connection_opens_at_the_ceiling_it_was_sized_for() {
     // --- keyed, automatic -------------------------------------------------
     db::set_process_key(Some(measurement_key()));
     db::set_search_cache_override(None);
-    seed_index(&path, &spec());
+    seed(&path);
     let floor = recommended_search_cache_mib(0, true);
     let expected = recommended_search_cache_mib(FILES as i64, true);
     assert!(
         expected > floor,
-        "the corpus must be big enough to clear the floor, or this proves nothing"
+        "the count must be big enough to clear the floor, or this proves nothing"
     );
-    // `seed_index` stored the counts a completed run would.
     assert_eq!(
         opened_mib(&db_path),
         expected,
@@ -128,12 +126,12 @@ fn the_search_connection_opens_at_the_ceiling_it_was_sized_for() {
     db::set_search_cache_override(None);
 
     // --- plain, automatic -------------------------------------------------
-    // Same corpus, no key: an unencrypted index has no cliff and is held at a
+    // Same count, no key: an unencrypted index has no cliff and is held at a
     // flat ceiling by choice, for memory, however large the index is.
     let (_plain_dir, plain) = Scratch::db("searchcache-plain");
     let plain_path = plain.to_string_lossy().into_owned();
     db::set_process_key(None);
-    seed_index(&plain, &spec());
+    seed(&plain);
     assert_eq!(
         opened_mib(&plain_path),
         SEARCH_CACHE_PLAIN_MIB,

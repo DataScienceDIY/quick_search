@@ -6,8 +6,8 @@
 //! The extension sweep drives all three stages of `guess_mime_from_head`:
 //! `.bat` from the override table, most from `mime_guess`, the
 //! extensionless `README` from the text sniff; several resolve to
-//! `EXTRA_TEXT_MIMES` entries the plaintext extractor claims only by
-//! registration order.
+//! `EXTRA_TEXT_MIMES` entries, and `.m3u` is plaintext only because
+//! `extract::format_of` tries it before audio.
 
 use std::path::{Path, PathBuf};
 

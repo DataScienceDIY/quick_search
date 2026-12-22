@@ -5,7 +5,7 @@
 //!
 //! The term keeps the text as typed: whitespace runs become one space, quotes
 //! are stripped, parens are dropped and `AND`/`OR` are plain words. Operators
-//! glue their neighbours into one literal (`std::string`, `Re: meeting`,
+//! glue their neighbors into one literal (`std::string`, `Re: meeting`,
 //! `x := 5`), and a filter after whitespace still counts
 //! (`Re: type:Document`). A lex error degrades to "the whole input is the
 //! term". A recognized key with an invalid value is an error, which the
@@ -53,22 +53,29 @@ impl CascadeQuery {
     }
 }
 
-/// The recognized filter starting at `tokens[i]`, if one is there:
-/// `Word(key) Op [Op] (Word|Quoted)`, since the lexer emits `modified:>=x` as
-/// `Word Op(:) Op(>=) Word`. Returns the key, the effective operator, the
-/// value, whether the value is an unquoted word (quoted values keep `*`
-/// literal), and the index after the value.
-fn filter_at(tokens: &[(Token, Range<usize>)], i: usize) -> Option<(&str, Op, &str, bool, usize)> {
+/// The start of a recognized filter at `tokens[i]`, complete or still typed:
+/// `Word(key) Op [Op]`, since the lexer emits `modified:>=x` as
+/// `Word Op(:) Op(>=) Word`. Returns the key, the effective operator, and
+/// where the value would be. The search box's highlighter reads it too.
+pub fn filter_shape(tokens: &[(Token, Range<usize>)], i: usize) -> Option<(&str, Op, usize)> {
     let (Token::Word(key), Some((Token::Op(op1), _))) = (&tokens[i].0, tokens.get(i + 1)) else {
         return None;
     };
     if !is_filter_key(key) && !is_regex_key(key) {
         return None;
     }
-    let (op, value_idx) = match tokens.get(i + 2) {
-        Some((Token::Op(op2), _)) => (*op2, i + 3),
-        _ => (*op1, i + 2),
-    };
+    Some(match tokens.get(i + 2) {
+        Some((Token::Op(op2), _)) => (key, *op2, i + 3),
+        _ => (key, *op1, i + 2),
+    })
+}
+
+/// The recognized filter starting at `tokens[i]`, if one is there:
+/// [`filter_shape`] and a value. Returns the key, the effective operator, the
+/// value, whether the value is an unquoted word (quoted values keep `*`
+/// literal), and the index after the value.
+fn filter_at(tokens: &[(Token, Range<usize>)], i: usize) -> Option<(&str, Op, &str, bool, usize)> {
+    let (key, op, value_idx) = filter_shape(tokens, i)?;
     match &tokens.get(value_idx)?.0 {
         Token::Word(value) => Some((key, op, value, true, value_idx + 1)),
         Token::Quoted(value) => Some((key, op, value, false, value_idx + 1)),
@@ -77,7 +84,7 @@ fn filter_at(tokens: &[(Token, Range<usize>)], i: usize) -> Option<(&str, Op, &s
 }
 
 /// The literal chain starting at `tokens[i]`, if one starts there: its text
-/// and the index after it. Operators glue their neighbours, across whitespace
+/// and the index after it. Operators glue their neighbors, across whitespace
 /// too, so a chain is a run of words, quoted phrases, operators and `AND`/`OR`
 /// in which every adjacent pair has an operator. The text joins the tokens'
 /// texts with one space wherever the input had whitespace. A chain stops
@@ -122,8 +129,8 @@ pub fn split_for_cascade(input: &str) -> Result<CascadeQuery, TranslateError> {
     // NULs break SQLite text binding and the FTS5 query parser, so strip them.
     let input = input.replace('\0', "");
     let input = input.as_str();
-    let (tokens, err) = tokenize_spanned(input);
-    if err.is_some() {
+    let (tokens, unterminated) = tokenize_spanned(input);
+    if unterminated.is_some() {
         // Half-typed input: the whole raw string is the term.
         return Ok(CascadeQuery::term_only(input));
     }

@@ -26,11 +26,13 @@
 use std::alloc::{GlobalAlloc, Layout};
 
 // `Counting` wraps the allocator the shipped binaries install, so the figures
-// describe a real build. See `platform::Allocator`.
+// describe a real build. See `platform::Allocator`. Inflation differs: a
+// dev-dependency turns on flate2's zlib-rs here, while the shipped build
+// keeps miniz_oxide (zlib-rs was measured there and rejected).
 use quicksearch_core::platform::Allocator as Inner;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Instant;
 
 mod common;
@@ -100,7 +102,6 @@ fn take_mark() -> u64 {
 }
 
 use quicksearch_core::config::Config;
-use quicksearch_core::extract::Registry;
 use quicksearch_core::file_handling::decide_content;
 use quicksearch_core::testutil::{self, mib};
 
@@ -112,7 +113,7 @@ struct Candidate {
 
 /// Every file under `dir` an extractor claims and a run would not reject as
 /// oversize: exactly the set the content pass would be handed.
-fn candidates(dir: &Path, config: &Config, registry: &Registry) -> Vec<Candidate> {
+fn candidates(dir: &Path, config: &Config) -> Vec<Candidate> {
     let mut out = Vec::new();
     for entry in walkdir::WalkDir::new(dir)
         .into_iter()
@@ -130,7 +131,7 @@ fn candidates(dir: &Path, config: &Config, registry: &Registry) -> Vec<Candidate
         let Some(mime) = testutil::sniff(entry.path(), config.processing.hash_length) else {
             continue;
         };
-        if !registry.supports(mime) {
+        if !quicksearch_core::extract::supports(mime) {
             continue;
         }
         out.push(Candidate {
@@ -160,9 +161,8 @@ fn main() {
         .max(1);
 
     let config = Config::default();
-    let registry = Arc::new(Registry::default_set());
 
-    let found = candidates(&dir, &config, &registry);
+    let found = candidates(&dir, &config);
     if found.is_empty() {
         eprintln!(
             "extractprobe: nothing under {} is extractable",
@@ -195,7 +195,7 @@ fn main() {
     std::thread::scope(|s| {
         for _ in 0..workers {
             let (queue, next, worst) = (&queue, &next, &worst);
-            let (registry, config) = (registry.clone(), config.clone());
+            let config = config.clone();
             // One per worker, as the content pass does: the per-file figures
             // below are a worker's steady state, not its first file.
             let mut scratch = quicksearch_core::extract::Scratch::new(&config);
@@ -206,8 +206,7 @@ fn main() {
                     take_mark();
                 }
                 // Live through `take_mark`, so the cost excludes the result.
-                let _outcome =
-                    decide_content(&c.path, Some(c.mime), &registry, &config, &mut scratch);
+                let _outcome = decide_content(&c.path, Some(c.mime), &config, &mut scratch);
                 if per_file {
                     let cost = take_mark();
                     let mut w = worst

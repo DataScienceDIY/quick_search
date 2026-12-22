@@ -5,18 +5,17 @@
 //!
 //! One feeder thread owns the only database connection: a connection per
 //! worker would multiply SQLite's page cache by the pool size
-//! ([`crate::db::schema::PRAGMAS_WALK_READER`]).
+//! ([`crate::db::schema::WALK_READER_CACHE_KIB`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use crate::config::Config;
-use crate::extract::Registry;
-use crate::file_handling::{
-    decide_content, ContentOutcome, ExtractCursor, ExtractScope, RootRange,
-};
-use crate::walk::{try_recv_next, TryNext, WorkerStats};
+use crate::db::repo::PendingRow;
+use crate::file_handling::{decide_content, ContentOutcome, ExtractScope, RootRange};
+use crate::walk::WorkerStats;
 
 /// Finished rows waiting for the writer. Far shallower than the walk's 4096:
 /// a row carries up to `maximum_text_size` of text, so that depth would put
@@ -24,6 +23,7 @@ use crate::walk::{try_recv_next, TryNext, WorkerStats};
 const READY_CAP: usize = 32;
 
 /// Rows fetched but not yet claimed; bounds how far the feeder runs ahead.
+/// Holds the whole first page, so the count behind it starts at once.
 const QUEUE_AHEAD: usize = 256;
 
 const FEED_PAGE: usize = 128;
@@ -57,100 +57,24 @@ impl ExtractedRow {
     }
 }
 
-#[derive(Default)]
-struct Queue {
-    rows: Vec<crate::db::repo::PendingRow>,
-    /// Feeder mid-query, holding rows in neither the queue nor a worker;
-    /// without it a worker could see an empty queue between two pages and
-    /// declare the pass finished early.
-    feeding: bool,
-    /// The feeder has published its last page, or stopped.
-    feeder_done: bool,
-    done: bool,
-}
-
-struct Shared {
-    queue: Mutex<Queue>,
-    idle: Condvar,
-    /// What the range held when the pass began. Set by the feeder just
-    /// *behind* its first page, so the pool is never blocked on the scan;
-    /// never set if the feeder could not count.
-    totals: std::sync::OnceLock<ExtractScope>,
-}
-
-impl Shared {
-    /// Claim a row. `None` only when the queue is empty and the feeder is
-    /// finished: at that instant nobody is left who could add another row.
-    fn take(&self) -> Option<crate::db::repo::PendingRow> {
-        let mut q = crate::lock_ok(&self.queue);
-        loop {
-            if q.done {
-                return None;
-            }
-            if let Some(row) = q.rows.pop() {
-                // The feeder may be parked behind QUEUE_AHEAD.
-                self.idle.notify_all();
-                return Some(row);
-            }
-            if q.feeder_done && !q.feeding {
-                q.done = true;
-                self.idle.notify_all();
-                return None;
-            }
-            q = crate::wait_ok(&self.idle, q);
-        }
-    }
-
-    /// Claim the right to fetch one page; parks at [`QUEUE_AHEAD`] deep.
-    /// `false` once the pass is over.
-    fn claim_page(&self) -> bool {
-        let mut q = crate::lock_ok(&self.queue);
-        loop {
-            if q.done || q.feeder_done {
-                return false;
-            }
-            if q.rows.len() < QUEUE_AHEAD {
-                q.feeding = true;
-                return true;
-            }
-            q = crate::wait_ok(&self.idle, q);
-        }
-    }
-
-    /// Publish a page and clear the in-flight flag together, under one lock:
-    /// the indivisibility [`Shared::take`]'s end-of-pass test relies on.
-    fn finish_feed(&self, rows: Vec<crate::db::repo::PendingRow>, last_page: bool) {
-        let mut q = crate::lock_ok(&self.queue);
-        // Reversed: `take` pops from the back, and rows should reach workers
-        // in id order so a partial run leaves a contiguous prefix done.
-        q.rows.extend(rows.into_iter().rev());
-        q.feeding = false;
-        if last_page {
-            q.feeder_done = true;
-        }
-        self.idle.notify_all();
-    }
-
-    fn shutdown(&self) {
-        let mut q = crate::lock_ok(&self.queue);
-        q.done = true;
-        q.feeder_done = true;
-        self.idle.notify_all();
-    }
-}
-
 /// A running content pass; dropping it stops the workers and joins them.
 pub struct ContentPass {
     rx: Option<mpsc::Receiver<ExtractedRow>>,
+    /// The workers and the feeder.
     handles: Vec<JoinHandle<()>>,
-    feeder: Option<JoinHandle<()>>,
-    shared: Arc<Shared>,
+    /// What the range held when the pass began. Set by the feeder just
+    /// *behind* its first page, so the pool is never blocked on the scan;
+    /// never set if the feeder could not count.
+    totals: Arc<OnceLock<ExtractScope>>,
     stats: WorkerStats,
 }
 
 impl ContentPass {
-    pub fn try_next(&mut self) -> TryNext<ExtractedRow> {
-        try_recv_next(self.rx.as_ref())
+    /// The next finished row, if one is waiting; see
+    /// [`crate::walk::ParallelWalk::try_next`].
+    pub fn try_next(&mut self) -> Result<ExtractedRow, TryRecvError> {
+        let rx = self.rx.as_ref().ok_or(TryRecvError::Disconnected)?;
+        rx.try_recv()
     }
 
     /// Cloneable handle for reading pool activity.
@@ -161,85 +85,94 @@ impl ContentPass {
     /// The range's counts as they stood when the pass began. `None` until
     /// the feeder has counted, and forever if it could not.
     pub fn totals(&self) -> Option<ExtractScope> {
-        self.shared.totals.get().copied()
+        self.totals.get().copied()
     }
 
-    /// Join the workers; see [`crate::walk::ParallelWalk::finish`].
+    /// Join the pool; see [`crate::walk::ParallelWalk::finish`].
     pub fn finish(&mut self) -> bool {
-        // Dropping the receiver first releases any worker parked in `send`.
+        // Dropping the receiver ends a pass still running: each worker leaves
+        // at its next `send`, and the feeder once the last one is gone.
         self.rx = None;
-        self.shared.shutdown();
-        crate::join_all(self.handles.drain(..).chain(self.feeder.take()))
+        crate::join_all(self.handles.drain(..))
     }
 }
 
 impl Drop for ContentPass {
     fn drop(&mut self) {
-        self.shared.shutdown();
         self.finish();
     }
 }
 
-/// Page the root's pending rows into the queue from one read-only connection.
-/// A failed query ends the pass: the rows stay `content_state = 0` and the
-/// next run picks them up, the same outcome as being interrupted.
-fn feeder(shared: &Shared, db_path: &str, mut cursor: ExtractCursor, config: &Config) {
+/// Page the root's pending rows to the workers, in id order, from one
+/// read-only connection. A failed query ends the pass: the rows stay
+/// `content_state = 0` and the next run picks them up, the same outcome as
+/// being interrupted.
+///
+/// The pass ends when `rows` is dropped, so it is held to the end of the
+/// count: a pass that read as finished before would leave the writer to wait
+/// out the count in [`ContentPass::finish`].
+fn feeder(
+    rows: mpsc::SyncSender<PendingRow>,
+    totals: &OnceLock<ExtractScope>,
+    db_path: &str,
+    range: &RootRange,
+    config: &Config,
+) {
     let conn = match crate::db::open::open_walk_reader(db_path) {
         Ok(conn) => conn,
         Err(e) => {
             crate::log_warn!("content reader: {}", e);
-            shared.shutdown();
             return;
-        }
-    };
-
-    // The count runs behind the first page, so the pool never idles on a scan
-    // that only feeds a progress bar. The numerator can briefly run ahead,
-    // which `RootProgress` reports unclamped.
-    let mut counted = false;
-    let mut count_now = |conn: &rusqlite::Connection, range: &RootRange| {
-        if counted {
-            return;
-        }
-        counted = true;
-        match crate::file_handling::count_extract_scope(conn, range, config) {
-            Ok(totals) => {
-                let _ = shared.totals.set(totals);
-            }
-            Err(e) => crate::log_warn!("content reader: {}", e),
         }
     };
 
     let max_size = crate::file_handling::max_text_file_size(config);
-    while shared.claim_page() {
-        let page =
-            match crate::db::repo::pending_content_page(&conn, &cursor, max_size, FEED_PAGE as i64)
-            {
-                Ok(page) => page,
-                Err(e) => {
-                    crate::log_warn!("{}", e);
-                    shared.shutdown();
-                    return;
-                }
-            };
-        let last_page = page.len() < FEED_PAGE;
+    let mut last_id = 0;
+    loop {
+        let page = crate::db::repo::pending_content_page(
+            &conn,
+            range,
+            max_size,
+            last_id,
+            FEED_PAGE as i64,
+        );
+        let page = match page {
+            Ok(page) => page,
+            Err(e) => {
+                crate::log_warn!("{}", e);
+                return;
+            }
+        };
+        let (first_page, last_page) = (last_id == 0, page.len() < FEED_PAGE);
         if let Some(row) = page.last() {
-            cursor.last_id = row.file_id;
+            last_id = row.file_id;
         }
-        shared.finish_feed(page, last_page);
-        count_now(&conn, &cursor.range);
+        for row in page {
+            if rows.send(row).is_err() {
+                return;
+            }
+        }
+        // Behind the first page, so the pool never idles on a scan that only
+        // feeds a progress bar. The numerator can briefly run ahead, which
+        // `RootProgress` reports unclamped. An empty range counts too,
+        // reporting a known zero, not an unknown.
+        if first_page {
+            match crate::file_handling::count_extract_scope(&conn, range, config) {
+                Ok(counted) => {
+                    let _ = totals.set(counted);
+                }
+                Err(e) => crate::log_warn!("content reader: {}", e),
+            }
+        }
         if last_page {
             return;
         }
     }
-    // An empty range still counts, reporting a known zero, not an unknown.
-    count_now(&conn, &cursor.range);
 }
 
 fn worker(
-    shared: &Shared,
+    rows: &Mutex<mpsc::Receiver<PendingRow>>,
     tx: &mpsc::SyncSender<ExtractedRow>,
-    registry: &Registry,
     config: &Config,
     stop_flag: &Arc<AtomicBool>,
     stats: &WorkerStats,
@@ -249,19 +182,17 @@ fn worker(
     // stop that lands after any check still kills this worker's next sandbox
     // child (`extract::sandbox::KillMark`).
     let mut scratch = crate::extract::Scratch::new(config);
-    while let Some(row) = shared.take() {
+    loop {
+        // Not a `while let`, which would hold the lock through the
+        // extraction and leave one worker running at a time.
+        let Ok(row) = crate::lock_ok(rows).recv() else {
+            return;
+        };
         let _busy = stats.enter();
         if stop_flag.load(Ordering::Relaxed) {
-            shared.shutdown();
             return;
         }
-        let outcome = decide_content(
-            row.path.as_str(),
-            row.mime.as_deref(),
-            registry,
-            config,
-            &mut scratch,
-        );
+        let outcome = decide_content(row.path.as_str(), row.mime.as_deref(), config, &mut scratch);
         let sent = tx.send(ExtractedRow {
             file_id: row.file_id,
             path: row.path,
@@ -269,59 +200,54 @@ fn worker(
         });
         if sent.is_err() {
             // Receiver gone: the run was stopped or failed. Not an error.
-            shared.shutdown();
             return;
         }
     }
 }
 
-/// Extract every pending row under `cursor`'s range, in parallel. `workers`
-/// is the root's own count, clamped to 1..=64.
+/// Extract every pending row in `range`, in parallel. `workers` is the root's
+/// own count, clamped to 1..=64.
 pub fn extract_content(
     db_path: &str,
-    cursor: &ExtractCursor,
-    registry: Arc<Registry>,
+    range: RootRange,
     config: Config,
     stop_flag: Arc<AtomicBool>,
     workers: usize,
 ) -> ContentPass {
-    let shared = Arc::new(Shared {
-        queue: Mutex::new(Queue::default()),
-        idle: Condvar::new(),
-        totals: std::sync::OnceLock::new(),
-    });
-
+    let totals = Arc::new(OnceLock::new());
+    let (row_tx, row_rx) = mpsc::sync_channel(QUEUE_AHEAD);
+    let row_rx = Arc::new(Mutex::new(row_rx));
     let (tx, rx) = mpsc::sync_channel(READY_CAP);
     let stats = WorkerStats::new(workers.clamp(1, 64));
-    let handles = (0..stats.total())
+    let mut handles: Vec<_> = (0..stats.total())
         .map(|_| {
-            let (shared, tx) = (shared.clone(), tx.clone());
-            let (registry, config) = (registry.clone(), config.clone());
+            let (row_rx, tx, config) = (row_rx.clone(), tx.clone(), config.clone());
             let stop_flag = stop_flag.clone();
             let stats = stats.clone();
             crate::platform::spawn_worker("qs-extract", move || {
                 crate::platform::set_background_priority();
-                worker(&shared, &tx, &registry, &config, &stop_flag, &stats)
+                worker(&row_rx, &tx, &config, &stop_flag, &stats)
             })
         })
         .collect();
-    // The workers must hold the only senders, or `try_recv` never reports
-    // the end of the pass.
-    drop(tx);
+    // The workers must hold the only senders, or `try_recv` never reports the
+    // end of the pass, and the only handles on the row receiver, or a feeder
+    // parked in `send` outlives them.
+    drop((tx, row_rx));
 
     let feeder_handle = {
-        let (shared, db_path, cursor) = (shared.clone(), db_path.to_string(), cursor.clone());
+        let (totals, db_path) = (totals.clone(), db_path.to_string());
         crate::platform::spawn_worker("qs-feeder", move || {
             crate::platform::set_background_priority();
-            feeder(&shared, &db_path, cursor, &config)
+            feeder(row_tx, &totals, &db_path, &range, &config)
         })
     };
+    handles.push(feeder_handle);
 
     ContentPass {
         rx: Some(rx),
         handles,
-        feeder: Some(feeder_handle),
-        shared,
+        totals,
         stats,
     }
 }
@@ -334,8 +260,7 @@ mod tests {
     use crate::db::open_or_recreate;
     use crate::db::repo::{self, insert_file, NewFile};
     use crate::file_handling::{extract_scope_prepare, store_extracted, ExtractScope, Stored};
-    use crate::mime::FileType;
-    use crate::testutil::Scratch;
+    use crate::testutil::{text_row, Scratch};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -366,14 +291,11 @@ mod tests {
                 insert_file(
                     &tx,
                     &NewFile {
-                        name: f.file_name().unwrap().to_str().unwrap(),
-                        parent: &crate::file_handling::dir_to_db_parent(&d),
                         size: std::fs::metadata(&f).unwrap().len(),
-                        mtime: 1,
-                        mime: Some("text/plain"),
-                        ftype: FileType::TEXT,
-                        hash: None,
-                        needs_content: true,
+                        ..text_row(
+                            &crate::file_handling::dir_to_db_parent(&d),
+                            f.file_name().unwrap().to_str().unwrap(),
+                        )
                     },
                 )
                 .unwrap()
@@ -385,21 +307,18 @@ mod tests {
         s
     }
 
-    fn cursor_for(s: &Scratch, sub: &str) -> ExtractCursor {
-        ExtractCursor::for_root(tree(s).join(sub).to_str().unwrap())
+    fn range_for(s: &Scratch, sub: &str) -> RootRange {
+        RootRange::for_root(tree(s).join(sub).to_str().unwrap())
     }
 
-    fn writer(s: &Scratch) -> Arc<Mutex<rusqlite::Connection>> {
-        Arc::new(Mutex::new(
-            open_or_recreate(db(s).to_str().unwrap(), &Default::default()).unwrap(),
-        ))
+    fn writer(s: &Scratch) -> rusqlite::Connection {
+        open_or_recreate(db(s).to_str().unwrap(), &Default::default()).unwrap()
     }
 
     fn pass_with(s: &Scratch, sub: &str, workers: usize, stopped: bool) -> ContentPass {
         extract_content(
             db(s).to_str().unwrap(),
-            &cursor_for(s, sub),
-            Arc::new(Registry::default_set()),
+            range_for(s, sub),
             Config::default(),
             Arc::new(AtomicBool::new(stopped)),
             workers,
@@ -414,15 +333,15 @@ mod tests {
         let mut out = Vec::new();
         loop {
             match pass.try_next() {
-                TryNext::Item(row) => out.push(row),
-                TryNext::Empty => thread::sleep(std::time::Duration::from_millis(1)),
-                TryNext::Finished => return out,
+                Ok(row) => out.push(row),
+                Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(1)),
+                Err(TryRecvError::Disconnected) => return out,
             }
         }
     }
 
     /// Run a pass over `sub` and store every row it yields.
-    fn pass_and_store(s: &Scratch, sub: &str, conn: &Arc<Mutex<rusqlite::Connection>>) -> Stored {
+    fn pass_and_store(s: &Scratch, sub: &str, conn: &rusqlite::Connection) -> Stored {
         let mut pass = pass_for(s, sub, 2);
         let rows = drain(&mut pass);
         assert!(pass.finish());
@@ -448,19 +367,27 @@ mod tests {
         );
     }
 
+    /// Across pages too, so that a pass cut short leaves the last ids pending.
+    #[test]
+    fn rows_reach_the_workers_in_id_order() {
+        let s = seed("order", &[("r1", FEED_PAGE * 3)]);
+        let mut pass = pass_for(&s, "r1", 1);
+        let rows = drain(&mut pass);
+        assert_eq!(rows.len(), FEED_PAGE * 3);
+        assert!(rows.is_sorted_by_key(|r| r.file_id));
+    }
+
     #[test]
     fn the_pass_is_scoped_to_its_root_range() {
         let s = seed("scope", &[("r1", 3), ("r2", 3)]);
-        let conn_mutex = writer(&s);
+        let conn = writer(&s);
 
-        let scope =
-            extract_scope_prepare(&conn_mutex, &cursor_for(&s, "r1").range, &Config::default())
-                .unwrap();
+        let scope = extract_scope_prepare(&conn, &range_for(&s, "r1"), &Config::default()).unwrap();
         assert_eq!(scope.pending, 3, "only r1's files are in range");
         assert_eq!(scope.already_done, 0, "nothing extracted yet");
 
         assert_eq!(
-            pass_and_store(&s, "r1", &conn_mutex),
+            pass_and_store(&s, "r1", &conn),
             Stored {
                 consumed: 3,
                 written: 3,
@@ -470,15 +397,12 @@ mod tests {
         );
 
         let state = |name: &str| -> i64 {
-            conn_mutex
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT content_state FROM files WHERE parent || name = ?1",
-                    rusqlite::params![tree(&s).join(name).to_str().unwrap()],
-                    |r| r.get(0),
-                )
-                .unwrap()
+            conn.query_row(
+                "SELECT content_state FROM files WHERE parent || name = ?1",
+                rusqlite::params![tree(&s).join(name).to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap()
         };
         assert_eq!(state("r1/f0000.txt"), repo::STATE_DONE);
         assert_eq!(
@@ -487,7 +411,7 @@ mod tests {
             "out-of-range row untouched"
         );
 
-        let hits = crate::testutil::fts_count(&conn_mutex.lock().unwrap(), "sphinx");
+        let hits = crate::testutil::fts_count(&conn, "sphinx");
         assert_eq!(hits, 3);
     }
 
@@ -495,12 +419,10 @@ mod tests {
     #[test]
     fn a_recount_after_storing_reads_every_row_done() {
         let s = seed("recount", &[("r1", 3)]);
-        let conn_mutex = writer(&s);
-        pass_and_store(&s, "r1", &conn_mutex);
+        let conn = writer(&s);
+        pass_and_store(&s, "r1", &conn);
 
-        let scope =
-            extract_scope_prepare(&conn_mutex, &cursor_for(&s, "r1").range, &Config::default())
-                .unwrap();
+        let scope = extract_scope_prepare(&conn, &range_for(&s, "r1"), &Config::default()).unwrap();
         assert_eq!((scope.pending, scope.already_done), (0, 3));
     }
 
@@ -542,9 +464,9 @@ mod tests {
     /// `store_extracted` stops at its deadline but always gets at least one
     /// row down, so a caller looping on it cannot spin.
     #[test]
-    fn store_extracted_honours_its_deadline_but_always_makes_progress() {
+    fn store_extracted_honors_its_deadline_but_always_makes_progress() {
         let s = seed("deadline", &[("r1", 5)]);
-        let conn_mutex = writer(&s);
+        let conn = writer(&s);
         let mut pass = pass_for(&s, "r1", 2);
         let rows = drain(&mut pass);
         assert!(pass.finish());
@@ -554,7 +476,7 @@ mod tests {
         // A deadline already gone by: one row, then out.
         let past = Instant::now() - Duration::from_secs(1);
         assert_eq!(
-            store_extracted(&conn_mutex, &rows, &stop, past, &mut encoder()).unwrap(),
+            store_extracted(&conn, &rows, &stop, past, &mut encoder()).unwrap(),
             Stored {
                 consumed: 1,
                 written: 1,
@@ -564,7 +486,7 @@ mod tests {
         );
         let far = Instant::now() + Duration::from_secs(60);
         assert_eq!(
-            store_extracted(&conn_mutex, &rows[1..], &stop, far, &mut encoder()).unwrap(),
+            store_extracted(&conn, &rows[1..], &stop, far, &mut encoder()).unwrap(),
             Stored {
                 consumed: 4,
                 written: 4,
@@ -572,9 +494,7 @@ mod tests {
                 failed: Vec::new(),
             }
         );
-        let done: i64 = conn_mutex
-            .lock()
-            .unwrap()
+        let done: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM files WHERE content_state = 1",
                 [],
@@ -586,7 +506,7 @@ mod tests {
         // Stopped before it starts: nothing consumed.
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            store_extracted(&conn_mutex, &rows, &stop, far, &mut encoder()).unwrap(),
+            store_extracted(&conn, &rows, &stop, far, &mut encoder()).unwrap(),
             Stored::default()
         );
     }
@@ -599,7 +519,7 @@ mod tests {
     /// error is returned to end the run.
     fn failed_insert_rolls_back(tag: &str, table: &str, failed: bool) {
         let s = seed(tag, &[("r1", 2)]);
-        let conn_mutex = writer(&s);
+        let conn = writer(&s);
         let mut pass = pass_for(&s, "r1", 2);
         let mut rows = drain(&mut pass);
         assert!(pass.finish());
@@ -611,37 +531,27 @@ mod tests {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let far = Instant::now() + Duration::from_secs(60);
-        let count = |sql: &str| -> i64 {
-            conn_mutex
-                .lock()
-                .unwrap()
-                .query_row(sql, [], |r| r.get(0))
-                .unwrap()
-        };
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         let trigger = format!(
             "CREATE TRIGGER boom BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'boom'); END;"
         );
-        conn_mutex.lock().unwrap().execute_batch(&trigger).unwrap();
+        conn.execute_batch(&trigger).unwrap();
 
-        let err = store_extracted(&conn_mutex, &rows, &stop, far, &mut encoder()).unwrap_err();
+        let err = store_extracted(&conn, &rows, &stop, far, &mut encoder()).unwrap_err();
         assert!(err.starts_with("content indexing for "), "{err}");
         assert!(err.contains("boom"), "{err}");
         assert_eq!(
             count("SELECT COUNT(*) FROM files WHERE content_state = 0"),
             2
         );
-        let hits = crate::testutil::fts_count(&conn_mutex.lock().unwrap(), "sphinx");
+        let hits = crate::testutil::fts_count(&conn, "sphinx");
         assert_eq!(hits, 0, "no posting outlives the rollback");
         assert_eq!(count("SELECT COUNT(*) FROM documents_text"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM failed_files"), 0);
 
-        conn_mutex
-            .lock()
-            .unwrap()
-            .execute_batch("DROP TRIGGER boom;")
-            .unwrap();
+        conn.execute_batch("DROP TRIGGER boom;").unwrap();
         assert_eq!(
-            store_extracted(&conn_mutex, &rows, &stop, far, &mut encoder()).unwrap(),
+            store_extracted(&conn, &rows, &stop, far, &mut encoder()).unwrap(),
             Stored {
                 consumed: 2,
                 written: 2,
@@ -685,8 +595,8 @@ mod tests {
         let mut pass = pass_for(&s, "r1", 4);
         loop {
             match pass.try_next() {
-                TryNext::Item(_) | TryNext::Finished => break,
-                TryNext::Empty => thread::sleep(std::time::Duration::from_millis(1)),
+                Ok(_) | Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(1)),
             }
         }
         drop(pass); // must return, not deadlock
@@ -720,7 +630,7 @@ mod tests {
             if peak == 4 {
                 break;
             }
-            thread::sleep(std::time::Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(peak, 4, "every worker busy while the channel is full");
 

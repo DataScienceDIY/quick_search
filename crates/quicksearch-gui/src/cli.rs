@@ -26,7 +26,7 @@ use quicksearch_core::security::{derive_key, IndexKey};
 use quicksearch_core::textenc::{one_line, scrub_controls};
 use zeroize::Zeroizing;
 
-use crate::format::{fmt_mtime, group_thousands, human_size};
+use crate::format::{fmt_mtime, group_thousands, held_by, human_size};
 
 /// Scripting escape hatch. Caveat: other processes of the same user can read
 /// the environment, and exported variables end up in shell history.
@@ -88,11 +88,20 @@ read environment variables.";
 /// builds the one its process is for, and returns only when it could not
 /// start.
 pub fn maybe_run_cli(args: &[OsString]) -> Option<i32> {
+    if args.is_empty() {
+        return None;
+    }
+    let outcome = parse(args_from(args)).and_then(|command| {
+        match command {
+            Command::Query(cli) => run_query(&cli),
+            Command::Index => run_indexer(),
+            Command::Status { json } => run_status(json),
+        }
+        .map_err(|text| (2, text))
+    });
     // Write errors are ignored: there is no one left to tell.
-    Some(match parse(args_from(args))? {
-        Ok(Command::Query(cli)) => run_query(&cli),
-        Ok(Command::Index) => run_indexer(),
-        Ok(Command::Status { json }) => run_status(json),
+    Some(match outcome {
+        Ok(code) => code,
         Err((0, text)) => {
             let _ = writeln!(io::stdout(), "{}", text);
             0
@@ -135,44 +144,29 @@ enum Command {
     Status { json: bool },
 }
 
-/// What follows the first of `flag <value>` and `flag=<value>`: the value,
-/// or `None` when `arg` is neither spelling of `flag`. A `flag` with nothing
-/// after it has the value `None`.
-fn flag_value(
-    arg: &str,
-    flag: &str,
-    rest: &mut impl Iterator<Item = String>,
-) -> Option<Option<String>> {
-    if arg == flag {
-        return Some(rest.next());
+/// The value of `arg`, a flag that takes one: after its `=`, or else the next
+/// argument.
+fn flag_value(arg: &str, rest: &mut impl Iterator<Item = String>) -> Option<String> {
+    match arg.split_once('=') {
+        Some((_, value)) => Some(value.to_string()),
+        None => rest.next(),
     }
-    let value = arg.strip_prefix(flag)?.strip_prefix('=')?;
-    Some(Some(value.to_string()))
 }
 
-/// `None` only for an empty argv; `Err((0, text))` for --help and
-/// --version; `Err((2, message))` for a usage error, with the usage
-/// appended. Flags lead: before the first term any other dash-argument is
-/// an error, `--` makes every later argument a term, and from the first
-/// term on dash-words are terms too. `--index` is a command of its own: it
-/// stands alone or is a usage error. So is `--status`, which takes `--json`
-/// alone, before or after it.
-fn parse(args: Vec<String>) -> Option<Result<Command, (i32, String)>> {
-    if args.is_empty() {
-        return None;
-    }
-    let usage = |message: &str| Some(Err((2, format!("{}\n\n{}", message, USAGE))));
-    if args.first().is_some_and(|a| a == "--index") {
-        return if args.len() == 1 {
-            Some(Ok(Command::Index))
-        } else {
-            usage("--index takes no other argument")
-        };
-    }
+/// `Err((0, text))` for --help and --version; `Err((2, message))` for a usage
+/// error, with the usage appended. Flags lead: before the first term any
+/// other dash-argument is an error, `--` makes every later argument a term,
+/// and from the first term on dash-words are terms too. `--index` is a
+/// command of its own: it stands alone or is a usage error. So is
+/// `--status`, which takes `--json` alone, before or after it.
+fn parse(args: Vec<String>) -> Result<Command, (i32, String)> {
+    let usage = |message: &str| Err((2, format!("{}\n\n{}", message, USAGE)));
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["--status"] => return Some(Ok(Command::Status { json: false })),
+        ["--index"] => return Ok(Command::Index),
+        ["--index", ..] => return usage("--index takes no other argument"),
+        ["--status"] => return Ok(Command::Status { json: false }),
         ["--status", "--json"] | ["--json", "--status"] => {
-            return Some(Ok(Command::Status { json: true }))
+            return Ok(Command::Status { json: true })
         }
         ["--status", ..] => return usage("--status takes no argument but --json"),
         _ => {}
@@ -190,12 +184,9 @@ fn parse(args: Vec<String>) -> Option<Result<Command, (i32, String)>> {
         };
         match arg.as_str() {
             "--" => break it.collect(),
-            "-h" | "--help" => return Some(Err((0, USAGE.to_string()))),
+            "-h" | "--help" => return Err((0, USAGE.to_string())),
             "-V" | "--version" => {
-                return Some(Err((
-                    0,
-                    format!("QuickSearch {}", crate::version::BUILD_ID),
-                )));
+                return Err((0, format!("QuickSearch {}", crate::version::BUILD_ID)));
             }
             "--fuzzy" => fuzzy = true,
             "--long" => long = true,
@@ -204,14 +195,14 @@ fn parse(args: Vec<String>) -> Option<Result<Command, (i32, String)>> {
             "--status" => return usage("--status takes no argument but --json"),
             other if other == "--limit" || other.starts_with("--limit=") => {
                 // `NonZeroUsize` refuses 0 as well as anything past `usize::MAX`.
-                let value = flag_value(other, "--limit", &mut it).flatten();
+                let value = flag_value(other, &mut it);
                 let Some(n) = value.and_then(|v| v.parse().ok()) else {
                     return usage("--limit requires a positive number");
                 };
                 limit = Some(n);
             }
             other if other == "--path" || other.starts_with("--path=") => {
-                let value = flag_value(other, "--path", &mut it).flatten();
+                let value = flag_value(other, &mut it);
                 let Some(dir) = value.filter(|v| !v.is_empty()) else {
                     return usage("--path requires a folder");
                 };
@@ -233,14 +224,23 @@ fn parse(args: Vec<String>) -> Option<Result<Command, (i32, String)>> {
     if json && long {
         return usage("--json and --long are two forms of one output; give one");
     }
-    Some(Ok(Command::Query(Cli {
+    Ok(Command::Query(Cli {
         query: terms.join(" "),
         fuzzy,
         limit,
         long,
         json,
         path,
-    })))
+    }))
+}
+
+/// The message for an index that cannot be opened, `detail` saying why.
+fn no_usable_index(db_path: &Path, detail: &str) -> String {
+    format!(
+        "No usable index at {}; run the GUI or `quicksearch --index` to build it.\n({})",
+        db_path.display(),
+        detail
+    )
 }
 
 /// Unlocks a protected index: keychain → `QUICKSEARCH_PASSWORD` (an empty
@@ -382,32 +382,26 @@ fn resolve_key_for_terminal(security: &SecurityConfig, db_path: &str) -> Result<
 /// `--index`: the indexer with no window. Indexes the configured folders and
 /// keeps the index current, as the GUI does in automatic mode, until a
 /// termination signal stops it the way closing the window stops the GUI
-/// ([`quicksearch_core::shutdown`]). Returns only when it could not start.
+/// ([`quicksearch_core::shutdown`]). Returns only when it could not start: 1
+/// when another process holds the index.
 ///
 /// The process is the index's one writer: it takes the instance lock, so it
 /// and a GUI never index the same file. It leaves SQLite's `-wal` and `-shm`
 /// files in place between writes and at exit ([`db::keep_sidecars`]), which a
 /// search needs when it runs where it cannot write the index's folder.
-fn run_indexer() -> i32 {
-    let mut config = match Config::load() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "config: {}", e);
-            return 2;
-        }
-    };
+fn run_indexer() -> Result<i32, String> {
+    let mut config = Config::load().map_err(|e| format!("config: {}", e))?;
     let db_path = config.resolved_database_path();
     match IndexLock::hold(&db_path) {
         Ok(()) => {}
         Err(LockError::Held { pid }) => {
-            let holder = pid.map_or_else(String::new, |pid| format!(" (process {})", pid));
             let _ = writeln!(
                 io::stderr(),
                 "QuickSearch is already running on the index at {}{}; only one process may write it.",
                 db_path.display(),
-                holder
+                held_by(pid)
             );
-            return 1;
+            return Ok(1);
         }
         // As the GUI: a filesystem that cannot lock is no reason not to index.
         Err(LockError::Unsupported(why)) => {
@@ -419,10 +413,7 @@ fn run_indexer() -> i32 {
         }
     }
     if config.security.password_protected {
-        if let Err(e) = resolve_key_for_terminal(&config.security, &db_path.to_string_lossy()) {
-            let _ = writeln!(io::stderr(), "{}", e);
-            return 2;
-        }
+        resolve_key_for_terminal(&config.security, &db_path.to_string_lossy())?;
     }
     // Before the coordinator opens its first connection.
     db::keep_sidecars();
@@ -430,19 +421,12 @@ fn run_indexer() -> i32 {
     // Stop button indexes here all the same. Nothing writes the file back.
     config.indexing.auto_index = true;
     let folders = config.paths.indexing_paths.len();
-    let coordinator = match IndexCoordinator::start(config, Arc::new(|| {})) {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "indexer: {}", e);
-            return 2;
-        }
-    };
+    let coordinator =
+        IndexCoordinator::start(config, Arc::new(|| {})).map_err(|e| format!("indexer: {}", e))?;
     // Without the handler a signal would end the process mid-write, with a
     // sandbox child left running: that is no way to run unattended.
-    if let Err(e) = quicksearch_core::shutdown::install_signal_handler(coordinator) {
-        let _ = writeln!(io::stderr(), "indexer: {}", e);
-        return 2;
-    }
+    quicksearch_core::shutdown::install_signal_handler(Arc::new(coordinator))
+        .map_err(|e| format!("indexer: {}", e))?;
     quicksearch_core::log_info!(
         "Indexing {} folder(s) into {}; SIGTERM or SIGINT stops it",
         folders,
@@ -456,37 +440,17 @@ fn run_indexer() -> i32 {
 
 /// `--status`: what the index holds, read without a lock or a write, so it
 /// runs beside an indexer and where it may only read the index's folder.
-fn run_status(json: bool) -> i32 {
-    let config = match Config::load() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "config: {}", e);
-            return 2;
-        }
-    };
+fn run_status(json: bool) -> Result<i32, String> {
+    let config = Config::load().map_err(|e| format!("config: {}", e))?;
     let db_path = config.resolved_database_path();
-    let no_index = |e: &str| {
-        let _ = writeln!(
-            io::stderr(),
-            "No usable index at {}; run the GUI or `quicksearch --index` to build it.\n({})",
-            db_path.display(),
-            e
-        );
-        2
-    };
     if config.security.password_protected {
         if !db_path.exists() {
-            return no_index("there is no file there");
+            return Err(no_usable_index(&db_path, "there is no file there"));
         }
-        if let Err(e) = resolve_key_for_terminal(&config.security, &db_path.to_string_lossy()) {
-            let _ = writeln!(io::stderr(), "{}", e);
-            return 2;
-        }
+        resolve_key_for_terminal(&config.security, &db_path.to_string_lossy())?;
     }
-    let status = match quicksearch_core::cli::index_status(&db_path.to_string_lossy()) {
-        Ok(s) => s,
-        Err(e) => return no_index(&e),
-    };
+    let status = quicksearch_core::cli::index_status(&db_path.to_string_lossy())
+        .map_err(|e| no_usable_index(&db_path, &e))?;
     // The index with its write-ahead log, which holds what a running indexer
     // has written since its last checkpoint.
     let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
@@ -498,7 +462,7 @@ fn run_status(json: bool) -> i32 {
     } else {
         print_status(&mut io::stdout().lock(), &db_path.to_string_lossy(), bytes, &status)
     };
-    exit_code(&printed)
+    Ok(exit_code(&printed))
 }
 
 /// `--status` for a reader: one line a figure.
@@ -539,67 +503,34 @@ fn print_status_json(
     writeln!(out, "{}", line)
 }
 
-fn run_query(cli: &Cli) -> i32 {
-    let config = match Config::load() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "config: {}", e);
-            return 2;
-        }
-    };
+fn run_query(cli: &Cli) -> Result<i32, String> {
+    let config = Config::load().map_err(|e| format!("config: {}", e))?;
     let db_path = config.resolved_database_path();
     if config.security.password_protected {
         if !db_path.exists() {
-            let _ = writeln!(
-                io::stderr(),
-                "No usable index at {}; run the GUI once to build it.",
-                db_path.display()
-            );
-            return 2;
+            return Err(no_usable_index(&db_path, "there is no file there"));
         }
-        if let Err(e) = resolve_key_for_terminal(&config.security, &db_path.to_string_lossy()) {
-            let _ = writeln!(io::stderr(), "{}", e);
-            return 2;
-        }
+        resolve_key_for_terminal(&config.security, &db_path.to_string_lossy())?;
     }
     // Read-only: a search writes nothing to the index, and takes no instance
     // lock, so it runs beside an indexer and in a folder it cannot write.
     // There SQLite can create neither of its `-wal` and `-shm` files, and
     // reads the index only while both exist: while a process holds it open,
     // or after `--index`, which leaves them.
-    let conn = match db::open_existing(&db_path.to_string_lossy(), false) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = writeln!(
-                io::stderr(),
-                "No usable index at {}; run the GUI or `quicksearch --index` to build it.\n({})",
-                db_path.display(),
-                e
-            );
-            return 2;
-        }
-    };
+    let conn = db::open_existing(&db_path.to_string_lossy(), false)
+        .map_err(|e| no_usable_index(&db_path, &e))?;
 
-    let split = split_for_cascade(&cli.query).map(|mut split| {
-        // `--path` holds the results to the folder, given apart from the query
-        // so that it holds whatever the query's text does: the folder spelled
-        // byte for byte, where the `path:` filter folds ASCII case.
-        if let Some(dir) = &cli.path {
-            let filter = exact_subtree_filter(dir);
-            split.filter_sql.push_str(" AND (");
-            split.filter_sql.push_str(&filter.sql);
-            split.filter_sql.push(')');
-            split.filter_params.extend(filter.params);
-        }
-        split
-    });
-    let split = match split {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "query: {}", e);
-            return 2;
-        }
-    };
+    let mut split = split_for_cascade(&cli.query).map_err(|e| format!("query: {}", e))?;
+    // `--path` holds the results to the folder, given apart from the query so
+    // that it holds whatever the query's text does: the folder spelled byte
+    // for byte, where the `path:` filter folds ASCII case.
+    if let Some(dir) = &cli.path {
+        let filter = exact_subtree_filter(dir);
+        split.filter_sql.push_str(" AND (");
+        split.filter_sql.push_str(&filter.sql);
+        split.filter_sql.push(')');
+        split.filter_params.extend(filter.params);
+    }
 
     if cli.fuzzy {
         if let Some(warning) = config.search.fuzzy_edits_warning() {
@@ -619,32 +550,28 @@ fn run_query(cli: &Cli) -> i32 {
     let mut hits: Vec<SearchHit> = Vec::new();
     let outcome = cascade::run(&conn, &split, &options, 1, &latest, &mut |batch| {
         hits.extend(batch)
-    });
+    })
+    .map_err(|e| format!("search: {}", e))?;
+    let Some(outcome) = outcome else {
+        return Ok(0); // unreachable: nothing cancels a CLI search
+    };
 
-    match outcome {
-        Ok(Some(outcome)) => {
-            let printed = if cli.json {
-                print_json(&mut io::stdout().lock(), &hits)
-            } else {
-                let tty = io::stdout().is_terminal();
-                print_hits(&mut io::stdout().lock(), &hits, cli.long, tty)
-            };
-            let code = exit_code(&printed);
-            if printed.is_ok() && outcome.limited {
-                let _ = writeln!(
-                    io::stderr(),
-                    "(truncated at {} results; raise with --limit)",
-                    hits.len()
-                );
-            }
-            code
-        }
-        Ok(None) => 0, // unreachable: nothing cancels a CLI search
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "search: {}", e);
-            2
-        }
+    // Buffered: stdout on its own writes to the system once per line.
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let printed = if cli.json {
+        print_json(&mut out, &hits)
+    } else {
+        let tty = io::stdout().is_terminal();
+        print_hits(&mut out, &hits, cli.long, tty)
+    };
+    if printed.is_ok() && outcome.limited {
+        let _ = writeln!(
+            io::stderr(),
+            "(truncated at {} results; raise with --limit)",
+            hits.len()
+        );
     }
+    Ok(exit_code(&printed))
 }
 
 /// Writes one path per hit, or with `long` a detail line and a snippet.
@@ -854,7 +781,7 @@ mod tests {
     /// The query `args` parse to.
     fn query(args: &[&str]) -> Cli {
         match parse(argv(args)) {
-            Some(Ok(Command::Query(cli))) => cli,
+            Ok(Command::Query(cli)) => cli,
             other => panic!("{args:?} should be a query, got {other:?}"),
         }
     }
@@ -862,7 +789,7 @@ mod tests {
     /// The message of the usage error `args` must be.
     fn usage_error(args: &[&str]) -> String {
         match parse(argv(args)) {
-            Some(Err((2, message))) => {
+            Err((2, message)) => {
                 assert!(message.ends_with(USAGE), "{args:?}: usage appended");
                 message
             }
@@ -873,25 +800,22 @@ mod tests {
     #[test]
     fn help_and_version_return_their_text_with_code_0() {
         for flag in ["-h", "--help"] {
-            assert_eq!(parse(argv(&[flag])), Some(Err((0, USAGE.to_string()))));
+            assert_eq!(parse(argv(&[flag])), Err((0, USAGE.to_string())));
         }
         for flag in ["-V", "--version"] {
-            let Some(Err((0, text))) = parse(argv(&[flag])) else {
+            let Err((0, text)) = parse(argv(&[flag])) else {
                 panic!("{flag} should answer with code 0");
             };
             assert!(text.contains(crate::version::BUILD_ID), "{text}");
         }
         // Still flags after other flags, before any term.
-        assert_eq!(
-            parse(argv(&["--fuzzy", "-h"])).map(|r| r.map_err(|e| e.0)),
-            Some(Err(0))
-        );
+        assert_eq!(parse(argv(&["--fuzzy", "-h"])).map_err(|e| e.0), Err(0));
     }
 
     #[test]
     fn only_empty_argv_opens_the_gui() {
-        assert_eq!(parse(argv(&[])), None);
-        // What used to fall through to the GUI as a possible windowing flag.
+        assert_eq!(maybe_run_cli(&[]), None);
+        // Not even a flag a windowing toolkit might take.
         usage_error(&["--some-winit-flag"]);
     }
 
@@ -988,7 +912,7 @@ mod tests {
 
     #[test]
     fn index_stands_alone() {
-        assert_eq!(parse(argv(&["--index"])), Some(Ok(Command::Index)));
+        assert_eq!(parse(argv(&["--index"])), Ok(Command::Index));
         for args in [
             &["--index", "term"][..],
             &["--index", "--json"],
@@ -1007,9 +931,16 @@ mod tests {
 
     #[test]
     fn status_takes_json_alone_on_either_side() {
-        assert_eq!(parse(argv(&["--status"])), Some(Ok(Command::Status { json: false })));
+        assert_eq!(
+            parse(argv(&["--status"])),
+            Ok(Command::Status { json: false })
+        );
         for args in [&["--status", "--json"][..], &["--json", "--status"]] {
-            assert_eq!(parse(argv(args)), Some(Ok(Command::Status { json: true })), "{args:?}");
+            assert_eq!(
+                parse(argv(args)),
+                Ok(Command::Status { json: true }),
+                "{args:?}"
+            );
         }
         for args in [
             &["--status", "term"][..],
@@ -1108,7 +1039,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let args = args_from(&[OsString::from_vec(vec![b'a', 0xff])]);
         assert_eq!(args, ["a\u{FFFD}"]);
-        let Some(Ok(Command::Query(cli))) = parse(args) else {
+        let Ok(Command::Query(cli)) = parse(args) else {
             panic!("a term that is not Unicode should be a query");
         };
         assert_eq!(cli.query, "a\u{FFFD}");

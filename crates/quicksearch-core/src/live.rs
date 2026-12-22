@@ -20,7 +20,6 @@ use notify::{
 
 use crate::config::Config;
 use crate::extract::sandbox::KillMark;
-use crate::extract::Registry;
 use crate::file_handling::mtime_secs;
 use crate::platform::{presence, Presence};
 use crate::query::split::split_for_cascade;
@@ -237,7 +236,6 @@ struct Loop {
     /// rows; `None` when the term does not fuzz (the pass would not run).
     fuzzy: Option<Bitap>,
     config: Option<Box<Config>>,
-    registry: Registry,
     /// Read as each wait ends: a kill landing while the thread works on what
     /// the wait brought reaches every sandbox child it spawns for it
     /// ([`KillMark`]), and one that landed while it was parked does not.
@@ -264,7 +262,6 @@ impl Loop {
             query: None,
             fuzzy: None,
             config: None,
-            registry: Registry::default_set(),
             kills: KillMark::now(),
         }
     }
@@ -543,13 +540,7 @@ impl Loop {
         // One file per call, on the UI's refresh path: no loop to amortize a
         // longer-lived scratch over.
         let mut scratch = crate::extract::Scratch::since(config, self.kills);
-        let outcome = crate::file_handling::decide_content(
-            path,
-            mime,
-            &self.registry,
-            config,
-            &mut scratch,
-        );
+        let outcome = crate::file_handling::decide_content(path, mime, config, &mut scratch);
         let Some(text) = crate::file_handling::outcome_body(&outcome) else {
             return WindowUpdate::Unchanged;
         };

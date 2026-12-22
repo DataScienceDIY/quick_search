@@ -11,8 +11,17 @@
 //! ```
 //!
 //! `cold` deletes the database first; `warm` re-runs untouched, the case that
-//! must stay at one `stat` per file. The run modes inspect nothing
-//! themselves, so every syscall a trace attributes to the tree is the indexer's:
+//! must stay at one `stat` per file. `touch <tree> [n]` moves on the mtime of
+//! every n-th file (default 5), so the next `warm` rewrites that share of the
+//! rows; it changes the tree, so run it on a copy. `evict <tree> [db]` drops
+//! both from the page cache.
+//!
+//! `seconds` ends when the run's own work does; `to idle` adds the maintenance
+//! pass. Judge a change on a busy machine by `cpu`, user plus system time
+//! until idle, and by the byte counts.
+//!
+//! The run modes inspect nothing themselves, so every syscall a trace
+//! attributes to the tree is the indexer's:
 //!
 //! ```text
 //! strace -f -y -o /tmp/t.log \
@@ -21,23 +30,22 @@
 //! grep -oP '^\d+ \K[a-z0-9_]+' <(grep '/tmp/qs-bench/' /tmp/t.log) | sort | uniq -c
 //! ```
 //!
-//! `QSB_HASH_LENGTH` overrides `[processing] hash_length` for a run, pricing
-//! the read cost [`hashprobe`](hashprobe.rs) leaves out.
+//! From the environment:
 //!
-//! `QSB_WORKERS=<n>` sets the tree's walker count (`indexing.root_workers`),
-//! in place of the count picked from its mount (4 local, 16 network).
-//!
-//! `QSB_JSON=1` also prints the run's summary as one JSON object on stdout
-//! (mode, seconds, files, hash_length, workers, the phase lines, syscall and
-//! byte counts), for a harness to read; the report on stderr is unchanged.
-//!
-//! `QSB_KEY=<64 hex digits>` measures an encrypted index; a `warm` run over
-//! one needs the same key (see `probe_open`).
-//!
-//! `QSB_SANDBOX=<path to a built quicksearch binary>` parses PDFs, audio and
-//! legacy Office files in its sandbox children, as the app does, pricing one
-//! spawn per such file; without it they parse in-process (see
-//! `extract::sandbox`).
+//! - `QSB_SCALE=<n>`: `gen` writes n thousand files.
+//! - `QSB_HASH_LENGTH=<bytes>`: `[processing] hash_length`, pricing the read
+//!   cost [`hashprobe`](hashprobe.rs) leaves out.
+//! - `QSB_IGNORE=<pattern,...>`: ignore patterns on top of the defaults, which
+//!   hold no full-path pattern and so skip that test.
+//! - `QSB_WORKERS=<n>`: the tree's walker count (`indexing.root_workers`), in
+//!   place of the one picked from its mount (4 local, 16 network).
+//! - `QSB_KEY=<64 hex digits>`: an encrypted index; `warm` needs the key
+//!   `cold` had.
+//! - `QSB_SANDBOX=<path to a built quicksearch binary>`: parse PDFs, audio and
+//!   legacy Office files in its sandbox children, as the app does
+//!   (`extract::sandbox`), not in-process.
+//! - `QSB_JSON=1`: the summary as one JSON object on stdout too. Harnesses
+//!   outside this repository parse it: add keys, never change one.
 
 mod common;
 
@@ -117,6 +125,7 @@ use std::time::{Duration, Instant};
 
 use quicksearch_core::config::Config;
 use quicksearch_core::indexing::{IndexingService, IndexingStatus};
+use quicksearch_core::testutil;
 
 /// Text files the walk's head read covers whole, so never reopened.
 const SMALL_TEXT: usize = 800;
@@ -197,7 +206,7 @@ fn main() {
     let tree = PathBuf::from(
         std::env::args()
             .nth(2)
-            .expect("usage: indexprobe <gen|evict|cold|warm> <tree> [db]"),
+            .expect("usage: indexprobe <gen|evict|touch|cold|warm> <tree> [db|n]"),
     );
 
     match mode.as_str() {
@@ -210,6 +219,12 @@ fn main() {
                 files,
                 mib(bytes)
             );
+        }
+        "touch" => {
+            let nth = std::env::args()
+                .nth(3)
+                .map_or(5, |n| n.parse().expect("every n-th file"));
+            touch(&tree, nth);
         }
         "cold" | "warm" => {
             let db = PathBuf::from(
@@ -225,7 +240,7 @@ fn main() {
             run(&mode, &tree, &db);
         }
         _ => {
-            eprintln!("usage: indexprobe <gen|evict|cold|warm> <tree> [db]");
+            eprintln!("usage: indexprobe <gen|evict|touch|cold|warm> <tree> [db|n]");
             std::process::exit(2);
         }
     }
@@ -285,6 +300,31 @@ fn generate(tree: &Path) {
         binary,
         bin_bytes as f64 / (1024.0 * 1024.0)
     );
+}
+
+/// Move on the mtime of every `nth` file under `tree` by two seconds, past the
+/// whole-second stamp, in name order.
+fn touch(tree: &Path, nth: usize) {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs = vec![tree.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(entry.path()),
+                Ok(t) if t.is_file() => files.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    let mut touched = 0usize;
+    for path in files.iter().step_by(nth.max(1)) {
+        let at =
+            path.metadata().and_then(|m| m.modified()).expect("mtime") + Duration::from_secs(2);
+        testutil::set_mtime(path, at).expect("set mtime");
+        touched += 1;
+    }
+    eprintln!("touched {} of {} files", touched, files.len());
 }
 
 fn prose(rng: &mut Rng, target: usize) -> String {
@@ -385,32 +425,13 @@ fn json_string(s: &str) -> String {
 }
 
 /// Install `QSB_KEY` (64 hex digits) process-wide before any connection
-/// exists, as the GUI does after an unlock; returns whether it did. Raw hex
-/// rather than a password keeps Argon2id derivation out of the timed run.
-fn install_key() -> bool {
-    match std::env::var("QSB_KEY") {
-        Ok(hex) => {
-            let key = quicksearch_core::security::IndexKey::from_hex(hex.trim())
-                .expect("QSB_KEY must be 64 hex digits");
-            quicksearch_core::db::set_process_key(Some(key));
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-/// Open the index the way this run's key demands.
-///
-/// A plain open cannot read an encrypted index: every
-/// [`get_last_full_index`](quicksearch_core::db::repo::get_last_full_index)
-/// through it fails, and the poll reads a failure as "not finished yet".
-/// Polling through a plain open would wait out the deadline and read as a
-/// slowdown of several orders of magnitude.
-fn probe_open(db: &Path, keyed: bool) -> Option<rusqlite::Connection> {
-    if keyed {
-        quicksearch_core::db::open_existing(&db.to_string_lossy(), false).ok()
-    } else {
-        rusqlite::Connection::open(db).ok()
+/// exists, as the GUI does after an unlock. Raw hex rather than a password
+/// keeps Argon2id derivation out of the timed run.
+fn install_key() {
+    if let Ok(hex) = std::env::var("QSB_KEY") {
+        let key = quicksearch_core::security::IndexKey::from_hex(hex.trim())
+            .expect("QSB_KEY must be 64 hex digits");
+        quicksearch_core::db::set_process_key(Some(key));
     }
 }
 
@@ -420,6 +441,10 @@ fn run(mode: &str, tree: &Path, db: &Path) {
         config.processing.hash_length = n;
     }
     let hash_length = config.processing.hash_length;
+    if let Ok(patterns) = std::env::var("QSB_IGNORE") {
+        let patterns = patterns.split(',').map(str::to_string);
+        config.indexing.ignore_patterns.extend(patterns);
+    }
     let workers = workers_override();
     if let Some(n) = workers {
         // Keyed by the root as `paths.indexing_paths` spells it, so the tree is
@@ -428,17 +453,9 @@ fn run(mode: &str, tree: &Path, db: &Path) {
         config.paths.indexing_paths = vec![root.clone()];
         config.indexing.root_workers.insert(root, n);
     }
-    let keyed = install_key();
+    install_key();
     if let Some(exe) = std::env::var_os("QSB_SANDBOX") {
         quicksearch_core::extract::sandbox::enable_sandbox(PathBuf::from(exe));
-    }
-
-    // The marker is the one unambiguous completion signal; polling the
-    // status enum races on a small tree.
-    if db.exists() {
-        let conn = probe_open(db, keyed).expect("open db");
-        conn.execute("DELETE FROM schema_info WHERE key = 'last_full_index'", [])
-            .expect("clear marker");
     }
 
     // Cleared so the phase summaries below belong to this run alone.
@@ -451,55 +468,41 @@ fn run(mode: &str, tree: &Path, db: &Path) {
     let wal_sampler = sample_wal(wal_path, wal_stop.clone());
 
     let service = IndexingService::new();
+    let cpu_start = common::cpu_time();
     let start = Instant::now();
     service
         .start_indexing(
             vec![tree.to_string_lossy().into_owned()],
             db.to_string_lossy().into_owned(),
             config,
+            false,
         )
         .expect("start indexing");
 
     // Three hours, as in `memprobe`: a scale sweep runs hundreds of thousands
     // of files, and a run that times out reports nothing. Past this is a
     // hang, not a slow disk.
-    let deadline = Instant::now() + Duration::from_secs(3 * 3600);
-    let mut done = false;
-    while Instant::now() < deadline {
-        if let IndexingStatus::Error(e) = service.get_status() {
-            panic!("indexing failed: {}", e);
+    let mut elapsed = None;
+    let every = Duration::from_millis(1);
+    testutil::run_to_idle(&service, Duration::from_secs(3 * 3600), every, |status| {
+        // The run's own work ends where the maintenance pass begins.
+        if matches!(status, IndexingStatus::Optimizing | IndexingStatus::Idle) {
+            elapsed.get_or_insert_with(|| start.elapsed());
         }
-        if db.exists() {
-            if let Some(conn) = probe_open(db, keyed) {
-                if matches!(
-                    quicksearch_core::db::repo::get_last_full_index(&conn),
-                    Ok(Some(_))
-                ) {
-                    done = true;
-                    break;
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let elapsed = start.elapsed();
-    assert!(
-        done,
-        "indexing did not finish within the timeout (keyed = {})",
-        keyed
-    );
-    // The run's last checkpoint happens inside here, so the sampler outlives it.
-    service.stop_indexing().expect("stop");
+    });
+    let to_idle = start.elapsed();
+    let elapsed = elapsed.unwrap_or(to_idle);
+    let cpu = common::cpu_time().saturating_sub(cpu_start);
     wal_stop.store(true, Ordering::Relaxed);
     let wal = wal_sampler.join().unwrap_or_default();
 
     // Count what was indexed rather than assuming `gen`'s tree, so the rate
     // holds for any tree.
-    let total = probe_open(db, keyed)
-        .and_then(|c| quicksearch_core::db::repo::row_count(&c).ok())
-        .unwrap_or(0);
+    let total = quicksearch_core::db::open_existing(&db.to_string_lossy(), false)
+        .and_then(|c| quicksearch_core::db::repo::row_count(&c))
+        .expect("count the indexed rows");
 
-    // Read after `stop_indexing`, so the optimize pass's checkpoint is inside the totals.
+    // Read once idle, so the maintenance pass's checkpoint is inside the totals.
     let io = Io::read().since(&io_start);
     let (db_after, wal_after) = db_sizes(db);
     let per_file = |n: u64| {
@@ -517,6 +520,12 @@ fn run(mode: &str, tree: &Path, db: &Path) {
         total as f64 / elapsed.as_secs_f64(),
         total,
         hash_length,
+    );
+
+    eprintln!(
+        "  cpu     {:.3}s   to idle {:.3}s",
+        cpu.as_secs_f64(),
+        to_idle.as_secs_f64()
     );
 
     // One log line per root per phase: the walk/extract split without `perf`.
@@ -572,7 +581,7 @@ fn run(mode: &str, tree: &Path, db: &Path) {
     if std::env::var_os("QSB_JSON").is_some() {
         let phases: Vec<String> = phases.iter().map(|p| json_string(p)).collect();
         println!(
-            "{{\"mode\":{},\"seconds\":{:.6},\"files\":{},\"hash_length\":{},\"workers\":{},\"phases\":[{}],\"syscr\":{},\"syscw\":{},\"rchar\":{},\"wchar\":{},\"vm_hwm\":{}}}",
+            "{{\"mode\":{},\"seconds\":{:.6},\"files\":{},\"hash_length\":{},\"workers\":{},\"phases\":[{}],\"syscr\":{},\"syscw\":{},\"rchar\":{},\"wchar\":{},\"vm_hwm\":{},\"cpu_seconds\":{:.6},\"idle_seconds\":{:.6},\"wal_appended\":{},\"index_bytes\":{},\"allocs\":{}}}",
             json_string(mode),
             elapsed.as_secs_f64(),
             total,
@@ -584,6 +593,11 @@ fn run(mode: &str, tree: &Path, db: &Path) {
             io.rchar,
             io.wchar,
             common::vm_hwm().unwrap_or(0),
+            cpu.as_secs_f64(),
+            to_idle.as_secs_f64(),
+            wal.appended,
+            db_after,
+            allocs,
         );
     }
     if io.read_bytes == 0 && io.write_bytes == 0 {

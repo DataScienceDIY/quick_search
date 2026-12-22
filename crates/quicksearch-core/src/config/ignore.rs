@@ -61,7 +61,7 @@ pub(super) fn normalized_pattern(pat: &str) -> Option<Cow<'_, str>> {
 /// Compiled ignore patterns, split by matching scope: patterns without one of
 /// the platform's path separators match any single path component; the rest
 /// match the full path. Both use glob syntax.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct IgnoreSet {
     /// Plain-ASCII component names, held apart for speed: globset gives up
     /// every fast path the moment `case_insensitive` is set (measured: a
@@ -71,7 +71,6 @@ pub struct IgnoreSet {
     pub(super) literal_components: std::collections::HashSet<String>,
     component: globset::GlobSet,
     path: globset::GlobSet,
-    empty: bool,
 }
 
 impl IgnoreSet {
@@ -112,12 +111,10 @@ impl IgnoreSet {
         let path = path
             .build()
             .map_err(|e| format!("compile ignore patterns: {}", e))?;
-        let empty = literal_components.is_empty() && component.is_empty() && path.is_empty();
         Ok(IgnoreSet {
             literal_components,
             component,
             path,
-            empty,
         })
     }
 
@@ -148,7 +145,7 @@ impl IgnoreSet {
 
     /// Match a single file/directory name.
     pub fn matches_component(&self, name: &str) -> bool {
-        if self.empty {
+        if self.is_empty() {
             return false;
         }
         self.matches_literal(name) || self.component.is_match(name)
@@ -159,6 +156,12 @@ impl IgnoreSet {
     /// everything beneath it.
     pub fn matches_path_pattern(&self, path: &Path) -> bool {
         !self.path.is_empty() && path.ancestors().any(|p| self.path.is_match(p))
+    }
+
+    /// [`Self::matches_path_pattern`] for `path` alone, for the walk, which
+    /// has tested the directory it is listing already.
+    pub fn matches_path_itself(&self, path: &Path) -> bool {
+        !self.path.is_empty() && self.path.is_match(path)
     }
 
     /// Match a full path, every component tested: for whole-path filters (a
@@ -175,7 +178,7 @@ impl IgnoreSet {
     /// name or anything above it, so `~/venv/proj` keeps its files. A path
     /// under no root has every component tested.
     pub fn matches_below(&self, path: &Path, roots: &[PathBuf]) -> bool {
-        if self.empty {
+        if self.is_empty() {
             return false;
         }
         let below = crate::platform::split_at_root(path, roots.iter().map(PathBuf::as_path))
@@ -189,6 +192,6 @@ impl IgnoreSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.empty
+        self.literal_components.is_empty() && self.component.is_empty() && self.path.is_empty()
     }
 }

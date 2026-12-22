@@ -110,7 +110,7 @@ fn a_password_that_derives_another_key_reveals_nothing() {
     // A prefix must not pass: the whole key is compared, not the start of it.
     assert_eq!(reveal_display(KEY, &KEY[..62]), None);
     // Both sides come from `to_hex`, which is always lowercase, so an
-    // uppercase spelling is a mismatch rather than a value to normalise.
+    // uppercase spelling is a mismatch rather than a value to normalize.
     assert_eq!(reveal_display(KEY, &KEY.to_uppercase()), None);
 }
 

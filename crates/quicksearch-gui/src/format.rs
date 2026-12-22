@@ -47,7 +47,7 @@ pub fn fmt_ago(unix_secs: u64) -> String {
 /// An interval as a phrase to follow "every": `90 min`, `24 h`, `3 days`.
 pub fn fmt_interval(minutes: u64) -> String {
     // The same clamp `coordinator::inner::periodic_due` applies; the two
-    // must not describe different behaviour.
+    // must not describe different behavior.
     let minutes = minutes.max(1);
     if minutes < 60 {
         return format!("{} min", minutes);
@@ -176,7 +176,6 @@ pub const REBUILDING_FTS_CACHE: &str = "Rebuilding FTS cache";
 /// A run's prologue step, in the words a user reads.
 pub fn fmt_prep_step(step: &PrepStep) -> &'static str {
     match step {
-        PrepStep::PreviousRun => "Finishing the previous run…",
         PrepStep::OpeningIndex => "Opening the index…",
         PrepStep::Reconciling(_) => REBUILDING_FTS_CACHE,
         PrepStep::Starting => "Getting the index ready…",
@@ -206,6 +205,13 @@ pub fn fmt_reconcile_summary(deleted: usize, recontented: usize) -> String {
     format!("Configuration change applied · {}", parts.join(" · "))
 }
 
+/// " (process N)" when the holder's pid is known, for the already-running
+/// messages.
+pub fn held_by(pid: Option<u32>) -> String {
+    pid.map(|pid| format!(" (process {})", pid))
+        .unwrap_or_default()
+}
+
 /// Middle-truncate to at most `max_chars` characters, `Ui`-free; rows with a
 /// pixel budget use the width-aware `ui_util::middle_elide`.
 pub fn middle_truncate(s: &str, max_chars: usize) -> String {
@@ -225,6 +231,12 @@ pub fn middle_truncate(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_holder_s_pid_is_named_when_known() {
+        assert_eq!(held_by(Some(4242)), " (process 4242)");
+        assert_eq!(held_by(None), "");
+    }
 
     #[test]
     fn sizes_use_decimal_units_with_one_decimal() {

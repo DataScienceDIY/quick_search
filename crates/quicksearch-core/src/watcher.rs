@@ -1,4 +1,5 @@
-//! Filesystem watcher with per-directory debouncing over [`notify`].
+//! Filesystem watcher over [`notify`]. Events are forwarded as they arrive; the
+//! coordinator's queue settles and folds them (see [`WatcherConfig`]).
 //!
 //! inotify has no recursive watch, so each surviving directory is registered
 //! `NonRecursive`; `ReadDirectoryChangesW` takes one recursive handle per
@@ -27,7 +28,7 @@ use crate::platform::path_has_hidden_component_under;
 /// of unswappable kernel memory out of the shared per-user `max_user_watches`.
 pub const DEFAULT_MAX_WATCHED_DIRS: usize = 128_000;
 
-/// An event surfaced to the caller after debouncing.
+/// An event surfaced to the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsEvent {
     Create(PathBuf),
@@ -257,7 +258,7 @@ fn not_cancelled(cancel: &AtomicBool) -> Result<(), WatchError> {
 
 impl Watcher {
     /// Register watches for every indexable directory under `roots` and start
-    /// the debouncing loop. Registration walks each root, so callers run it
+    /// the event loop. Registration walks each root, so callers run it
     /// off their main loop, and can abandon it by setting `cancel`: the walk
     /// stops at its next directory (its next root on a recursive backend)
     /// and returns `Err`. The running watcher keeps the flag, so setting it
@@ -435,9 +436,7 @@ enum Op {
 /// Forward each interesting event to the sink as it arrives, blocking in
 /// between; `None` or the cancel flag is [`Watcher::stop`]. Nothing is held
 /// back here: the coordinator's queue coalesces by path and waits for
-/// `pending_settle` (at most `pending_max_defer`). A per-directory throttle
-/// here used to hold a directory's second event for 30 s and woke this
-/// thread twice a second while idle.
+/// `pending_settle` (at most `pending_max_defer`).
 fn run_loop(rx: mpsc::Receiver<Option<NotifyEvent>>, ctx: LoopCtx) {
     while let Ok(Some(ev)) = rx.recv() {
         if ctx.cancel.load(Ordering::Relaxed) {

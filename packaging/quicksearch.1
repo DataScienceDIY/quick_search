@@ -1,6 +1,6 @@
-.\" packaging/build-deb.sh rewrites the version in the .TH line below from
-.\" [workspace.package] version; the literal here only shows when this file is
-.\" read uninstalled.
+.\" packaging/build-deb.sh rewrites the .TH line below: the version from
+.\" [workspace.package] version, the date from SOURCE_DATE_EPOCH or else the
+.\" day it runs. The literals here only show when this file is read uninstalled.
 .TH QUICKSEARCH 1 "2026-08-05" "quicksearch 1.0.2" "User Commands"
 .SH NAME
 quicksearch, quicksearch\-cli \- fast full\-text search across your files
@@ -169,13 +169,23 @@ bug reports.
 Options come before the query terms. From the first term on, every argument is
 part of the query, so a
 .B \-h
-after a term is searched for. An unrecognised option, a
+after a term is searched for. An unrecognized option, a
 .B \-\-limit
 that is not a positive integer, or options with no query terms are a usage
 error.
 .SH QUERY SYNTAX
 Plain words form a single phrase, matched against names, contents and paths.
-Filters combine with it:
+Filters narrow it. Without a phrase or a
+.B regex:
+they find nothing; add
+.B regex:.
+to list everything they allow. In a shell, quote a word that holds
+.BR > ", " < ", " * ", " ( ", " | " or " \(dq :
+unquoted,
+.B modified:>2024\-01\-01
+writes a file.
+.PP
+The filters and the special characters:
 .TP
 .B \(dq\fIexact phrase\fB\(dq
 Quoting keeps spaces, stars and filter\-like words literal.
@@ -238,7 +248,7 @@ is an alias; an unquoted
 .B *
 globs.
 .PP
-Unrecognised
+Unrecognized
 .I key:value
 text stays part of the search phrase.
 .BR AND ", " OR
@@ -304,34 +314,47 @@ such file.
 .I XDG_CONFIG_HOME
 and
 .I XDG_DATA_HOME
-are honoured when set to absolute paths.
+are honored when set to absolute paths.
 .SH EXIT STATUS
 .TP
 .B 0
-The search completed (also when the reader of a pipe stops early, as
-.B head
-does), or
+The search completed, whether or not it found anything;
+.B \-\-status
+printed its report;
+.B \-\-index
+was stopped by SIGTERM or SIGINT;
 .B \-\-help
 or
 .B \-\-version
-was requested.
+was requested; or the application was closed, or gave way to the one already
+running. A reader of a pipe that stops early, as
+.B head
+does, is no error.
 .TP
 .B 1
-The application failed to start.
+The application failed to start, or another process holds its index and did not
+answer. With
+.BR \-\-index ,
+another process is already writing this index.
 .TP
 .B 2
-A usage error, the configuration could not be read, the index could not be
-opened or unlocked, the query was rejected, the results could not be written,
-or
+A usage error, or
 .B quicksearch\-cli
-was given no query.
+was given no query. A search,
+.B \-\-status
+or
+.B \-\-index
+could not read the configuration or unlock the index. A search or
+.B \-\-status
+could not open the index or write its output. The query was rejected or the
+search failed. The indexer could not start.
 .SH EXAMPLES
 .TP
 Search for a phrase:
 .B quicksearch quarterly revenue report
 .TP
-Recent PDFs under a directory, with details:
-.B quicksearch \-\-long type:Document mime:application/pdf path:/home/me/docs modified:>=2026-01-01
+Recent PDFs under a directory that mention invoices, with details:
+.B quicksearch \-\-long mime:application/pdf path:/home/me/docs \(aqmodified:>=2026\-01\-01\(aq invoice
 .TP
 Tolerate misspellings and cap the output:
 .B quicksearch \-\-fuzzy \-\-limit 10 recieve

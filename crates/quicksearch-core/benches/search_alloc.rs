@@ -38,7 +38,7 @@ struct Case {
     passes: &'static str,
 }
 
-/// Every case but the last is rare: a query that fills the display limit
+/// Every case but the last two is rare: a query that fills the display limit
 /// measures how quickly the cascade gives up, not what a scan costs. The
 /// cases spread across the passes, so a change helping one and hurting
 /// another cannot hide inside a single total.
@@ -100,6 +100,15 @@ const CASES: &[Case] = &[
         query: r"content regex:zzznever\d",
         fuzzy: false,
         passes: "A hits many, regex accept-predicate decodes per candidate",
+    },
+    Case {
+        // In every stored parent and no name, so every row is a path hit
+        // held back until the better passes have run, and all but the
+        // display limit are dropped.
+        label: "path, every row",
+        query: "seed",
+        fuzzy: false,
+        passes: "A, every row a deferred path hit",
     },
     Case {
         label: "common (capped)",
@@ -166,7 +175,7 @@ fn allocation_traffic_per_query() {
     );
 
     // One connection for the run, as the worker holds one, opened through
-    // the production entry point for its pragma profile.
+    // the production entry point for its pragmas.
     let conn = quicksearch_core::db::open::open_search_reader(&db.to_string_lossy())
         .expect("open the seeded index");
 

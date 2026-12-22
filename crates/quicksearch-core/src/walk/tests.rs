@@ -51,27 +51,22 @@ fn empty_db(tag: &str) -> TestDb {
     db_with(tag, &[])
 }
 
-/// A four-worker walk of `roots` against the index at `db`; `stopped` starts
+/// A four-worker walk of `root` against the index at `db`; `stopped` starts
 /// it with the stop flag already set.
 fn start_with(
-    roots: &[&Path],
+    root: &Path,
     db: &Path,
     include_hidden: bool,
     ignore: &[&str],
     stopped: bool,
 ) -> ParallelWalk {
-    let roots: Vec<String> = roots
-        .iter()
-        .map(|r| r.to_string_lossy().into_owned())
-        .collect();
     let ignore: Vec<String> = ignore.iter().map(|p| p.to_string()).collect();
     walk_indexable_files(
-        &roots,
+        &root.to_string_lossy(),
         include_hidden,
         IgnoreSet::compile(&ignore).unwrap(),
         db.to_str().unwrap(),
         Config::default(),
-        Arc::new(Registry::default_set()),
         Arc::new(AtomicBool::new(stopped)),
         4,
     )
@@ -79,7 +74,7 @@ fn start_with(
 
 /// A walk of `root` with the default settings.
 fn start(root: &Path, db: &Path) -> ParallelWalk {
-    start_with(&[root], db, false, &[], false)
+    start_with(root, db, false, &[], false)
 }
 
 fn walk(root: &Path, db: &Path) -> Vec<WalkedFile> {
@@ -87,7 +82,7 @@ fn walk(root: &Path, db: &Path) -> Vec<WalkedFile> {
 }
 
 fn walk_with(root: &Path, db: &Path, include_hidden: bool) -> Vec<WalkedFile> {
-    files_only(start_with(&[root], db, include_hidden, &[], false))
+    files_only(start_with(root, db, include_hidden, &[], false))
 }
 
 fn files_only(events: impl Iterator<Item = WalkEvent>) -> Vec<WalkedFile> {
@@ -663,7 +658,7 @@ fn hidden_and_ignored_entries_are_pruned() {
 
     let ignore = ["*.tmp", "node_modules"];
     let db = empty_db("prune");
-    let files = files_only(start_with(&[&root], &db, false, &ignore, false));
+    let files = files_only(start_with(&root, &db, false, &ignore, false));
     assert_eq!(names(&files), vec!["keep.txt", "keep2.txt"]);
 
     let files = walk_with(&root, &empty_db("prune-hidden"), true);
@@ -694,7 +689,7 @@ fn pruned_entries_are_counted_by_reason() {
 
     let ignore = ["*.tmp", "node_modules"];
     let db = empty_db("prune-counts");
-    let mut walk = start_with(&[&root], &db, false, &ignore, false);
+    let mut walk = start_with(&root, &db, false, &ignore, false);
     let files = files_only(walk.by_ref());
     assert_eq!(names(&files), vec!["keep.txt", "keep2.txt"]);
 
@@ -847,7 +842,7 @@ fn stop_flag_ends_the_walk_without_hanging() {
     }
 
     let db = empty_db("stop");
-    let files = files_only(start_with(&[&root], &db, false, &[], true));
+    let files = files_only(start_with(&root, &db, false, &[], true));
 
     assert!(files.is_empty(), "an already-stopped walk delivers nothing");
 }
@@ -865,18 +860,6 @@ fn dropping_the_walk_early_does_not_hang() {
     let mut w = start(&root, &db);
     assert!(w.next().is_some());
     drop(w); // must return, not deadlock
-}
-
-#[test]
-fn overlapping_roots_yield_each_file_once() {
-    let root = tmp_tree("overlap");
-    touch(&root.join("sub/a.txt"), b"x");
-
-    let sub = root.join("sub");
-    let db = empty_db("overlap");
-    let files = files_only(start_with(&[&root, &sub], &db, false, &[], false));
-
-    assert_eq!(files.len(), 1, "the nested root must not double-index");
 }
 
 #[test]
@@ -979,7 +962,7 @@ fn a_stopped_walk_is_not_clean() {
     }
 
     let db = empty_db("stopped-unclean");
-    let mut w = start_with(&[&root], &db, false, &[], true);
+    let mut w = start_with(&root, &db, false, &[], true);
     files_only(w.by_ref());
     assert!(!w.finish(), "a stopped walk did not run out of work");
 }
@@ -1020,10 +1003,9 @@ fn test_ctx() -> Ctx {
         index_files: HashSet::new(),
         pruned: PruneCounts::default(),
         config: Config::default(),
-        registry: Arc::new(Registry::default_set()),
         unreadable: UnreadableDirs::default(),
         stop_flag: Arc::new(AtomicBool::new(false)),
-        roots: Vec::new(),
+        root: PathBuf::new(),
     }
 }
 
@@ -1094,7 +1076,7 @@ fn a_root_gone_before_its_read_is_recorded_not_swept() {
     fs::remove_dir_all(&root).unwrap();
 
     let ctx = Ctx {
-        roots: vec![root.clone()],
+        root: root.clone(),
         ..test_ctx()
     };
     let stale = read_with_row(&root, &ctx);
@@ -1113,10 +1095,7 @@ fn a_root_gone_before_its_read_is_recorded_not_swept() {
 #[test]
 fn local_temp_dir_is_not_detected_as_network() {
     let root = tmp_tree("fstype");
-    assert_eq!(
-        thread_count_for(&[root.to_string_lossy().into_owned()]),
-        LOCAL_THREADS
-    );
+    assert_eq!(thread_count_for(&root.to_string_lossy()), LOCAL_THREADS);
 }
 
 /// The walk must never open the index's own files (see
@@ -1174,7 +1153,7 @@ fn a_stored_row_for_the_index_falls_to_the_stale_sweep() {
     .unwrap();
     drop(conn);
 
-    let stale = stale_only(start_with(&[&root], &db, true, &[], false));
+    let stale = stale_only(start_with(&root, &db, true, &[], false));
     assert!(
         stale.contains(&stored),
         "the index's own row should be swept; got {:?}",

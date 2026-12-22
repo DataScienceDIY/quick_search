@@ -107,10 +107,31 @@ fn starts_with_drive_letter(s: &str) -> bool {
     matches!(s.as_bytes(), [c, b':', ..] if c.is_ascii_alphabetic())
 }
 
-/// The stored spelling of a path that may no longer exist: canonicalizes the
-/// deepest *proper* ancestor that still resolves and re-joins the tail. On
-/// Linux a root reached through a symlinked parent (`/home` → `/mnt/home`)
-/// makes every removal a no-op without this.
+/// `path` canonicalized; a missing one through its deepest existing ancestor,
+/// with the missing tail re-joined. Left as it is, it would not compare with
+/// canonical paths, which start `\\?\C:\...` on Windows and spell a linked
+/// parent as its target. Unchanged only when no ancestor resolves.
+pub(crate) fn canonical_spelling(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(real) = cursor.canonicalize() {
+            return tail.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (cursor.file_name(), cursor.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                cursor = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// The stored spelling of a path that may no longer exist: its parent's
+/// [`canonical_spelling`] with the name re-joined. On Linux a root reached
+/// through a symlinked parent (`/home` → `/mnt/home`) makes every removal a
+/// no-op without this.
 ///
 /// Like `symlink_metadata`, it never resolves the path itself, so a link that
 /// has appeared there since never redirects a delete to its target (a link
@@ -121,28 +142,10 @@ fn starts_with_drive_letter(s: &str) -> bool {
 /// real file: deleting by it takes that file's row and everything under it.
 pub fn db_key_for_missing_path(path: &Path) -> String {
     // `/` and a trailing `..` name no entry of their own.
-    let (Some(name), Some(mut cursor)) = (path.file_name(), path.parent()) else {
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
         return path_to_db_string(path);
     };
-    let mut tail = vec![name];
-
-    loop {
-        if let Ok(resolved) = cursor.canonicalize() {
-            let mut out = resolved;
-            for part in tail.iter().rev() {
-                out.push(part);
-            }
-            return path_to_db_string(&out);
-        }
-        match (cursor.file_name(), cursor.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name);
-                cursor = parent;
-            }
-            // Nothing above resolves: the raw spelling is the best key left.
-            _ => return path_to_db_string(path),
-        }
-    }
+    path_to_db_string(&canonical_spelling(parent).join(name))
 }
 
 /// Render a directory as the string stored in `files.parent`.
@@ -218,9 +221,11 @@ impl UnreadableDirs {
     }
 }
 
-/// The single definition of "would we index this", shared by the walks and
-/// the watcher. As a `filter_entry` predicate, returning `false` for a
-/// directory prunes the whole subtree.
+/// "Would we index this" for the walkdir walks below, which serve directory
+/// events and watch registration. The indexer's walk (`crate::walk`),
+/// [`crate::scope::Scope::covers`] and the watcher's event filter apply the
+/// same rules themselves and must agree with it. As a `filter_entry`
+/// predicate, returning `false` for a directory prunes the whole subtree.
 fn walk_filter(e: &DirEntry, include_hidden: bool, ignore: &IgnoreSet) -> bool {
     // Depth 0 is the root itself: users explicitly chose their roots.
     if e.depth() == 0 {

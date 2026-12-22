@@ -1,7 +1,7 @@
 //! The Search tab: query strip, streaming results table, snippet
 //! preview, context menu, ignore-filter dialog, and syntax help.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui_extras::{Column, TableBuilder};
@@ -21,7 +21,7 @@ mod snippet_render;
 #[cfg(test)]
 mod tests;
 
-use crate::ui_util::hint;
+use crate::ui_util::{hint, spinner};
 pub use ignore_dialog::IgnoreDialog;
 use snippet_render::{centered_match_job, marked_field_job, path_cell_job, snippet_job};
 
@@ -56,7 +56,7 @@ const NO_CONTENT_MATCH: &str = "—";
 
 /// Hold-still time before visible rows are watched, so a scroll does not
 /// re-register every frame.
-const LIVE_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+const LIVE_ARM_DELAY: Duration = Duration::from_millis(400);
 
 /// Seconds for the old results to fade out; the swap waits on this.
 const FADE_OUT_SECS: f32 = 0.15;
@@ -102,19 +102,19 @@ enum ScrollTo {
     Selection,
 }
 
-/// Whether to point the live watchers at the visible rows this frame:
-/// unsettled rows would re-cut snippets against the wrong query.
-fn should_arm(
+/// How long until the live watchers are to be pointed at the visible rows:
+/// zero for this frame, `None` while nothing asks for it. Unsettled rows never
+/// do: they would re-cut snippets against the wrong query.
+fn arm_in(
     enabled: bool,
     armed_already: bool,
     changed_at: Option<Instant>,
     settled: bool,
     now: Instant,
-) -> bool {
-    enabled
-        && settled
-        && !armed_already
-        && changed_at.is_some_and(|t| now.duration_since(t) >= LIVE_ARM_DELAY)
+) -> Option<Duration> {
+    changed_at
+        .filter(|_| enabled && settled && !armed_already)
+        .map(|t| LIVE_ARM_DELAY.saturating_sub(now.duration_since(t)))
 }
 
 /// Whether two target lists ask for the same watches. Size/mtime are not
@@ -127,7 +127,7 @@ fn same_watch_set(a: &[Target], b: &[Target]) -> bool {
             .all(|(x, y)| x.path == y.path && x.text == y.text)
 }
 
-/// Recolour a laid-out cell as "the file behind this row is gone". Every
+/// Recolor a laid-out cell as "the file behind this row is gone". Every
 /// column carries its own share: the Name column is optional, so its
 /// strikethrough alone is no indication.
 fn mark_missing_job(ui: &egui::Ui, job: &mut egui::text::LayoutJob, strike: bool) {
@@ -385,10 +385,10 @@ fn admit(set: &mut Vec<SearchHit>, incoming: Vec<SearchHit>, limit: usize, limit
     }
 }
 
-fn centered_cell<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+fn centered_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
     ui.with_layout(
         egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-        contents,
+        |ui| ui.label(text),
     )
     .inner
 }
@@ -434,10 +434,10 @@ pub struct SearchTab {
     /// Time from the search starting to its first hit arriving. Taken when the
     /// batch lands, not when it is painted: the swap waits on [`FADE_OUT_SECS`],
     /// which would floor every reading at the same animation constant.
-    first_hit: Option<std::time::Duration>,
+    first_hit: Option<Duration>,
     /// Time from the search starting to the last pass finishing, which is also
     /// when the display limit was hit, since the cascade stops there.
-    elapsed: Option<std::time::Duration>,
+    elapsed: Option<Duration>,
     pub limited: bool,
     pub error: Option<String>,
     pub session_ignores: Vec<String>,
@@ -933,8 +933,6 @@ impl SearchTab {
                         actions.rerun = true;
                     }
                     ui.separator();
-                    let show_elapsed =
-                        !self.running && self.elapsed.is_some() && !self.query.trim().is_empty();
                     ui.allocate_ui_with_layout(
                         egui::vec2(STATUS_SLOT_WIDTH, ui.spacing().interact_size.y),
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -942,17 +940,17 @@ impl SearchTab {
                             // The child otherwise shrinks to its content.
                             ui.set_min_width(STATUS_SLOT_WIDTH);
                             if self.running {
-                                ui.add(egui::Spinner::new().size(16.0));
-                            } else if show_elapsed {
-                                if let Some(elapsed) = self.elapsed {
-                                    let tip = if self.first_hit.is_some() {
-                                        TIMES_TIP
-                                    } else {
-                                        TOTAL_ONLY_TIP
-                                    };
-                                    ui.label(hint(fmt_search_times(self.first_hit, elapsed)))
-                                        .on_hover_text(tip);
-                                }
+                                spinner(ui, 16.0);
+                            } else if let Some(elapsed) =
+                                self.elapsed.filter(|_| !self.query.trim().is_empty())
+                            {
+                                let tip = if self.first_hit.is_some() {
+                                    TIMES_TIP
+                                } else {
+                                    TOTAL_ONLY_TIP
+                                };
+                                ui.label(hint(fmt_search_times(self.first_hit, elapsed)))
+                                    .on_hover_text(tip);
                             }
                         },
                     );
@@ -1143,24 +1141,19 @@ impl SearchTab {
         table_height: f32,
         actions: &mut SearchActions,
     ) -> (Vec<u32>, Option<usize>) {
-        let cols = self.columns.clone();
+        let shown: Vec<Col> = Col::ALL
+            .into_iter()
+            .filter(|c| c.shown(&self.columns))
+            .collect();
+        let plans: Vec<ColumnPlan> = shown.iter().map(|c| c.plan()).collect();
         let body_font = egui::TextStyle::Body.resolve(ui.style());
         let text_height = body_font.size + 4.0;
         let mut open_ignore_dialog: Option<usize> = None;
         let mut hovered_now: Option<usize> = None;
-        let mut picked: Option<ColumnsConfig> = None;
         let mut visible_now: Vec<u32> = Vec::new();
         let order = std::mem::take(&mut self.order);
         #[cfg(feature = "capture")]
         let mut capture_match_rects: Vec<egui::Rect> = Vec::new();
-
-        let mut plans: Vec<ColumnPlan> = Vec::with_capacity(Col::ALL.len());
-        plans.extend(
-            Col::ALL
-                .into_iter()
-                .filter(|c| c.shown(&cols))
-                .map(Col::plan),
-        );
 
         // Budget = table width minus scrollbar and inter-column spacing, read
         // from the style: inferring it from where the columns ended up last
@@ -1264,7 +1257,7 @@ impl SearchTab {
 
                 table
                     .header(text_height + 4.0, |mut header| {
-                        for col in Col::ALL.into_iter().filter(|c| c.shown(&cols)) {
+                        for &col in &shown {
                             let (sort, label) = col.header();
                             header.col(|ui| {
                                 // Each header cell reports its laid-out width,
@@ -1278,7 +1271,7 @@ impl SearchTab {
                                         ui.max_rect(),
                                     );
                                 }
-                                self.header_cell(ui, sort, label, &mut picked)
+                                self.header_cell(ui, sort, label, &mut actions.save_columns)
                             });
                         }
                     })
@@ -1296,7 +1289,7 @@ impl SearchTab {
                             // Selectable labels win egui's hit-test over the
                             // row; union their responses or clicks over glyphs miss.
                             let mut cell_responses: Vec<egui::Response> = Vec::new();
-                            for col in Col::ALL.into_iter().filter(|c| c.shown(&cols)) {
+                            for &col in &shown {
                                 row.col(|ui| {
                                     let response = cell(ui, col, hit, field, missing, &body_font);
                                     #[cfg(feature = "capture")]
@@ -1365,7 +1358,6 @@ impl SearchTab {
             self.col_widths = measured;
         }
         self.order = order;
-        actions.save_columns = picked;
         let row_pitch = text_height + ui.spacing().item_spacing.y;
         self.page_rows = ((table_scroll.inner_rect.height() / row_pitch) as usize).max(1);
         crate::ui_util::more_below_hint(ui, &table_scroll);
@@ -1399,33 +1391,29 @@ impl SearchTab {
             }
             self.live_wanted = rebuilt;
         }
-        let settled = self.settled();
-        let armed_already = same_watch_set(&self.live_wanted, &self.live_armed);
-        if should_arm(
+        match arm_in(
             self.live_enabled,
-            armed_already,
+            same_watch_set(&self.live_wanted, &self.live_armed),
             self.live_changed_at,
-            settled,
+            self.settled(),
             now,
         ) {
-            self.live_armed = self.live_wanted.clone();
-            actions.live_targets = Some(self.live_wanted.clone());
-        } else if self.live_enabled && settled && !armed_already {
+            Some(wait) if wait.is_zero() => {
+                self.live_armed = self.live_wanted.clone();
+                actions.live_targets = Some(self.live_wanted.clone());
+            }
             // Once settled nothing else asks for frames, so a bare `Instant`
             // deadline would never come due. Only while arming can happen:
             // with live results off the set is never armed, and past the
-            // delay this asked for a frame every frame, forever.
-            if let Some(changed) = self.live_changed_at {
-                let waited = now.duration_since(changed);
-                ui.ctx()
-                    .request_repaint_after(LIVE_ARM_DELAY.saturating_sub(waited));
-            }
+            // delay this would ask for a frame every frame, forever.
+            Some(wait) => ui.ctx().request_repaint_after(wait),
+            None => {}
         }
     }
 }
 
 /// One results-table cell for `hit`, whose snippet is of `field`. `missing`
-/// greys it for a file that is gone from disk.
+/// grays it for a file that is gone from disk.
 fn cell(
     ui: &mut egui::Ui,
     col: Col,
@@ -1492,7 +1480,7 @@ fn cell(
                 if missing {
                     mark_missing_job(ui, &mut job, false);
                 }
-                let response = centered_cell(ui, |ui| ui.label(job));
+                let response = centered_label(ui, job);
                 if snip.ranges.is_empty() {
                     response
                 } else {
@@ -1503,14 +1491,12 @@ fn cell(
                     })
                 }
             }
-            None => centered_cell(ui, |ui| {
-                ui.label(egui::RichText::new(NO_CONTENT_MATCH).weak())
-            }),
+            None => centered_label(ui, egui::RichText::new(NO_CONTENT_MATCH).weak()),
         },
         Col::Size => {
             let text = egui::RichText::new(human_size(hit.size));
             let text = if missing { text.weak() } else { text };
-            centered_cell(ui, |ui| ui.label(text))
+            centered_label(ui, text)
         }
         Col::Modified => {
             // Recency is a claim about a file that still exists.
@@ -1519,21 +1505,18 @@ fn cell(
             } else {
                 recency_color(ui, hit.mtime)
             };
-            centered_cell(ui, |ui| {
-                ui.label(egui::RichText::new(fmt_mtime(hit.mtime)).color(color))
-            })
+            centered_label(ui, egui::RichText::new(fmt_mtime(hit.mtime)).color(color))
         }
         Col::Rank => {
             // Unioned with the header and the other rows: the tour points at
             // the column.
             crate::spotlight::mark(ui.ctx(), Spot::RankColumn, ui.max_rect());
-            centered_cell(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(format!(" {:.2} ", hit.rank))
-                        .background_color(rank_tier_color(hit.stage))
-                        .color(egui::Color32::from_rgb(32, 32, 32)),
-                )
-            })
+            centered_label(
+                ui,
+                egui::RichText::new(format!(" {:.2} ", hit.rank))
+                    .background_color(rank_tier_color(hit.stage))
+                    .color(egui::Color32::from_rgb(32, 32, 32)),
+            )
         }
     }
 }

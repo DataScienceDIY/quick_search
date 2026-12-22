@@ -1,10 +1,10 @@
 //! Process-global state every later database open reads: the SQLCipher key
 //! and the layout and cache overrides.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::RwLock;
 
-use super::schema::{HmacMode, Profile};
+use super::schema::Profile;
 use crate::security::IndexKey;
 
 static PROCESS_KEY: RwLock<Option<IndexKey>> = RwLock::new(None);
@@ -35,48 +35,24 @@ pub fn process_key_hex() -> Option<String> {
         .map(|k| k.to_hex())
 }
 
-static PAGE_SIZE: AtomicI64 = AtomicI64::new(super::schema::PAGE_SIZE);
+static PROFILE: RwLock<Profile> = RwLock::new(super::schema::PROFILE);
 
-/// Override the page size of every later open, for
-/// `benches/page_geometry.rs`. Process-global because a keyed file's header
-/// is ciphertext, so the page size must be known before opening.
+/// Override the layout of every later open, for `benches/page_geometry.rs`
+/// and `tests/page_size.rs`. Process-global because a keyed file's header is
+/// ciphertext, so its page size, and the reserve its HMAC mode sets, must be
+/// known before opening.
 ///
-/// **Measurement only:** an index built under an override must be opened
-/// under the same one.
+/// **Measurement and tests only:** an index built under an override must be
+/// opened under the same one.
 #[doc(hidden)]
-pub fn set_page_size_override(page_size: i64) {
-    PAGE_SIZE.store(page_size, Ordering::Relaxed);
-}
-
-/// [`HmacMode`] as an atom; the value never reaches disk.
-static HMAC_MODE: AtomicU8 = AtomicU8::new(super::schema::HMAC_MODE as u8);
-
-fn decode_hmac(byte: u8) -> HmacMode {
-    match byte {
-        0 => HmacMode::Off,
-        1 => HmacMode::Sha256,
-        _ => HmacMode::Sha512,
-    }
-}
-
-/// Override the per-page authenticator of every later open, for
-/// `benches/cipher_hmac.rs`. Process-global like [`set_page_size_override`]:
-/// the mode sets the page reserve, so a keyed file written under one mode
-/// does not decrypt under another.
-///
-/// **Measurement only.**
-#[doc(hidden)]
-pub fn set_hmac_mode_override(mode: HmacMode) {
-    HMAC_MODE.store(mode as u8, Ordering::Relaxed);
+pub fn set_profile_override(profile: Profile) {
+    *PROFILE.write().unwrap_or_else(|e| e.into_inner()) = profile;
 }
 
 /// The layout this open should apply: [`super::schema::PROFILE`] unless a
-/// measurement harness has overridden part of it.
+/// measurement harness has overridden it.
 pub(crate) fn current_profile() -> Profile {
-    Profile {
-        page_size: PAGE_SIZE.load(Ordering::Relaxed),
-        hmac: decode_hmac(HMAC_MODE.load(Ordering::Relaxed)),
-    }
+    *PROFILE.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `0` means "derive it from the index"; see [`set_search_cache_override`].

@@ -3153,7 +3153,6 @@ dependencies = [
  "rfd",
  "rpassword",
  "serde_json",
- "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "windows-sys 0.59.0",

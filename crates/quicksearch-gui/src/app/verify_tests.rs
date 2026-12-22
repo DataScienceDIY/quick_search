@@ -41,6 +41,21 @@ fn frame(
     (out, closed)
 }
 
+/// The index's own files are never opened, so one in the group (a row from an
+/// older build) is left out of the one list the worker and the modal both
+/// take, and every other file keeps its place in it.
+#[test]
+fn the_index_s_own_files_are_not_verified() {
+    let config = Config::default();
+    let db = config.resolved_database_path().display().to_string();
+    let wal = format!("{db}-wal");
+    let listed = ["/d/a.bin", &db, "/d/b.bin", &wal, "/d/c.bin"];
+    assert_eq!(
+        verifiable(listed.map(String::from).to_vec(), &config),
+        ["/d/a.bin", "/d/b.bin", "/d/c.bin"].map(PathBuf::from)
+    );
+}
+
 #[test]
 fn a_run_in_progress_says_what_it_is_doing_and_offers_a_way_out() {
     let ctx = crate::test_ui::ctx();

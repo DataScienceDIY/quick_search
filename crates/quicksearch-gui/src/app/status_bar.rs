@@ -4,7 +4,7 @@ use super::*;
 
 use crate::format::{fmt_prep_step, fmt_progress, REBUILDING_FTS_CACHE};
 use crate::tips::{self, Tipped};
-use crate::ui_util::hint;
+use crate::ui_util::{hint, progress_bar};
 
 impl QuickSearchApp {
     /// Raise the "live updates are disabled" modal. Keyed on roots: a
@@ -84,8 +84,6 @@ impl QuickSearchApp {
                         if let PrepStep::Reconciling(r) = step {
                             response.tip(&tips::REBUILDING_FTS);
                             progress_widget(ui, r.fraction());
-                        } else {
-                            progress_widget(ui, None);
                         }
                     }
                     (IndexingStatus::Idle, None) => {
@@ -230,14 +228,11 @@ fn idle_line(mode: IndexMode, files: i64, colors: &Palette) -> Vec<Span> {
     ]
 }
 
+/// Nothing while the total is unknown: the count or clock in the label beside
+/// it already moves.
 fn progress_widget(ui: &mut egui::Ui, fraction: Option<f64>) {
-    match fraction {
-        Some(frac) => {
-            ui.add(egui::ProgressBar::new(frac as f32).desired_width(120.0));
-        }
-        None => {
-            ui.add(egui::Spinner::new().size(12.0));
-        }
+    if let Some(frac) = fraction {
+        progress_bar(ui, Some(frac as f32), 120.0);
     }
 }
 

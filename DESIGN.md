@@ -27,8 +27,8 @@ writer at a time, so read-only searches are never blocked by indexing. Schema
 changes wipe and rebuild the index rather than migrating: the index is a cache
 of the filesystem, so rebuilding is always safe, and only the indexer may do
 it. Nothing deletes the file at the configured database path unless it is
-empty, recognisably an index, or indistinguishable from an encrypted one, and a
-file another program holds open is never deleted.
+empty, recognizably an index, too damaged to tell, or indistinguishable from an
+encrypted one, and a file another program holds open is never deleted.
 A terminal search opens the index read-only and takes no lock, so it writes
 nothing and can run where it may only read the index's folder. SQLite reads a
 WAL-mode database only where its `-wal` and `-shm` files exist, and such a
@@ -58,21 +58,32 @@ shown as gone, and only the index's file watcher or the next run removes it.
 Each indexed root gets its own directory walker and content-extraction pool,
 but all database writes go through one thread and one connection. That writer
 serves the walkers first and slices extraction work, so one root's large
-documents never stall another root's progress. Changing what is indexed does
-not throw the index away: the configuration difference becomes a plan to
-delete what fell out of scope and walk what is newly covered, applied while
-searching and indexing keep running. A root that cannot be reached, or that
-lists as empty because nothing is mounted on it, never counts as removed or
-emptied; its entries wait for it to come back. The app parses each PDF,
-audio file and legacy Office document (doc, xls, ppt) in a child process
-under CPU and memory limits, so a hostile file that would overflow a
-third-party parser's stack or allocate without bound fails alone.
+documents never stall another root's progress. Where files extract slowly, the
+finished ones wait up to a second to be written together: a commit for each
+would rewrite the same pages and leave the full-text index a segment per file.
+A run that updates changed files reclaims their old text from that index only
+at its end, since doing it along the way rewrites the index again and again.
+Changing what is indexed does not throw the index away: the configuration
+difference becomes a plan to delete what fell out of scope and walk what is
+newly covered, applied while searching and indexing keep running. The index
+records the settings its files were judged under, so an edit made while the app
+was closed becomes such a plan at the next run. Only the hashed length, word
+positions and the password are fixed when an index is created, and changing one
+rebuilds it. A root that cannot be reached, or that lists as empty because
+nothing is mounted on it, never counts as removed or emptied; its entries wait
+for it to come back. The app parses each PDF, audio file and legacy Office
+document (doc, xls, ppt) in a child process under CPU and memory limits, so a
+hostile file that would overflow a third-party parser's stack or allocate
+without bound fails alone.
 
 ## Freshness
 
 Filesystem watchers turn changes into small incremental updates. When roots
 are too large for watchers to scale, a full reindex on a configurable interval
-is the backstop. On a desktop there is no background daemon and no "start
+is the backstop. A file whose text could not be extracted is tried again when
+it changes, and otherwise once a day, since only a passing cause, such as a
+lock or a network error, can make it succeed; a run the user asks for tries
+every such file at once. On a desktop there is no background daemon and no "start
 with your session" option: QuickSearch starts and indexes in moments, and a
 search tool has no business running when it is not being used.
 

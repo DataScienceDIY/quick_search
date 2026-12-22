@@ -26,10 +26,6 @@
 //! a per-file cost. Nothing reported is evictable page cache. `settled RSS`
 //! is what a long-lived process keeps: what the allocators still hold after
 //! the run's closing `release_free_heap`.
-//!
-//! Built with `--features probe` the indexer also prints a `census` line
-//! naming what its run-scoped structures hold, which is the half `smaps`
-//! cannot answer: a mapping is "heap", never "the stale-candidate list".
 
 // Settled RSS is a property of the allocator, so this must be the one the
 // shipped binaries install.
@@ -41,22 +37,15 @@ use std::time::{Duration, Instant};
 
 use quicksearch_core::config::Config;
 use quicksearch_core::indexing::{IndexingService, IndexingStatus, RootPhase};
-use quicksearch_core::testutil::mib;
+use quicksearch_core::testutil::{self, mib};
 
 mod common;
 
 const DEFAULT_SAMPLE_MS: u64 = 100;
 
-/// Rarer than sampling: each check opens a connection to the live database.
-const MARKER_INTERVAL_MS: u64 = 500;
-
 /// Past this is a hang; a peak for a run that never finished would be worse
 /// than failing.
 const TIMEOUT: Duration = Duration::from_secs(3 * 3600);
-
-/// Generous: the wait is for `VACUUM` on a multi-gigabyte index, not for
-/// anything that scales with the sampling interval.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The writer releases its connection and returns pages *after* setting
 /// `Idle`; sampling the instant it flips would miss the thing measured.
@@ -123,13 +112,6 @@ fn run(mode: &str, roots: &[String], db: &Path, interval: Duration, config_path:
         None => Config::default(),
     };
 
-    // A stale marker from the previous run would end this one immediately.
-    if db.exists() {
-        let conn = rusqlite::Connection::open(db).expect("open db");
-        conn.execute("DELETE FROM schema_info WHERE key = 'last_full_index'", [])
-            .expect("clear marker");
-    }
-
     let baseline = common::rss().expect("read /proc/self/status");
     eprintln!(
         "memprobe {}: {} root(s)={} db={}\n  baseline RSS {} (process before indexing starts)",
@@ -143,26 +125,19 @@ fn run(mode: &str, roots: &[String], db: &Path, interval: Duration, config_path:
     let service = IndexingService::new();
     let start = Instant::now();
     service
-        .start_indexing(roots.to_vec(), db.to_string_lossy().into_owned(), config)
+        .start_indexing(
+            roots.to_vec(),
+            db.to_string_lossy().into_owned(),
+            config,
+            false,
+        )
         .expect("start indexing");
 
     let mut samples: Vec<Sample> = Vec::new();
-    let deadline = start + TIMEOUT;
-    let marker_every = (MARKER_INTERVAL_MS / interval.as_millis().max(1) as u64).max(1) as u32;
-    let mut ticks: u32 = 0;
-    let mut done = false;
     let mut high = 0u64;
     let mut at_peak = Vec::new();
-
-    while Instant::now() < deadline {
-        std::thread::sleep(interval);
-        ticks += 1;
-
-        let status = service.get_status();
-        if let IndexingStatus::Error(e) = &status {
-            panic!("indexing failed: {}", e);
-        }
-        let (walked, extracted, phase, file) = progress(&status);
+    testutil::run_to_idle(&service, TIMEOUT, interval, |status| {
+        let (walked, extracted, phase, file) = progress(status);
         let now = common::rss().unwrap_or(0);
         // Only on a new high: `smaps` costs far more than `status`.
         if now > high {
@@ -177,45 +152,20 @@ fn run(mode: &str, roots: &[String], db: &Path, interval: Duration, config_path:
             phase,
             file,
         });
-
-        if ticks.is_multiple_of(marker_every) && db.exists() {
-            if let Ok(conn) = rusqlite::Connection::open(db) {
-                if matches!(
-                    quicksearch_core::db::repo::get_last_full_index(&conn),
-                    Ok(Some(_))
-                ) {
-                    done = true;
-                    break;
-                }
-            }
-        }
-    }
+    });
     let elapsed = start.elapsed();
 
+    // The maintenance pass is inside the peak: it runs in the app too.
     let hwm = common::vm_hwm();
-    assert!(done, "indexing did not finish within {:?}", TIMEOUT);
 
-    let settled = settle(&service);
-    service.stop_indexing().expect("stop");
+    // The final release lands after `Idle` is published.
+    std::thread::sleep(SETTLE_QUIET);
+    let settled = common::rss().unwrap_or(0);
+    service.stop_indexing();
 
     report(
         mode, elapsed, baseline, hwm, settled, &samples, db, interval, &at_peak,
     );
-}
-
-/// RSS once the service is idle: what indexing keeps, where the peak says
-/// what it needs. The final release lands after `Idle` is published, hence
-/// the wait and then [`SETTLE_QUIET`].
-fn settle(service: &IndexingService) -> u64 {
-    let deadline = Instant::now() + SETTLE_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(service.get_status(), IndexingStatus::Idle) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    std::thread::sleep(SETTLE_QUIET);
-    common::rss().unwrap_or(0)
 }
 
 /// Flatten per-root progress into one line: the process has one address

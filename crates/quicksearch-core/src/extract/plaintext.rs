@@ -5,13 +5,13 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use super::{ExtractError, Extractor, Scratch};
+use super::{ExtractError, Limits};
 
 /// Non-`text/*` MIMEs the plaintext extractor claims. Every entry must be
 /// emitted by some MIME source and map to a [`crate::mime::FileType`]
 /// containing TEXT; the cross-check tests in `mime.rs` enforce both. The
-/// `audio/*` and `image/*` entries rely on this extractor registering before
-/// the audio and image extractors; first match wins.
+/// `audio/*` entries rely on [`super::format_of`] trying this list before
+/// audio.
 pub(crate) const EXTRA_TEXT_MIMES: &[&str] = &[
     "application/geo+json",
     "application/javascript",
@@ -38,22 +38,6 @@ pub(crate) const EXTRA_TEXT_MIMES: &[&str] = &[
     "message/rfc822",
 ];
 
-/// Decode `bytes`, a prefix of the file when `truncated`, into `out`. Valid
-/// UTF-8 is moved, not copied, which is why plaintext reads into a fresh
-/// buffer rather than the worker's scratch: reusing one would trade an
-/// allocation for a full-length `memcpy` per file.
-fn decode_into(
-    bytes: Vec<u8>,
-    path: &Path,
-    truncated: bool,
-    out: &mut String,
-) -> Result<(), ExtractError> {
-    super::append(out, crate::textenc::decode_text(bytes, path, truncated)?);
-    Ok(())
-}
-
-pub struct PlaintextExtractor;
-
 /// Read `size` bytes from `f`, never more than `cap`. A short read is not an
 /// error: a file that shrank keeps its prefix.
 ///
@@ -77,78 +61,52 @@ fn read_sized(f: &mut File, size: usize, cap: usize, path: &Path) -> Result<Vec<
     Ok(buf)
 }
 
-impl Extractor for PlaintextExtractor {
-    fn supports(&self, mime: &str) -> bool {
-        mime.starts_with("text/") || EXTRA_TEXT_MIMES.contains(&mime)
-    }
+/// A file over the read cap fails; one that shrank since the `fstat`
+/// keeps its prefix; one that grew is read to the sized length; its mtime
+/// moved, so the next run re-extracts.
+///
+/// Reads into a buffer of its own, not the worker's scratch: valid UTF-8 is
+/// moved out of it as the text, so reusing one would trade an allocation for
+/// a full-length `memcpy` per file.
+pub(super) fn extract(path: &Path, limits: Limits) -> Result<String, ExtractError> {
+    // Only the prefix that can survive truncation to `limits.text` is
+    // read: UTF-16 is the widest input per byte of UTF-8 output (2:1), so
+    // no file contributes more than twice the limit. Reading a 40 MiB log
+    // whole to keep 256 KiB of it was the content pass's peak memory.
+    let cap = limits.read.min(limits.text.saturating_mul(2));
+    let (mut f, meta) = super::open_for_extract(path, limits.read)?;
+    let size = meta.len() as usize;
 
-    /// A file over the read cap fails; one that shrank since the `fstat`
-    /// keeps its prefix; one that grew is read to the sized length; its mtime
-    /// moved, so the next run re-extracts.
-    fn extract(
-        &self,
-        path: &Path,
-        _mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-    ) -> Result<(), ExtractError> {
-        // Only the prefix that can survive truncation to `limits().text` is
-        // read: UTF-16 is the widest input per byte of UTF-8 output (2:1), so
-        // no file contributes more than twice the limit. Reading a 40 MiB log
-        // whole to keep 256 KiB of it was the content pass's peak memory.
-        let limits = scratch.limits();
-        let cap = limits.read.min(limits.text.saturating_mul(2));
-        let (mut f, meta) = super::open_for_extract(path, limits.read)?;
-        let size = meta.len() as usize;
-
-        // procfs/sysfs/some FUSE mounts report zero size for files with content;
-        // only they pay the read-to-EOF probe, capped against endless streams.
-        if size == 0 {
-            let mut buf = Vec::new();
-            f.take(cap as u64)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("plaintext read {}: {}", path.display(), e))?;
-            let truncated = buf.len() == cap;
-            return decode_into(buf, path, truncated, out);
-        }
-
-        let buf = read_sized(&mut f, size, cap, path)?;
-        decode_into(buf, path, size > cap, out)
-    }
-
-    /// The head belongs to the walk worker and is reused for the next file,
-    /// so it is decoded borrowed rather than copied to be given away.
-    fn extract_from_head(
-        &self,
-        path: &Path,
-        head: &[u8],
-        out: &mut String,
-    ) -> Option<Result<(), ExtractError>> {
-        Some(crate::textenc::decode_borrowed_text(head, path).map(|text| super::append(out, text)))
-    }
+    // procfs/sysfs/some FUSE mounts report zero size for files with content;
+    // only they pay the read-to-EOF probe, capped against endless streams.
+    let (buf, truncated) = if size == 0 {
+        let mut buf = Vec::new();
+        f.take(cap as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("plaintext read {}: {}", path.display(), e))?;
+        let truncated = buf.len() == cap;
+        (buf, truncated)
+    } else {
+        (read_sized(&mut f, size, cap, path)?, size > cap)
+    };
+    crate::textenc::decode_text(buf, path, truncated)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn scratch() -> Scratch {
-        Scratch::new(&crate::config::Config::default())
-    }
-
-    /// The default `maximum_text_file_size`, which bounds a read.
-    fn max_read() -> usize {
-        scratch().limits().read
+    fn limits() -> Limits {
+        Limits::for_config(&crate::config::Config::default())
     }
 
     fn extract(path: &Path) -> Result<String, ExtractError> {
-        crate::extract::extract_text(&PlaintextExtractor, path)
+        super::extract(path, limits())
     }
 
-    fn extract_from_head(path: &Path, head: &[u8]) -> Option<Result<String, ExtractError>> {
-        let mut out = String::new();
-        let outcome = PlaintextExtractor.extract_from_head(path, head, &mut out);
-        outcome.map(|r| r.map(|()| out))
+    /// The same text from a complete head, as a walk worker reads it.
+    fn extract_from_head(path: &Path, head: &[u8]) -> Result<String, ExtractError> {
+        crate::extract::extract_complete_head(path, "text/plain", head).expect("claimed")
     }
 
     fn tmp(tag: &str, body: &[u8]) -> std::path::PathBuf {
@@ -173,9 +131,7 @@ mod tests {
         );
         let from_disk = extract(&p).unwrap();
         let bytes = std::fs::read(&p).unwrap();
-        let from_head = extract_from_head(&p, &bytes)
-            .unwrap()
-            .unwrap();
+        let from_head = extract_from_head(&p, &bytes).unwrap();
         assert_eq!(from_disk, from_head);
         std::fs::remove_file(&p).ok();
     }
@@ -186,9 +142,7 @@ mod tests {
         let body = [0x68, 0x69, 0x00, 0xff];
         let p = tmp("binary", &body);
         let disk_err = extract(&p).unwrap_err();
-        let head_err = extract_from_head(&p, &body)
-            .unwrap()
-            .unwrap_err();
+        let head_err = extract_from_head(&p, &body).unwrap_err();
         assert_eq!(disk_err, head_err, "one decode path, one message");
         assert!(
             disk_err.contains("binary"),
@@ -203,9 +157,7 @@ mod tests {
         let body = b"une journ\xe9e agr\xe9able pr\xe8s de la rivi\xe8re";
         let p = tmp("latin1", body);
         let from_disk = extract(&p).unwrap();
-        let from_head = extract_from_head(&p, body)
-            .unwrap()
-            .unwrap();
+        let from_head = extract_from_head(&p, body).unwrap();
         assert_eq!(from_disk, from_head);
         assert_eq!(from_disk, "une journée agréable près de la rivière");
         std::fs::remove_file(&p).ok();
@@ -218,9 +170,7 @@ mod tests {
         body.extend(src.encode_utf16().flat_map(|u| u.to_le_bytes()));
         let p = tmp("utf16", &body);
         let from_disk = extract(&p).unwrap();
-        let from_head = extract_from_head(&p, &body)
-            .unwrap()
-            .unwrap();
+        let from_head = extract_from_head(&p, &body).unwrap();
         assert_eq!(from_disk, from_head);
         assert_eq!(
             from_disk, src,
@@ -243,7 +193,7 @@ mod tests {
     fn an_empty_file_extracts_to_empty_text() {
         let p = tmp("empty", b"");
         assert_eq!(extract(&p).unwrap(), "");
-        assert_eq!(extract_from_head(&p, &[]).unwrap().unwrap(), "");
+        assert_eq!(extract_from_head(&p, &[]).unwrap(), "");
         std::fs::remove_file(&p).ok();
     }
 
@@ -281,24 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn supports_text_mimes() {
-        let e = PlaintextExtractor;
-        assert!(e.supports("text/plain"));
-        assert!(e.supports("text/x-rust"));
-        assert!(e.supports("application/json"));
-        assert!(e.supports("application/x-sh"));
-        assert!(e.supports("image/svg+xml"));
-        assert!(e.supports("audio/x-mpegurl"));
-        assert!(e.supports("message/rfc822"));
-        // Never emitted by any MIME source; removed as dead.
-        assert!(!e.supports("application/x-shellscript"));
-        // RTF belongs to the RTF extractor, which registers first.
-        assert!(!e.supports("application/rtf"));
-        assert!(!e.supports("application/pdf"));
-        assert!(!e.supports("image/png"));
-    }
-
-    #[test]
     fn a_sized_read_stops_at_the_cap() {
         let body = vec![b'x'; 4096];
         let p = tmp("cap", &body);
@@ -312,14 +244,14 @@ mod tests {
     fn a_short_read_keeps_what_was_there() {
         let p = tmp("short", b"only ten!!");
         let mut f = File::open(&p).unwrap();
-        let out = read_sized(&mut f, 1_000_000, max_read(), &p).unwrap();
+        let out = read_sized(&mut f, 1_000_000, limits().read, &p).unwrap();
         assert_eq!(out, b"only ten!!");
         std::fs::remove_file(&p).ok();
     }
 
     /// Twice the text limit: the most any file can contribute to stored text.
     fn prefix_cap() -> usize {
-        scratch().limits().text * 2
+        limits().text * 2
     }
 
     #[test]

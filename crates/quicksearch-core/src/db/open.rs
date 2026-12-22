@@ -1,16 +1,17 @@
-//! Open-or-recreate: the sole entry point into the on-disk database.
-//! Policy: any schema mismatch wipes the database file and recreates it from
-//! scratch. There are no in-place migrations.
+//! Every way to open the on-disk database. [`open_or_recreate`] answers any
+//! schema mismatch by wiping the file and recreating it from scratch; no other
+//! open wipes, and there are no in-place migrations.
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::config::DbConfig;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags};
 
-use super::repo::get_info;
+use super::repo::{get_info, set_info};
 use super::schema::{
-    fts_create_sql, fts_set_pgsz, pragmas_search, recommended_search_cache_mib, Profile,
-    PRAGMAS_FAST, PRAGMAS_INCREMENTAL, PRAGMAS_READONLY, PRAGMAS_WALK_READER, SCHEMA_CURRENT,
+    fts_create_sql, fts_set_pgsz, pragmas, recommended_search_cache_mib, search_cache_kib, Profile,
+    INCREMENTAL_CACHE_KIB, READER_CACHE_KIB, SCHEMA_CURRENT, WALK_READER_CACHE_KIB,
+    WRITER_CACHE_KIB,
 };
 use crate::config::ProcessingConfig;
 use crate::security::IndexKey;
@@ -24,29 +25,14 @@ pub const KEY_MISMATCH_PREFIX: &str = "KEY_MISMATCH: ";
 /// holds for a file that has not changed: the digest ([`get_file_hash`]),
 /// MIME detection (`files.mime`, `files.type`), or an extractor added or
 /// fixed (`content_state` and the stored text). All are decided when a file
-/// is first seen and never again while its stamp holds, and
-/// `config_validation` records only settings, so only a wipe applies new
-/// code everywhere.
+/// is first seen and never again while its stamp holds, and an index records
+/// only settings, so only a wipe applies new code everywhere.
 ///
-/// v11 changed the cipher profile ([`schema::HMAC_MODE`] became `Off`), not a
-/// table. Keyed indexes are rebuilt anyway via the profile retry in
-/// [`open_probed`]; the bump rebuilds unprotected ones too.
-///
-/// v12 dropped the `mtime` and `mime` indexes (see [`schema::SCHEMA_CURRENT`]).
-/// Its rebuild also clears the rows a v1.1 index kept for symlink targets
-/// outside every root, which nothing removes now that links are not followed,
-/// replaces an index built under a word tokenizer (trigram is now the only
-/// one, so `schema_info` no longer records it), and carries the release's
-/// extractor and MIME fixes to rows already indexed.
-///
-/// v13 added `documents_text.text_len` and the `text_stats` row that keeps
-/// their count and total, the mean text length full-text ranking weighs
-/// counts against.
+/// v14: 16-byte hashes, the recorded settings in `schema_info`, and PDF text
+/// that two operators and one form of the glyph widths kept back.
 ///
 /// [`get_file_hash`]: crate::file_handling::get_file_hash
-/// [`schema::HMAC_MODE`]: super::schema::HMAC_MODE
-/// [`schema::SCHEMA_CURRENT`]: super::schema::SCHEMA_CURRENT
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_SCHEMA_VERSION: u32 = 14;
 
 /// Open `db_path`; on a schema mismatch, a full-text layout other than
 /// `processing` asks for (positions or none), or hashes recorded under
@@ -89,8 +75,11 @@ pub(crate) fn open_or_recreate_keyed(
         )),
         ProfileMatch::Current if db_matches_current(&conn, processing)? => {
             narrow_index_files(&path);
-            conn.execute_batch(PRAGMAS_FAST)
+            conn.execute_batch(&pragmas(true, WRITER_CACHE_KIB))
                 .map_err(|e| format!("Failed to apply pragmas: {}", e))?;
+            if processing.compact_text_index {
+                super::trigram::install(&conn)?;
+            }
             return Ok(conn);
         }
         // A path just created, or an empty file: nothing is rebuilt, so
@@ -145,7 +134,7 @@ fn open_probed(
     {
         // A fresh connection: after a failed decrypt the pager has formed an
         // opinion about the file, and `cipher_page_size` and the HMAC pragmas
-        // are honoured only before the first read.
+        // are honored only before the first read.
         let retry = make(db_path)?;
         if key_and_probe(&retry, db_path, key, previous).is_ok() {
             return Ok((retry, ProfileMatch::Previous(previous)));
@@ -178,39 +167,52 @@ pub fn open_existing(db_path: &str, write: bool) -> Result<Connection, String> {
     open_existing_keyed(db_path, write, super::key::process_key().as_ref())
 }
 
-fn open_profiled(db_path: &str, write: bool, pragmas: &str) -> Result<Connection, String> {
-    open_keyed_with_pragmas(db_path, write, super::key::process_key().as_ref(), pragmas)
+fn open_with_cache(db_path: &str, write: bool, cache_kib: i64) -> Result<Connection, String> {
+    open_keyed_with_cache(
+        db_path,
+        write,
+        super::key::process_key().as_ref(),
+        cache_kib,
+    )
 }
 
 /// A read-only connection for one walk's row prefetcher.
 pub fn open_walk_reader(db_path: &str) -> Result<Connection, String> {
-    open_profiled(db_path, false, PRAGMAS_WALK_READER)
+    open_with_cache(db_path, false, WALK_READER_CACHE_KIB)
 }
 
 /// The search worker's connection, held across requests.
 ///
 /// Its cache ceiling scales with the index, because it has to hold the `files`
 /// table every keystroke rescans; the file count is the one the last completed
-/// run stored ([`super::repo::stored_file_count`]). The connection opens on
-/// the read-only profile, reads that count, and then the search profile is
-/// applied; `PRAGMA cache_size` can change at any time, so the smaller ceiling
-/// lasts one `schema_info` read.
+/// run stored ([`super::repo::stored_file_count`]). The connection opens as a
+/// one-shot reader, reads that count, and only then takes its own ceiling;
+/// `PRAGMA cache_size` can change at any time, so the smaller one lasts one
+/// `schema_info` read.
 pub fn open_search_reader(db_path: &str) -> Result<Connection, String> {
-    let conn = open_profiled(db_path, false, PRAGMAS_READONLY)?;
+    let conn = open_with_cache(db_path, false, READER_CACHE_KIB)?;
     let cache_mib = super::key::search_cache_override().unwrap_or_else(|| {
         // No completed run yet means no counts and the floor, right for a
         // fresh index.
         let files = super::repo::stored_file_count(&conn);
         recommended_search_cache_mib(files, super::key::process_key().is_some())
     });
-    conn.execute_batch(&pragmas_search(cache_mib))
-        .map_err(|e| format!("Failed to apply search pragmas: {}", e))?;
+    conn.execute_batch(&format!(
+        "PRAGMA cache_size = -{};",
+        search_cache_kib(cache_mib)
+    ))
+    .map_err(|e| format!("Failed to apply search pragmas: {}", e))?;
     Ok(conn)
 }
 
 /// The coordinator's write connection for watcher events and reconciles.
 pub fn open_incremental_writer(db_path: &str) -> Result<Connection, String> {
-    open_profiled(db_path, true, PRAGMAS_INCREMENTAL)
+    let conn = open_with_cache(db_path, true, INCREMENTAL_CACHE_KIB)?;
+    // Only on a recorded `false`: with positions the filter would lose data.
+    if get_info(&conn, "fts_positions")?.as_deref() == Some("false") {
+        super::trigram::install(&conn)?;
+    }
+    Ok(conn)
 }
 
 pub(crate) fn open_existing_keyed(
@@ -218,19 +220,19 @@ pub(crate) fn open_existing_keyed(
     write: bool,
     key: Option<&IndexKey>,
 ) -> Result<Connection, String> {
-    let pragmas = if write {
-        PRAGMAS_FAST
+    let cache_kib = if write {
+        WRITER_CACHE_KIB
     } else {
-        PRAGMAS_READONLY
+        READER_CACHE_KIB
     };
-    open_keyed_with_pragmas(db_path, write, key, pragmas)
+    open_keyed_with_cache(db_path, write, key, cache_kib)
 }
 
-fn open_keyed_with_pragmas(
+fn open_keyed_with_cache(
     db_path: &str,
     write: bool,
     key: Option<&IndexKey>,
-    pragmas: &str,
+    cache_kib: i64,
 ) -> Result<Connection, String> {
     let flags = if write {
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -253,7 +255,7 @@ fn open_keyed_with_pragmas(
             db_path, CURRENT_SCHEMA_VERSION
         ));
     }
-    conn.execute_batch(pragmas)
+    conn.execute_batch(&pragmas(write, cache_kib))
         .map_err(|e| format!("Failed to apply pragmas: {}", e))?;
     Ok(conn)
 }
@@ -280,14 +282,12 @@ pub fn index_needs_rebuild(db_path: &str) -> bool {
     if matched != ProfileMatch::Current {
         return true;
     }
-    // Only `Ok` answers count: an `Err` means we could not tell. An empty
+    // Only an `Ok` answer counts: an `Err` means we could not tell. An empty
     // file is only given the schema, which is no reset.
-    matches!(schema_version_current(&conn), Ok(false))
-        && matches!(is_ours_or_empty(&conn), Ok(true))
-        && matches!(holds_no_schema(&conn), Ok(false))
+    matches!(schema_version_current(&conn), Ok(false)) && has_our_schema_info(&conn)
 }
 
-/// Serialises SQLCipher's process-wide `cipher_default_*` settings, which
+/// Serializes SQLCipher's process-wide `cipher_default_*` settings, which
 /// [`key_and_probe`] writes to select an
 /// [`HmacMode`](super::schema::HmacMode), against the `PRAGMA key` that
 /// consumes them, so two threads opening under different profiles cannot
@@ -333,10 +333,15 @@ fn key_and_probe(
         // `cipher_log_level = NONE` mutes SQLCipher's stderr HMAC trace on
         // wrong-password attempts; it must follow `PRAGMA key`, which has to
         // be the first statement to touch the file.
+        //
+        // SQLCipher turns `secure_delete` on with the key, so every page FTS5
+        // frees in a merge would be zeroed, encrypted and logged. A freed page
+        // is ciphertext already, and only a per-page HMAC needs it rewritten:
+        // back on if [`super::schema::HMAC_MODE`] ever is.
         let guard = crate::lock_ok(&CIPHER_DEFAULTS);
         let applied = conn.execute_batch(&format!(
             "{} PRAGMA key = \"x'{}'\"; PRAGMA cipher_log_level = NONE; \
-             PRAGMA cipher_page_size = {};",
+             PRAGMA cipher_page_size = {}; PRAGMA secure_delete = OFF;",
             profile.hmac.default_pragmas(),
             key.to_hex(),
             profile.page_size
@@ -454,48 +459,23 @@ fn notadb_message(db_path: &str, had_key: bool) -> String {
     )
 }
 
-/// Prefix tagging the "this file is not a QuickSearch index" refusal, so a
-/// caller can tell it from schema drift, which rebuilds.
-pub const FOREIGN_DB_PREFIX: &str = "FOREIGN_DB: ";
-
-/// Tables of the pre-`schema_info` layout. `files` is a loose end: another
-/// application's table called `files` reads as an ancient index of ours and is
-/// wiped, but refusing a genuine legacy index is the worse failure.
-const LEGACY_TABLES: &[&str] = &["files", "files_fts", "documents_text", "failed_files"];
-
 /// Whether `schema_info` exists and is shaped like ours. The shape, not the
 /// contents: an index whose creation stopped before the version row landed is
-/// still ours; a foreign table reusing the name is not.
+/// still ours; a foreign table reusing the name is not. No other table counts:
+/// `files` is a name another application's database may well use, and every
+/// release creates `schema_info` first.
 fn has_our_schema_info(conn: &Connection) -> bool {
     conn.prepare("SELECT key, value FROM schema_info").is_ok()
 }
 
-/// Whether the file is one of ours, or empty enough to become one. Internal
-/// `sqlite_%` names are excluded so an autoindex cannot make an
-/// otherwise-empty file look occupied.
+/// Whether the file is one of ours, or empty enough to become one.
 fn is_ours_or_empty(conn: &Connection) -> Result<bool, String> {
-    if has_our_schema_info(conn) {
-        return Ok(true);
-    }
-    let mut stmt = conn
-        .prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-        .map_err(|e| format!("read sqlite_master: {}", e))?;
-    let mut any = false;
-    let names = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| format!("read sqlite_master: {}", e))?;
-    for name in names {
-        let name = name.map_err(|e| format!("read sqlite_master: {}", e))?;
-        any = true;
-        if LEGACY_TABLES.contains(&name.as_str()) {
-            return Ok(true);
-        }
-    }
-    Ok(!any)
+    Ok(has_our_schema_info(conn) || holds_no_schema(conn)?)
 }
 
 /// Whether the file holds no schema at all: a path just created, or an empty
-/// file. `sqlite_%` names are excluded, as in [`is_ours_or_empty`].
+/// file. Internal `sqlite_%` names are excluded so an autoindex cannot make
+/// an otherwise-empty file look occupied.
 fn holds_no_schema(conn: &Connection) -> Result<bool, String> {
     conn.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%')",
@@ -520,12 +500,11 @@ fn foreign_database_message(conn: &Connection) -> Result<String, String> {
         .filter_map(Result::ok)
         .collect();
     Ok(format!(
-        "{}the file is a SQLite database, but not a QuickSearch index \
+        "The file is a SQLite database, but not a QuickSearch index \
          (it holds {}). Refusing to replace it — point [paths] database_path \
          somewhere else, or move that file away first.",
-        FOREIGN_DB_PREFIX,
         if names.is_empty() {
-            "tables this program does not recognise".to_string()
+            "tables this program does not recognize".to_string()
         } else {
             names.join(", ")
         }
@@ -540,12 +519,55 @@ fn schema_version_current(conn: &Connection) -> Result<bool, String> {
     Ok(version.as_deref() == Some(&CURRENT_SCHEMA_VERSION.to_string()))
 }
 
-/// True iff the DB has the current schema version, hashes recorded under
-/// this caller's `hash_length` (or none recorded), *and* the full-text layout
-/// it asked for.
+/// One setting the index at hand was built under at another value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigChange {
+    pub key: &'static str,
+    pub stored: String,
+    pub current: String,
+}
+
+/// The settings an index is built under for good, recorded in `schema_info`
+/// at its creation: positions are part of the full-text table's definition,
+/// and hashes over different lengths cannot be compared. Every other setting
+/// reconciles; see [`crate::scope`].
+fn built_under(processing: &ProcessingConfig) -> [(&'static str, String); 2] {
+    [
+        ("hash_length", processing.hash_length.to_string()),
+        (
+            "fts_positions",
+            (!processing.compact_text_index).to_string(),
+        ),
+    ]
+}
+
+/// The settings only a rebuild can apply that differ from the ones the index
+/// was built under. No scan re-hashes the rows a walk skips as unchanged, so
+/// a rebuild the user declines comes at the next run, by [`open_or_recreate`].
+pub fn rebuild_changes(
+    conn: &Connection,
+    processing: &ProcessingConfig,
+) -> Result<Vec<ConfigChange>, String> {
+    let mut changes = Vec::new();
+    for (key, current) in built_under(processing) {
+        // Every index of this version records both, so none is a difference.
+        let stored = get_info(conn, key)?.unwrap_or_default();
+        if stored != current {
+            changes.push(ConfigChange {
+                key,
+                stored,
+                current,
+            });
+        }
+    }
+    Ok(changes)
+}
+
+/// True iff the DB has the current schema version and nothing it was built
+/// under differs from `processing`.
 fn db_matches_current(conn: &Connection, processing: &ProcessingConfig) -> Result<bool, String> {
     if !schema_version_current(conn)? {
-        // Refuse rather than wipe unless the file is recognisably ours:
+        // Refuse rather than wipe unless the file is recognizably ours:
         // `database_path` is free text with no confirmation, and a typo
         // naming some other application's SQLite file would otherwise delete
         // it on the next indexing run. [`check_replaceable`] asks again at
@@ -555,23 +577,7 @@ fn db_matches_current(conn: &Connection, processing: &ProcessingConfig) -> Resul
         }
         return Ok(false);
     }
-    // No scan re-hashes the rows a walk skips as unchanged, so a declined
-    // `hash_length` change rebuilds here, at the next run. Each run records
-    // it in `config_validation`, not `schema_info`. None recorded (a fresh
-    // or never-run index) matches; any other value, numeric or not, does not.
-    let hash_length: Option<String> = conn
-        .query_row(
-            "SELECT value FROM config_validation WHERE key = 'hash_length'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("read config_validation.hash_length: {}", e))?;
-    if hash_length.is_some_and(|v| v != processing.hash_length.to_string()) {
-        return Ok(false);
-    }
-    let positions = (!processing.compact_text_index).to_string();
-    Ok(get_info(conn, "fts_positions")?.as_deref() == Some(&*positions))
+    Ok(rebuild_changes(conn, processing)?.is_empty())
 }
 
 /// SQLite's files beside the index at `path`: the `-` entries of
@@ -602,26 +608,15 @@ fn narrow_index_files(path: &Path) {
 }
 
 /// The smallest page any index of ours has been built at. An encrypted index
-/// has no header to recognise it by, but it is a whole number of pages.
-const MIN_PAGE_SIZE: u64 = {
-    let profiles = super::schema::PROFILES_PREVIOUS;
-    let mut min = super::schema::PROFILE.page_size;
-    let mut i = 0;
-    while i < profiles.len() {
-        if profiles[i].page_size < min {
-            min = profiles[i].page_size;
-        }
-        i += 1;
-    }
-    min as u64
-};
+/// has no header to recognize it by, but it is a whole number of pages.
+const MIN_PAGE_SIZE: u64 = 4096;
 
 /// How long [`check_replaceable`] waits out another connection's lock before
 /// calling the file in use.
 const PROBE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Whether the file at `path` may be deleted as an index: missing, empty,
-/// recognisably ours or too damaged to tell, or (with no SQLite header)
+/// recognizably ours or too damaged to tell, or (with no SQLite header)
 /// indistinguishable from an encrypted index. `Err` says why not. A file
 /// another program holds open, or one this process cannot read, is never
 /// deleted.
@@ -739,9 +734,9 @@ fn has_sqlite_magic(path: &Path) -> std::io::Result<bool> {
 /// Delete the index at `path` and SQLite's sidecars beside it (`-wal`, `-shm`,
 /// `-journal`); the instance's `.lock` is kept. Refused, with nothing
 /// touched, unless [`check_replaceable`] allows it: the file must be empty,
-/// recognisably an index, or indistinguishable from an encrypted one, and not
-/// held by another program. A missing index is not an error, and sidecar
-/// failures are ignored.
+/// recognizably an index, too damaged to tell, or indistinguishable from an
+/// encrypted one, and not held by another program. A missing index is not an
+/// error, and sidecar failures are ignored.
 ///
 /// Every [`super::hold_index`] callback runs first, so this process's own
 /// readers let go. Deletes retry because on Windows they fail while any handle
@@ -824,7 +819,7 @@ fn wipe_and_reopen(
         .map_err(|e| format!("Failed to reopen database after rebuild: {}", e))?;
     narrow_index_files(path);
     key_and_probe(&conn, &path.to_string_lossy(), key, profile)?;
-    conn.execute_batch(PRAGMAS_FAST)
+    conn.execute_batch(&pragmas(true, WRITER_CACHE_KIB))
         .map_err(|e| format!("Failed to apply pragmas after rebuild: {}", e))?;
     Ok(conn)
 }
@@ -838,6 +833,9 @@ fn apply_current_schema(
     conn.execute_batch(SCHEMA_CURRENT)
         .map_err(|e| format!("Failed to create current schema tables: {}", e))?;
     let positions = !processing.compact_text_index;
+    if !positions {
+        super::trigram::install(conn)?;
+    }
     conn.execute_batch(&fts_create_sql(positions))
         .map_err(|e| format!("Failed to create searchabletext: {}", e))?;
     // Only here: FTS5's leaf size must suit this file's page size and
@@ -846,19 +844,15 @@ fn apply_current_schema(
     fts_set_pgsz(conn, profile, key.is_some())
         .map_err(|e| format!("Failed to set searchabletext pgsz: {}", e))?;
 
-    let now = crate::log::now_unix();
     // `fts_positions` is read back by every search (`repo::fts_positions`),
     // which must phrase its queries for the table as it was built.
-    conn.execute(
-        "INSERT INTO schema_info(key, value) VALUES ('version', ?1), ('created_at', ?2), \
-         ('fts_positions', ?3)",
-        params![
-            CURRENT_SCHEMA_VERSION.to_string(),
-            now.to_string(),
-            positions.to_string()
-        ],
-    )
-    .map_err(|e| format!("Failed to seed schema_info: {}", e))?;
+    let about = [
+        ("version", CURRENT_SCHEMA_VERSION.to_string()),
+        ("created_at", crate::log::now_unix().to_string()),
+    ];
+    for (key, value) in about.into_iter().chain(built_under(processing)) {
+        set_info(conn, key, &value).map_err(|e| format!("Failed to seed schema_info: {}", e))?;
+    }
 
     Ok(())
 }

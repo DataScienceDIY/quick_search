@@ -8,13 +8,13 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use crate::config::{Config, IgnoreSet};
-use crate::extract::Registry;
 use crate::file_handling::{
     classify, dir_to_db_parent, path_to_db_string, prepare_file_record, DirRows, FileIndexAction,
     OwnedNewFile, Stamp, UnreadableDirs,
@@ -75,7 +75,7 @@ pub enum WalkEvent {
 /// where `FindNextFileW` returns size, mtime and attributes alongside the
 /// name; Unix `getdents64` returns only `d_type`.
 struct PendingFile {
-    path: PathBuf,
+    path: String,
     cached: Option<crate::platform::CachedMetadata>,
     /// The stored stamp, taken out of the directory's rows as it was listed;
     /// `None` when the file has no row yet.
@@ -126,13 +126,12 @@ struct Ctx {
     index_files: HashSet<PathBuf>,
     pruned: PruneCounts,
     config: Config,
-    registry: Arc<Registry>,
     unreadable: UnreadableDirs,
     stop_flag: Arc<AtomicBool>,
-    /// The roots this walk was seeded with. A root that vanishes before its
+    /// The directory this walk started from. A root that vanishes before its
     /// read (an unplugged drive, an autofs expiry) is recorded, never swept,
     /// whether or not its parent resolves.
-    roots: Vec<PathBuf>,
+    root: PathBuf,
 }
 
 /// Unreadable-directory warnings allowed per run.
@@ -172,7 +171,7 @@ fn read_directory(
         // deletion: its parent outlives an unmount.
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
-                && !ctx.roots.iter().any(|root| root == dir)
+                && dir != ctx.root
                 && dir.parent().is_some_and(|p| p.symlink_metadata().is_ok()) =>
         {
             stale.extend(rows.into_keys().map(|n| path_to_db_string(&dir.join(n))));
@@ -194,6 +193,11 @@ fn read_directory(
     // churn 246–257 → 231–240 MiB; time within noise, being `stat`-bound.
     let mut unreadable_entry = false;
 
+    // One answer for every entry here: only a root, or something above it,
+    // can match, as a match further down kept the walk out. Measured against
+    // testing each entry's every ancestor (`indexprobe warm`, `/usr`, 492k
+    // files, three excluded folders): 12% less CPU.
+    let dir_ignored = ctx.ignore.matches_path_pattern(dir);
     let mut files = Vec::new();
     for entry in entries {
         let entry = match entry {
@@ -209,26 +213,31 @@ fn read_directory(
             }
         };
 
-        // The name borrowed from the path, which the entry allocates either
-        // way: `file_name()` would allocate a second copy. With the path's
-        // buffer becoming its `String` in `prepare`, measured (`indexprobe
-        // warm`, `/usr`, 373k files): 9.2–9.6 → 6.6–6.9 allocations per
-        // file, churn 240–247 → 203–210 MiB, user CPU 0.92–1.01 → 0.83–0.92 s.
-        let path = entry.path();
         // The walk's one screen for names the index cannot spell (invalid
         // UTF-8 on Unix, unpaired UTF-16 surrogates on Windows; see
         // `path_to_db_string`), skipped by choice. Its row cannot exist: no
         // stored row can carry such a name.
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            if UNREPRESENTABLE_WARNINGS.allow() {
-                crate::log_warn!(
-                    "Skipping {:?} (name is not valid UTF-8, so it cannot be stored, hashed \
-                     or text-indexed)",
-                    path
-                );
+        let path = match entry.path().into_os_string().into_string() {
+            Ok(path) => path,
+            Err(raw) => {
+                if UNREPRESENTABLE_WARNINGS.allow() {
+                    crate::log_warn!(
+                        "Skipping {:?} (name is not valid UTF-8, so it cannot be stored, hashed \
+                         or text-indexed)",
+                        raw
+                    );
+                }
+                continue;
             }
-            continue;
         };
+        // The name borrowed from the path, which the entry allocates either
+        // way: `file_name()` would allocate a second copy. With the path's
+        // buffer itself becoming the `String`, measured (`indexprobe warm`,
+        // `/usr`, 373k files): 9.2–9.6 → 6.6–6.9 allocations per file, churn
+        // 240–247 → 203–210 MiB, user CPU 0.92–1.01 → 0.83–0.92 s.
+        let name = path
+            .rsplit_once(MAIN_SEPARATOR)
+            .map_or(path.as_str(), |(_, name)| name);
         // The closure runs only on Windows, where `entry.metadata()` is free
         // and reports the entry itself, not a link target.
         let hidden = if ctx.include_hidden {
@@ -249,7 +258,7 @@ fn read_directory(
                     crate::log_info!(
                         "skipping {}: hidden attribute set (enable \"include hidden \
                          files\" to index it)",
-                        path.display()
+                        path
                     );
                 }
                 continue;
@@ -264,7 +273,11 @@ fn read_directory(
             ctx.pruned.ignored.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        if ctx.ignore.matches_path_pattern(&path) || ctx.index_files.contains(&path) {
+        let as_path = Path::new(&path);
+        if dir_ignored
+            || ctx.ignore.matches_path_itself(as_path)
+            || ctx.index_files.contains(as_path)
+        {
             ctx.pruned.ignored.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -273,7 +286,7 @@ fn read_directory(
         match entry.file_type() {
             // Row left in `rows`: a name that was a file last run and is a
             // directory now should lose its row.
-            Ok(ft) if ft.is_dir() => found.push(Found::Dir(path)),
+            Ok(ft) if ft.is_dir() => found.push(Found::Dir(PathBuf::from(path))),
             // Never followed, to a file or a directory (on Windows a junction
             // is one too). Row left in `rows`: a name that was a file last
             // run and is a link now should lose its row.
@@ -303,8 +316,8 @@ fn read_directory(
         stale.extend(rows.into_keys().map(|name| path_to_db_string(&dir.join(name))));
     }
 
-    // Spread a wide directory across the pool, keeping the tail for ourselves
-    // so the entries the read just warmed are handled now.
+    // Spread a wide directory across the pool, keeping the first few for
+    // ourselves so entries the read just warmed are handled now.
     while files.len() > FILES_PER_JOB {
         let chunk = files.split_off(files.len() - FILES_PER_JOB);
         found.push(Found::Files(chunk));
@@ -326,20 +339,14 @@ fn prepare(file: PendingFile, ctx: &Ctx, scratch: &mut crate::extract::Scratch) 
         cached,
         stored,
     } = file;
-    // Every route here has already screened the path for UTF-8, and every
-    // walk path is a normalized root with names joined on, so it already is
-    // its stored spelling: the buffer becomes the `String` without a copy
-    // (see `path_to_db_string`).
-    let db_path = path.into_os_string().into_string().unwrap_or_else(|path| {
-        debug_assert!(false, "an unrepresentable path reached prepare(): {:?}", path);
-        path_to_db_string(Path::new(&path))
-    });
-    debug_assert_eq!(db_path, path_to_db_string(Path::new(&db_path)));
+    // A walk path is a normalized root with names joined on, so it already
+    // is its stored spelling.
+    debug_assert_eq!(path, path_to_db_string(Path::new(&path)));
 
-    let Ok(meta) = crate::platform::metadata_or_stat(Path::new(&db_path), cached) else {
+    let Ok(meta) = crate::platform::metadata_or_stat(Path::new(&path), cached) else {
         // Seen but unreadable: a transient stat failure must not read as
         // "deleted".
-        return WalkedFile::skipped(db_path);
+        return WalkedFile::skipped(path);
     };
 
     let action = classify(stored, Stamp::of(&meta));
@@ -348,7 +355,7 @@ fn prepare(file: PendingFile, ctx: &Ctx, scratch: &mut crate::extract::Scratch) 
         FileIndexAction::Skip => None,
         // `prepare_file_record` gates on `is_file()`, which keeps us from
         // opening a FIFO, an uninterruptible forever-block.
-        _ => prepare_file_record(&db_path, &meta, &ctx.config, &ctx.registry, scratch),
+        _ => prepare_file_record(&path, &meta, &ctx.config, scratch),
     };
     // The record's stamp is the opened handle's. One that matches the row
     // after all (a lagging Windows directory entry) was never a change, and
@@ -358,11 +365,11 @@ fn prepare(file: PendingFile, ctx: &Ctx, scratch: &mut crate::extract::Scratch) 
             .as_ref()
             .is_some_and(|rec| classify(stored, Stamp::of_record(rec)) == FileIndexAction::Skip)
     {
-        return WalkedFile::skipped(db_path);
+        return WalkedFile::skipped(path);
     }
 
     WalkedFile {
-        path: db_path,
+        path,
         action,
         record,
     }
@@ -403,6 +410,10 @@ fn worker(shared: &Shared, ctx: &Ctx, tx: &mpsc::SyncSender<WalkEvent>) {
 /// Send `stale`, if any, then each file's prepared record. `false` once the
 /// run is stopped or the receiver is gone, which means the run was stopped or
 /// failed: not an error.
+///
+/// One event a file: gathering a job's unchanged files into one took 18% off
+/// the walk's allocations and nothing measurable off its time (`indexprobe
+/// warm`, `/usr`, 492k files). Measured and rejected.
 fn deliver(
     files: Vec<PendingFile>,
     stale: Vec<String>,
@@ -451,7 +462,6 @@ fn prefetcher(shared: &Shared, db_path: &str) {
 /// stops the workers and joins them.
 pub struct ParallelWalk {
     rx: Option<mpsc::Receiver<WalkEvent>>,
-    pending: Option<WalkEvent>,
     handles: Vec<JoinHandle<()>>,
     prefetch: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -489,21 +499,6 @@ impl ParallelWalk {
         self.shared.stats.clone()
     }
 
-    /// How many directories the walk has queued and roughly what their paths
-    /// own on the heap: the set is live for the whole run, one of the few
-    /// structures that track the tree. Locks the queue and walks it, so it
-    /// belongs to the census and nothing else.
-    #[cfg(feature = "probe")]
-    pub fn seen_dirs_footprint(&self) -> (usize, u64) {
-        let q = crate::lock_ok(&self.shared.queue);
-        let bytes: u64 = q
-            .seen_dirs
-            .iter()
-            .map(|d| (d.as_os_str().len() + std::mem::size_of::<PathBuf>()) as u64)
-            .sum();
-        (q.seen_dirs.len(), bytes)
-    }
-
     /// Join the workers and report whether the walk was clean: it ran to its
     /// end, every queued directory read or recorded unreadable, with no
     /// thread panicking. Only then does "not seen" mean "gone". A stopped,
@@ -521,56 +516,20 @@ impl ParallelWalk {
         }
         clean && crate::lock_ok(&self.shared.queue).exhausted
     }
-}
 
-/// Result of a non-blocking pull from a producer pool.
-pub enum TryNext<T> {
-    Item(T),
-    Empty,
-    /// All workers exited, for any reason.
-    Finished,
-}
-
-/// `None` is a receiver the owner already dropped: reads as finished.
-pub(crate) fn try_recv_next<T>(rx: Option<&mpsc::Receiver<T>>) -> TryNext<T> {
-    match rx {
-        None => TryNext::Finished,
-        Some(rx) => match rx.try_recv() {
-            Ok(item) => TryNext::Item(item),
-            Err(mpsc::TryRecvError::Empty) => TryNext::Empty,
-            Err(mpsc::TryRecvError::Disconnected) => TryNext::Finished,
-        },
-    }
-}
-
-impl ParallelWalk {
-    /// Non-blocking variant of `next`, for callers multiplexing several walks.
-    pub fn try_next(&mut self) -> TryNext<WalkEvent> {
-        if let Some(event) = self.pending.take() {
-            return TryNext::Item(event);
-        }
-        try_recv_next(self.rx.as_ref())
+    /// Non-blocking variant of `next`, for callers multiplexing several
+    /// walks. `Disconnected` once every worker has exited, for any reason.
+    pub fn try_next(&mut self) -> Result<WalkEvent, TryRecvError> {
+        let rx = self.rx.as_ref().ok_or(TryRecvError::Disconnected)?;
+        rx.try_recv()
     }
 
-    /// Wait up to `timeout` for output, holding it for the next `try_next`;
-    /// `false` on a timeout. Parks on the channel rather than sleeping: the
-    /// default Windows timer tick is 15.6 ms, so a 2 ms sleep stalls for
-    /// 15.6, while `recv_timeout` wakes as soon as output arrives.
-    pub fn wait_ready(&mut self, timeout: std::time::Duration) -> bool {
-        if self.pending.is_some() {
-            return true;
-        }
-        let Some(rx) = self.rx.as_ref() else {
-            return true;
-        };
-        match rx.recv_timeout(timeout) {
-            Ok(event) => {
-                self.pending = Some(event);
-                true
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => true,
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
-        }
+    /// The next event, waiting up to `timeout` for one. Parks on the channel
+    /// rather than sleeping: the default Windows timer tick is 15.6 ms, so a
+    /// 2 ms sleep stalls for 15.6, while `recv_timeout` wakes as soon as
+    /// output arrives.
+    pub fn next_within(&mut self, timeout: std::time::Duration) -> Option<WalkEvent> {
+        self.rx.as_ref()?.recv_timeout(timeout).ok()
     }
 }
 
@@ -578,9 +537,6 @@ impl Iterator for ParallelWalk {
     type Item = WalkEvent;
 
     fn next(&mut self) -> Option<WalkEvent> {
-        if let Some(event) = self.pending.take() {
-            return Some(event);
-        }
         self.rx.as_ref()?.recv().ok()
     }
 }
@@ -592,71 +548,62 @@ impl Drop for ParallelWalk {
     }
 }
 
-/// Walk `roots` in parallel, yielding every indexable file exactly once per
-/// canonical path. Links inside a root are never followed; a root that is
-/// itself one is walked at its target. `workers` (clamped to 1..=64) is
-/// explicit for per-root overrides; `db_path` is opened read-only by the row
-/// prefetcher.
-#[allow(clippy::too_many_arguments)]
+/// Walk `root` in parallel, yielding every indexable file exactly once.
+/// Links inside it are never followed; a root that is itself one is walked at
+/// its target. `workers` (clamped to 1..=64) is explicit for per-root
+/// overrides; `db_path` is opened read-only by the row prefetcher.
 pub fn walk_indexable_files(
-    roots: &[String],
+    root: &str,
     include_hidden: bool,
     ignore: IgnoreSet,
     db_path: &str,
     config: Config,
-    registry: Arc<Registry>,
     stop_flag: Arc<AtomicBool>,
     workers: usize,
 ) -> ParallelWalk {
-    let mut queue = Queue::default();
-    let mut unresolvable: Vec<PathBuf> = Vec::new();
-    for root in roots {
-        // A non-canonical root makes every file look new and every stored
-        // row look stale. Roots themselves are never filtered: the user
-        // chose them.
-        match fs::canonicalize(root) {
-            // A root string is UTF-8 (from the config), but what it resolves
-            // to need not be (see `path_to_db_string`); treated as
-            // unresolvable.
-            Ok(dir) if dir.to_str().is_none() => {
-                crate::log_warn!(
-                    "cannot index root {}: it resolves to {:?}, whose name is not valid UTF-8",
-                    root,
-                    dir
-                );
-                unresolvable.push(PathBuf::from(root));
-            }
-            // A mountpoint with nothing mounted on it lists as empty; walking
-            // it would read every row under it as deleted. The cost: a root
-            // emptied on purpose keeps its rows until it holds an entry again.
-            Ok(dir) if fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) => {
-                crate::log_warn!(
-                    "root {} is empty; keeping its index entries in case nothing is mounted there",
-                    root
-                );
-                unresolvable.push(PathBuf::from(path_to_db_string(&dir)));
-            }
-            Ok(dir) => {
-                let dir = PathBuf::from(path_to_db_string(&dir));
-                if queue.seen_dirs.insert(dir.clone()) {
-                    queue.needs_rows.push(dir);
-                }
-            }
-            Err(e) => {
-                crate::log_warn!("cannot resolve indexing root {}: {}", root, e);
-                // An unmounted root is indistinguishable from "everything
-                // was deleted"; recorded so stale cleanup leaves it alone, as
-                // the empty arm above does for an empty mountpoint. A
-                // mountpoint nested below a root is not covered: unmounted,
-                // it reads as a directory whose files were all deleted.
-                unresolvable.push(PathBuf::from(root));
-            }
+    // A non-canonical root makes every file look new and every stored row
+    // look stale. The root itself is never filtered: the user chose it.
+    let (root, walkable) = match fs::canonicalize(root) {
+        // A root string is UTF-8 (from the config), but what it resolves to
+        // need not be (see `path_to_db_string`); treated as unresolvable.
+        Ok(dir) if dir.to_str().is_none() => {
+            crate::log_warn!(
+                "cannot index root {}: it resolves to {:?}, whose name is not valid UTF-8",
+                root,
+                dir
+            );
+            (PathBuf::from(root), false)
         }
+        // A mountpoint with nothing mounted on it lists as empty; walking it
+        // would read every row under it as deleted. The cost: a root emptied
+        // on purpose keeps its rows until it holds an entry again.
+        Ok(dir) if fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) => {
+            crate::log_warn!(
+                "root {} is empty; keeping its index entries in case nothing is mounted there",
+                root
+            );
+            (PathBuf::from(path_to_db_string(&dir)), false)
+        }
+        Ok(dir) => (PathBuf::from(path_to_db_string(&dir)), true),
+        Err(e) => {
+            crate::log_warn!("cannot resolve indexing root {}: {}", root, e);
+            (PathBuf::from(root), false)
+        }
+    };
+    let mut queue = Queue::default();
+    let unreadable = UnreadableDirs::default();
+    if walkable {
+        queue.seen_dirs.insert(root.clone());
+        queue.needs_rows.push(root.clone());
+    } else {
+        // An unmounted root is indistinguishable from "everything was
+        // deleted"; recorded so stale cleanup leaves it alone. A mountpoint
+        // nested below a root is not covered: unmounted, it reads as a
+        // directory whose files were all deleted.
+        unreadable.record(root.clone());
     }
 
     let threads = workers.clamp(1, 64);
-    // Nothing but the roots is queued yet.
-    let roots = queue.needs_rows.clone();
     let shared = Arc::new(Shared {
         queue: Mutex::new(queue),
         idle: Condvar::new(),
@@ -668,15 +615,10 @@ pub fn walk_indexable_files(
         index_files: crate::file_handling::index_file_set(Path::new(db_path)),
         pruned: PruneCounts::default(),
         config,
-        registry,
-        unreadable: UnreadableDirs::default(),
+        unreadable,
         stop_flag,
-        roots,
+        root,
     });
-
-    for root in unresolvable {
-        ctx.unreadable.record(root);
-    }
 
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
     let handles = (0..threads)
@@ -702,7 +644,6 @@ pub fn walk_indexable_files(
 
     ParallelWalk {
         rx: Some(rx),
-        pending: None,
         handles,
         prefetch: Some(prefetch),
         shared,
@@ -711,12 +652,9 @@ pub fn walk_indexable_files(
 }
 
 /// A network share wants far more threads than cores, since each worker is
-/// mostly blocked on a round trip; with mixed roots the higher count wins.
-pub fn thread_count_for(roots: &[String]) -> usize {
-    let network = roots
-        .iter()
-        .any(|r| crate::platform::is_network_path(Path::new(r)));
-    if network {
+/// mostly blocked on a round trip.
+pub fn thread_count_for(root: &str) -> usize {
+    if crate::platform::is_network_path(Path::new(root)) {
         NETWORK_THREADS
     } else {
         LOCAL_THREADS

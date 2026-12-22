@@ -44,7 +44,6 @@ gui = [
     "dep:raw-window-handle",
     "dep:x11rb",
     "dep:wayland-client",
-    "dep:wayland-backend",
     "dep:wayland-protocols",
 ]
 # "Remember on this device" for a password-protected index (Secret Service
@@ -122,10 +121,10 @@ x11rb = { version = "0.13", optional = true }
 
 # The Wayland half of `activate::raise`: a guest connection over winit's
 # wl_display that hands the compositor an xdg-activation token for our
-# surface. winit and sctk already enable all three with these features, so
-# nothing new compiles.
-wayland-client = { version = "0.31", optional = true }
-wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+# surface. Both crates are already in the tree through winit and sctk.
+# `system`, which `Backend::from_foreign_display` needs, only turns on
+# wayland-backend's `client_system`, as winit does, so nothing new compiles.
+wayland-client = { version = "0.31", features = ["system"], optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 
 # NUL stdio for the GUI binary (which has no standard handles when launched

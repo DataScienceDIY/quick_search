@@ -11,31 +11,20 @@
 pub struct Snippet {
     /// The excerpt, sliced verbatim from the source text.
     pub window: String,
-    /// Byte ranges *into `window`*, sorted, non-overlapping (overlapping
-    /// term hits are coalesced), always on char boundaries.
+    /// Byte ranges *into `window`*, sorted, non-overlapping (touching term
+    /// hits are one range), always on char boundaries.
     pub ranges: Vec<(usize, usize)>,
     /// Content exists before/after the window.
     pub truncated_start: bool,
     pub truncated_end: bool,
 }
 
-impl Snippet {
-    fn empty() -> Snippet {
-        Snippet {
-            window: String::new(),
-            ranges: Vec::new(),
-            truncated_start: false,
-            truncated_end: false,
-        }
-    }
-}
-
 /// What [`extract_folded`] found in one body.
 #[derive(Debug, Clone)]
 pub struct Found {
     pub snippet: Snippet,
-    /// Occurrences in any ASCII case, counted before touching ones were
-    /// coalesced: what the full-text pass ranks on.
+    /// Occurrences in any ASCII case, touching ones each on their own: what
+    /// the full-text pass ranks on.
     pub count: usize,
     /// How many of those are spelled exactly as typed.
     pub exact: usize,
@@ -67,70 +56,52 @@ pub fn extract_folded(
 
     // `memmem`, not `str::match_indices`: measured faster on whole-body
     // scans. The walk runs to the end (the counts must see every occurrence),
-    // but matches past the window's right edge are not stored.
-    let mut matches: Vec<(usize, usize)> = Vec::new();
+    // but an occurrence past the window's right edge is not marked.
+    let mut marks: Vec<(usize, usize)> = Vec::new();
+    let mut window = (0, 0);
     let (mut count, mut exact) = (0usize, 0usize);
-    // The window's right edge once the first match fixes it, from the same
-    // [`window_bounds`] the window itself uses.
-    let mut keep_below: Option<usize> = None;
-    // The end of the last kept match, so a chain of touching occurrences
-    // (`abab…` for `ab`) that starts inside the window and continues past
-    // it stays intact for `coalesce_overlapping` and the expansion step.
-    let mut chain_end = 0usize;
     for at in memchr::memmem::find_iter(folded.as_bytes(), term.as_bytes()) {
-        // Before any dropping: two abutting occurrences are two hits for
-        // ranking even though they paint as one highlight.
+        let end = at + term.len();
         count += 1;
-        if text.as_bytes()[at..at + term.len()] == *typed.as_bytes() {
-            exact += 1;
+        exact += usize::from(text.as_bytes()[at..end] == *typed.as_bytes());
+        match marks.last_mut() {
+            None => {
+                window = window_bounds(text, at, budget);
+                marks.push((at, end));
+            }
+            // Touching occurrences (`abab…` for `ab`) paint as one mark, which
+            // may run past the window's edge: the edge moves, not the mark.
+            Some(last) if last.1 == at => last.1 = end,
+            Some(_) if at < window.1 => marks.push((at, end)),
+            Some(_) => {}
         }
-        let bound = *keep_below.get_or_insert_with(|| window_bounds(text, at, budget).1);
-        if at >= bound && at > chain_end {
-            // Past the edge and not chained to anything kept: keep counting,
-            // stop storing.
-            continue;
-        }
-        chain_end = at + term.len();
-        matches.push((at, chain_end));
     }
-
-    if matches.is_empty() {
-        return None;
-    }
-
-    // One term's occurrences arrive in order and never overlap; only
-    // abutting ones merge.
-    let matches = coalesce_overlapping(matches);
-
-    let (win_start, mut win_end) = window_bounds(text, matches[0].0, budget);
     // A match straddling the right edge is fully included, not cut mid-hit.
-    if let Some((_, end)) = matches.iter().rfind(|(s, _)| *s < win_end) {
-        if *end > win_end {
-            win_end = text.ceil_char_boundary(*end);
-        }
-    }
-
-    let ranges = matches
-        .iter()
-        .filter(|(s, e)| *e > win_start && *s < win_end)
-        .map(|(s, e)| {
-            (
-                (*s).max(win_start) - win_start,
-                (*e).min(win_end) - win_start,
-            )
-        })
-        .collect();
+    let win_end = window.1.max(marks.last()?.1);
 
     Some(Found {
-        snippet: Snippet {
-            window: text[win_start..win_end].to_string(),
-            ranges,
-            truncated_start: win_start > 0,
-            truncated_end: win_end < text.len(),
-        },
+        snippet: cut(text, window.0, win_end, marks),
         count,
         exact,
     })
+}
+
+/// `text[start..end]` as a window, with `marks`, ranges in `text`, moved into it.
+fn cut(
+    text: &str,
+    start: usize,
+    end: usize,
+    marks: impl IntoIterator<Item = (usize, usize)>,
+) -> Snippet {
+    Snippet {
+        window: text[start..end].to_string(),
+        ranges: marks
+            .into_iter()
+            .map(|(s, e)| (s - start, e - start))
+            .collect(),
+        truncated_start: start > 0,
+        truncated_end: end < text.len(),
+    }
 }
 
 /// The window cut around a match that starts at `first`: from a third of
@@ -161,63 +132,16 @@ fn aligned_range(text: &str, range: (usize, usize)) -> (usize, usize) {
 /// and path tiers use. `window` is the field verbatim, so the ranges index the
 /// field the column is already painting.
 pub fn whole_field(text: &str, range: (usize, usize)) -> Snippet {
-    if text.is_empty() {
-        return Snippet::empty();
-    }
-    let (start, end) = aligned_range(text, range);
-    Snippet {
-        window: text.to_string(),
-        ranges: if end > start {
-            vec![(start, end)]
-        } else {
-            Vec::new()
-        },
-        truncated_start: false,
-        truncated_end: false,
-    }
+    window_around(text, range, usize::MAX)
 }
 
 /// Build a snippet window around one known match range in `text`. The range
 /// is clamped into `text` and widened to char boundaries.
 pub fn window_around(text: &str, range: (usize, usize), budget: usize) -> Snippet {
-    if text.is_empty() {
-        return Snippet::empty();
-    }
-    let (ms, me) = aligned_range(text, range);
-    let (win_start, win_end) = window_bounds(text, ms, budget);
+    let (from, to) = aligned_range(text, range);
+    let (start, end) = window_bounds(text, from, budget);
     // The whole match stays inside the window.
-    let win_end = win_end.max(me);
-
-    let ranges = if me > ms {
-        vec![(ms - win_start, me - win_start)]
-    } else {
-        Vec::new()
-    };
-    Snippet {
-        window: text[win_start..win_end].to_string(),
-        ranges,
-        truncated_start: win_start > 0,
-        truncated_end: win_end < text.len(),
-    }
-}
-
-/// Merge adjacent/overlapping ranges. Input must be sorted by start.
-fn coalesce_overlapping(v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    let mut out = Vec::with_capacity(v.len());
-    let mut it = v.into_iter();
-    let Some(mut cur) = it.next() else {
-        return out;
-    };
-    for next in it {
-        if next.0 <= cur.1 {
-            cur.1 = cur.1.max(next.1);
-        } else {
-            out.push(cur);
-            cur = next;
-        }
-    }
-    out.push(cur);
-    out
+    cut(text, start, end.max(to), (to > from).then_some((from, to)))
 }
 
 #[cfg(test)]

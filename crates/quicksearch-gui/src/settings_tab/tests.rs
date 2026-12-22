@@ -400,7 +400,7 @@ fn the_columns_block_reports_a_change_immediately() {
     );
 }
 
-/// The path is shown checked and greyed rather than left out, so "why can
+/// The path is shown checked and grayed rather than left out, so "why can
 /// I not remove it?" has an answer on screen.
 #[test]
 fn the_columns_block_offers_every_column_but_the_path() {
@@ -524,21 +524,21 @@ fn the_search_cache_hint_explains_the_automatic_value() {
     // came from.
     cfg.security.password_protected = true;
     let keyed = search_cache_hint(&cfg, Some(200_000)).expect("a hint");
-    assert!(keyed.contains("28 MiB"), "{}", keyed);
+    assert!(keyed.contains("25 MiB"), "{}", keyed);
     assert!(keyed.contains("200,000"), "{}", keyed);
 
     // Encrypted and past it: says so, and says what the index actually wants,
     // or the override cannot be found by the people who need it.
     let capped = search_cache_hint(&cfg, Some(2_000_000)).expect("a hint");
     assert!(
-        capped.contains("192 MiB") && capped.contains("286 MiB"),
+        capped.contains("192 MiB") && capped.contains("251 MiB"),
         "the capped hint must name both the cap and the want: {}",
         capped
     );
 }
 
 /// The whole point: with advanced off, only the everyday rows are on screen,
-/// and with it on nothing has gone missing. `ROWS` is the categorisation, so
+/// and with it on nothing has gone missing. `ROWS` is the categorization, so
 /// this fails the moment a row is added without deciding who it is for.
 #[test]
 fn advanced_rows_are_hidden_until_asked_for() {
@@ -621,6 +621,38 @@ fn only_the_byte_fields_are_shown_with_thousands_separators() {
     );
 }
 
+/// The config accepts values its fields cannot be dragged to. Opening the tab
+/// must leave them alone, or it reads as edited and Apply writes the bounds.
+#[test]
+fn drawing_a_value_outside_its_field_is_not_an_edit() {
+    let mut cfg = Config::default();
+    cfg.ui.show_advanced_settings = true;
+    // Between two steps of the slider.
+    cfg.ui.scale = 1.33;
+    cfg.indexing.reindex_interval_minutes = 1;
+    cfg.processing.hash_length = 262;
+    cfg.processing.maximum_text_size = 512;
+    cfg.processing.maximum_text_file_size = 2 * 1024 * 1024 * 1024;
+    cfg.processing.batch_size = 1;
+    cfg.processing.maximum_wal_size = 16 * 1024 * 1024 * 1024;
+    cfg.search.display_limit = 1_000_000;
+    cfg.search.results_per_page = 1;
+    cfg.search.debounce_ms = 5000;
+
+    let ctx = crate::test_ui::ctx();
+    let mut w = SettingsTab::default();
+    let mut text = String::new();
+    for _ in 0..4 {
+        let out = run(&ctx, egui::vec2(1000.0, 1600.0), vec![], |ui| {
+            w.ui(ui, &cfg, None);
+        });
+        text = painted_text(&out).join("\n");
+    }
+    assert_eq!(w.draft_config(), Some(cfg.clone()));
+    assert!(!w.is_dirty(&cfg));
+    assert!(text.contains("2,147,483,648"), "shown as it is: {text}");
+}
+
 /// Revealing a setting is not editing one: the toggle writes through
 /// `SettingsOutput` and must never make the tab read as dirty, or looking at
 /// an advanced setting would demand an Apply.
@@ -645,7 +677,7 @@ fn showing_advanced_settings_is_not_an_unsaved_edit() {
 }
 
 /// Each registration state gets its sentence; only a real failure (and not
-/// Windows' expected .lnk contention) earns the warning colour.
+/// Windows' expected .lnk contention) earns the warning color.
 #[test]
 fn the_hotkey_status_lines_match_their_states() {
     use crate::hotkey::Status;
@@ -655,12 +687,12 @@ fn the_hotkey_status_lines_match_their_states() {
     assert!(owned.contains("starts QuickSearch when closed"), "{owned}");
     assert!(!err, "SystemOwned is the working state, not a warning");
     let (desktop, err) = super::hotkey_status_line(Status::DesktopOnly).expect("a line");
-    assert!(desktop.contains("Set up system shortcut"), "{desktop}");
+    assert!(desktop.contains("\"Set up\" button"), "{desktop}");
     assert!(!err, "DesktopOnly is a pointer, not a failure");
     let (error, err) =
         super::hotkey_status_line(Status::Error("taken".to_string())).expect("a line");
     assert!(error.contains("taken"));
-    assert_eq!(err, !cfg!(windows), "only non-Windows colours the failure");
+    assert_eq!(err, !cfg!(windows), "only non-Windows colors the failure");
 }
 
 /// The painted text of the shortcut note for `setting` on `desktop`.

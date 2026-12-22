@@ -1,6 +1,5 @@
-//! What `cipher_hmac` and `page_geometry` share: the seed shape, the
-//! workloads and the per-arm report. `search_perf` uses [`mib`] and
-//! [`warn_if_tmpdir_unset`].
+//! `page_geometry`'s seed shape, workloads and per-arm report. `search_perf`
+//! uses [`mib`] and [`warn_if_tmpdir_unset`].
 
 // Each bench binary uses only part of it.
 #![allow(dead_code)]

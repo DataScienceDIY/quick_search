@@ -18,7 +18,8 @@
 use std::sync::atomic::AtomicU64;
 
 use quicksearch_core::query::split::split_for_cascade;
-use quicksearch_core::search::fuzzy::{edit_budget, pigeonhole_chunks, Bitap, TRIGRAM_FLOOR};
+use quicksearch_core::search::fuzzy::{edit_budget, pigeonhole_chunks, Bitap};
+use quicksearch_core::search::prefilter::TRIGRAM_FLOOR;
 use quicksearch_core::search::{cascade, SearchHit, SearchOptions};
 
 use quicksearch_core::testutil::Scratch;
@@ -156,6 +157,56 @@ fn substring_of<'a>(body: &'a str, len: usize, lcg: &mut Lcg) -> Option<&'a str>
     }
     let start = lcg.next_u64() as usize % (chars - len + 1);
     Some(&body[bounds[start]..bounds[start + len]])
+}
+
+/// A term cut from a text and corrupted within its edit budget.
+struct Corrupted<'a> {
+    original: &'a str,
+    edits: usize,
+    /// As typed at the cascade.
+    term: String,
+    /// The parsed term, which every decision on a search must use: the lexer
+    /// strips and re-joins whitespace, makes `*` a wildcard and `key:value` a
+    /// filter. A term like `" Qi"` loses its leading space and falls below the
+    /// fuzzy floor, which is correct but reads as a lost hit against the raw
+    /// string.
+    effective: String,
+}
+
+/// Cut `len` characters from `source` and corrupt them. `None` when `source`
+/// is too short, or the result is no fuzzy search: blank, a parse error, or a
+/// wildcard or regex, for which the passes decline outright.
+fn corrupted_term<'a>(
+    source: &'a str,
+    len: usize,
+    cap: usize,
+    lcg: &mut Lcg,
+) -> Option<Corrupted<'a>> {
+    let original = substring_of(source, len, lcg)?;
+    let mut chars: Vec<char> = original.chars().collect();
+    let planned = edit_budget(original.len(), cap).unwrap_or(0);
+    let edits = if planned == 0 {
+        0
+    } else {
+        lcg.next_u64() as usize % (planned + 1)
+    };
+    for _ in 0..edits {
+        corrupt(&mut chars, lcg);
+    }
+    let term: String = chars.into_iter().collect();
+    if term.trim().is_empty() {
+        return None;
+    }
+    let split = split_for_cascade(&term).ok()?;
+    if split.pattern.is_wildcard() || split.regex.is_some() {
+        return None;
+    }
+    Some(Corrupted {
+        original,
+        edits,
+        term,
+        effective: split.term,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -344,40 +395,15 @@ fn a_corrupted_substring_still_finds_the_document_it_came_from() {
             for _ in 0..iters_per_len() {
                 let doc = lcg.next_u64() as usize % bodies.len();
                 let body = &bodies[doc];
-                let Some(original) = substring_of(body, len, &mut lcg) else {
+                let Some(Corrupted {
+                    original,
+                    edits,
+                    term,
+                    effective,
+                }) = corrupted_term(body, len, cap, &mut lcg)
+                else {
                     continue;
                 };
-
-                let mut chars: Vec<char> = original.chars().collect();
-                let planned = edit_budget(original.len(), cap).unwrap_or(0);
-                let edits = if planned == 0 {
-                    0
-                } else {
-                    lcg.next_u64() as usize % (planned + 1)
-                };
-                for _ in 0..edits {
-                    corrupt(&mut chars, &mut lcg);
-                }
-                let term: String = chars.into_iter().collect();
-                if term.trim().is_empty() {
-                    continue;
-                }
-
-                // The cascade does not search the string typed at it: the
-                // lexer strips and re-joins whitespace, makes `*` a wildcard
-                // and `key:value` a filter. A term like `" Qi"` loses its
-                // leading space and falls below the fuzzy floor, which is
-                // correct but reads as a lost hit against the raw string.
-                // Every decision below uses the parsed term.
-                let Ok(split) = split_for_cascade(&term) else {
-                    // A term that parses to an error is not a fuzzy search.
-                    continue;
-                };
-                if split.pattern.is_wildcard() || split.regex.is_some() {
-                    // Wildcard terms don't fuzz: the passes decline outright.
-                    continue;
-                }
-                let effective = split.term.as_str();
 
                 let Some(k) = edit_budget(effective.len(), cap) else {
                     // Below the fuzzy floor or past Bitap's ceiling: the pass must not run.
@@ -407,7 +433,7 @@ fn a_corrupted_substring_still_finds_the_document_it_came_from() {
                     cap,
                     k,
                     edits,
-                    pigeonhole_chunks(effective, k),
+                    pigeonhole_chunks(&effective, k),
                     &body.chars().take(120).collect::<String>(),
                 );
                 checked += 1;
@@ -452,30 +478,12 @@ fn every_document_within_the_budget_is_found_and_nothing_outside_it_is() {
         for len in sweep_lengths() {
             for _ in 0..ITERS {
                 let doc = lcg.next_u64() as usize % bodies.len();
-                let Some(original) = substring_of(&bodies[doc], len, &mut lcg) else {
+                let Some(Corrupted {
+                    term, effective, ..
+                }) = corrupted_term(&bodies[doc], len, cap, &mut lcg)
+                else {
                     continue;
                 };
-                let mut chars: Vec<char> = original.chars().collect();
-                let planned = edit_budget(original.len(), cap).unwrap_or(0);
-                let edits = if planned == 0 {
-                    0
-                } else {
-                    lcg.next_u64() as usize % (planned + 1)
-                };
-                for _ in 0..edits {
-                    corrupt(&mut chars, &mut lcg);
-                }
-                let term: String = chars.into_iter().collect();
-                if term.trim().is_empty() {
-                    continue;
-                }
-                let Ok(split) = split_for_cascade(&term) else {
-                    continue;
-                };
-                if split.pattern.is_wildcard() || split.regex.is_some() {
-                    continue;
-                }
-                let effective = split.term.as_str();
                 let Some(k) = edit_budget(effective.len(), cap) else {
                     continue;
                 };
@@ -496,7 +504,7 @@ fn every_document_within_the_budget_is_found_and_nothing_outside_it_is() {
                             effective,
                             i,
                             &body.chars().take(80).collect::<String>(),
-                            pigeonhole_chunks(effective, k),
+                            pigeonhole_chunks(&effective, k),
                         );
                     }
                 }
@@ -583,7 +591,7 @@ fn file_paths() -> Vec<(String, String)> {
 
 fn seed_files(path: &std::path::Path, rows: &[(String, String)]) -> Vec<i64> {
     use quicksearch_core::db::repo::{insert_file, NewFile};
-    use quicksearch_core::mime::FileType;
+    use quicksearch_core::testutil::na_row;
 
     let mut conn =
         quicksearch_core::db::open_or_recreate(path.to_str().unwrap(), &Default::default())
@@ -593,17 +601,11 @@ fn seed_files(path: &std::path::Path, rows: &[(String, String)]) -> Vec<i64> {
     for (parent, name) in rows {
         let id = insert_file(
             &tx,
+            // No content anywhere: a hit can only come from a filename or
+            // path tier, which is the pass under test.
             &NewFile {
-                name,
-                parent,
-                size: 1,
                 mtime: 1_700_000_000,
-                mime: None,
-                ftype: FileType::EMPTY,
-                hash: None,
-                // No content anywhere: a hit can only come from a filename
-                // or path tier, which is the pass under test.
-                needs_content: false,
+                ..na_row(parent, name)
             },
         )
         .unwrap()
@@ -618,9 +620,9 @@ fn seed_files(path: &std::path::Path, rows: &[(String, String)]) -> Vec<i64> {
 /// The filename analog of [`a_corrupted_substring_still_finds_the_document_it_came_from`]:
 /// cut a substring from a stored name or full path, corrupt it within the
 /// byte budget, and the row must still be found: pass C's pigeonhole `LIKE`
-/// prefilter can break recall with no symptom. Terms cut from
-/// a path can carry a separator, which disqualifies the chunk set and
-/// exercises the full-scan fallback in the same sweep.
+/// prefilter can break recall with no symptom. A term cut from a path can
+/// span the `parent‖name` join, so the prefilter must read the two as one
+/// string.
 #[test]
 fn a_corrupted_path_substring_still_finds_the_file_it_came_from() {
     let rows = file_paths();
@@ -644,31 +646,15 @@ fn a_corrupted_path_substring_still_finds_the_file_it_came_from() {
                 } else {
                     &full
                 };
-                let Some(original) = substring_of(source, len, &mut lcg) else {
+                let Some(Corrupted {
+                    original,
+                    edits,
+                    term,
+                    effective,
+                }) = corrupted_term(source, len, cap, &mut lcg)
+                else {
                     continue;
                 };
-
-                let mut chars: Vec<char> = original.chars().collect();
-                let planned = edit_budget(original.len(), cap).unwrap_or(0);
-                let edits = if planned == 0 {
-                    0
-                } else {
-                    lcg.next_u64() as usize % (planned + 1)
-                };
-                for _ in 0..edits {
-                    corrupt(&mut chars, &mut lcg);
-                }
-                let term: String = chars.into_iter().collect();
-                if term.trim().is_empty() {
-                    continue;
-                }
-                let Ok(split) = split_for_cascade(&term) else {
-                    continue;
-                };
-                if split.pattern.is_wildcard() || split.regex.is_some() {
-                    continue;
-                }
-                let effective = split.term.as_str();
                 let Some(k) = edit_budget(effective.len(), cap) else {
                     let _ = search_ids(&conn, &term, cap);
                     continue;
@@ -700,7 +686,7 @@ fn a_corrupted_path_substring_still_finds_the_file_it_came_from() {
                     cap,
                     k,
                     edits,
-                    pigeonhole_chunks(effective, k),
+                    pigeonhole_chunks(&effective, k),
                     full,
                 );
                 checked += 1;
@@ -801,8 +787,8 @@ fn cased_paths() -> Vec<(String, String)> {
 }
 
 /// A `*` pattern's classifier folds Unicode case, so pass A's `LIKE` must
-/// admit every case partner it accepts, in both of its branches (the anchor
-/// segment, and the joined name pattern under the trigram floor). Cut a
+/// admit every case partner it accepts, in both of its branches (on the
+/// path, and on the name alone under the trigram floor). Cut a
 /// substring from a stored name or path, insert a star, swap case along
 /// simple folds, and every row the compiled pattern accepts must be found.
 /// The oracle is the [`TermPattern`](quicksearch_core::query::pattern::TermPattern)
@@ -1051,8 +1037,7 @@ fn seed(path: &std::path::Path, bodies: &[String]) -> Vec<i64> {
 /// Seed one `/fuzz/` file per body, named by `names`.
 fn seed_named(path: &std::path::Path, bodies: &[String], names: &[String]) -> Vec<i64> {
     use quicksearch_core::db::repo::{insert_file, store_pending_text, NewFile};
-    use quicksearch_core::mime::FileType;
-    use quicksearch_core::testutil::zstd_of;
+    use quicksearch_core::testutil::{text_row, zstd_of};
 
     let mut conn =
         quicksearch_core::db::open_or_recreate(path.to_str().unwrap(), &Default::default())
@@ -1063,14 +1048,9 @@ fn seed_named(path: &std::path::Path, bodies: &[String], names: &[String]) -> Ve
         let id = insert_file(
             &tx,
             &NewFile {
-                name,
-                parent: "/fuzz/",
                 size: body.len() as u64,
                 mtime: 1_700_000_000,
-                mime: Some("text/plain"),
-                ftype: FileType::TEXT,
-                hash: None,
-                needs_content: true,
+                ..text_row("/fuzz/", name)
             },
         )
         .unwrap()

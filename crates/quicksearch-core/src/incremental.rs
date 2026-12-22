@@ -14,11 +14,11 @@ use rusqlite::Transaction;
 use crate::config::Config;
 use crate::db::repo;
 use crate::extract::sandbox::KillMark;
-use crate::extract::{Registry, Scratch};
+use crate::extract::Scratch;
 use crate::file_handling::{
-    classify, db_key_for_missing_path, extract_and_store, filtered_walk, path_to_db_string,
-    prepare_file_record, warn_if_unrepresentable, FileIndexAction, RootRange, Stamp,
-    UnreadableDirs,
+    classify, db_key_for_missing_path, decide_content, filtered_walk, outcome_body,
+    path_to_db_string, prepare_file_record, warn_if_unrepresentable, ContentOutcome,
+    FileIndexAction, RootRange, Stamp, UnreadableDirs,
 };
 use crate::scope::Scope;
 
@@ -65,9 +65,11 @@ pub enum Applied {
 }
 
 /// Bring the index in step with `path`, inside the caller's transaction,
-/// which may hold many paths. A missing path is a no-op (its `Remove`
-/// resolves it); a file whose stamp matches its row ([`classify`])
-/// short-circuits without being opened.
+/// which may hold many paths. On an error roll it back: the path may be half
+/// written. (No savepoint of its own: FTS5 flushes its pending index at every
+/// one, which triples the cost of a batch of new files.) A missing path is a
+/// no-op (its `Remove` resolves it); a file whose stamp matches its row
+/// ([`classify`]) short-circuits without being opened.
 ///
 /// A directory is walked only with `walk` (a `Create`: a new or moved-in
 /// tree). Its own `Modify` (a `chmod`, a `touch`, an xattr, and on Windows
@@ -81,7 +83,6 @@ pub fn upsert_path(
     walk: bool,
     config: &Config,
     scope: &Scope,
-    registry: &Registry,
     budget: &Budget<'_>,
 ) -> Result<Applied, String> {
     // A link is never followed, as the walk follows none: its target is
@@ -121,14 +122,11 @@ pub fn upsert_path(
     if meta.is_dir() {
         // Resumed by path: the walk prunes everything up to `after` rather
         // than re-walking it, and a file added or removed since the last turn
-        // shifts nothing. Each resumed turn still lists the directories along
-        // the resume path. A resume by count was cheaper and wrong. The
-        // sibling sort that `Path` order needs measured 1.17 → 1.27 ms
-        // (`benches/index.rs`, `directory_event::unchanged`, 500 files) when
-        // every turn paid it. Only a resumed turn does now, and most events
-        // fit in one: 1.26 → 1.14 ms fastest, 1.33 → 1.27 ms median there
-        // (five alternating A/B rounds on a loaded box; `modified` stayed at
-        // about 0.7 µs).
+        // shifts nothing, where it would shift a resume by count. Each resumed
+        // turn still lists the directories along the resume path. Only a
+        // resumed turn sorts siblings, as `Path` order needs: most events fit
+        // in the first, and the sort costs 5–10% (`benches/index.rs`,
+        // `directory_event::unchanged`, 500 files).
         let sorted = budget.resumed;
         let failures = UnreadableDirs::default();
         let mut entries = filtered_walk(
@@ -148,7 +146,7 @@ pub fn upsert_path(
                     after: after.filter(|_| sorted),
                 });
             }
-            upsert_file(tx, entry.path(), config, registry, &mut scratch)?;
+            upsert_file(tx, entry.path(), config, &mut scratch)?;
             // Peeked so that the turn writing the last file reports Done,
             // rather than costing one more turn that finds nothing.
             if Instant::now() >= budget.deadline && entries.peek().is_some() {
@@ -160,52 +158,31 @@ pub fn upsert_path(
         }
         Ok(Applied::Done)
     } else {
-        upsert_file(tx, path, config, registry, &mut scratch).map(|()| Applied::Done)
+        upsert_file(tx, path, config, &mut scratch).map(|()| Applied::Done)
     }
 }
 
-/// Run `write` all or nothing inside the caller's transaction: a file whose
-/// writes fail part-way must not keep a row that claims text its posting
-/// never got.
-fn atomically(
-    tx: &Transaction<'_>,
-    write: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    tx.execute_batch("SAVEPOINT one_path")
-        .map_err(|e| format!("begin incremental savepoint: {}", e))?;
-    match write() {
-        Ok(()) => tx
-            .execute_batch("RELEASE one_path")
-            .map_err(|e| format!("release incremental savepoint: {}", e)),
-        Err(e) => {
-            let _ = tx.execute_batch("ROLLBACK TO one_path; RELEASE one_path");
-            Err(e)
-        }
-    }
-}
-
+/// Bring one file's row in step with it. `path` is canonical: [`upsert_path`]
+/// resolved it, or the directory above it, and the walk joins names on and
+/// follows no link. One swapped in since is no regular file, so it is skipped.
 fn upsert_file(
     tx: &Transaction<'_>,
     path: &Path,
     config: &Config,
-    registry: &Registry,
     scratch: &mut Scratch,
 ) -> Result<(), String> {
-    let Ok(canonical) = path.canonicalize() else {
-        return Ok(());
-    };
     // Never opened, let alone indexed (see `index_file_set`): with the
     // database under a root, each commit's `-wal` write is an event, and
     // indexing it would be the next commit. Checked here, before any open,
     // so a directory event's walk is screened too.
-    if config.is_index_file(&canonical) {
+    if config.is_index_file(path) {
         return Ok(());
     }
-    if warn_if_unrepresentable(&canonical) {
+    if warn_if_unrepresentable(path) {
         return Ok(());
     }
-    let db_path = path_to_db_string(&canonical);
-    let Ok(meta) = std::fs::metadata(&canonical) else {
+    let db_path = path_to_db_string(path);
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(());
     };
 
@@ -221,47 +198,49 @@ fn upsert_file(
     if classify(stored, Stamp::of(&meta)) == FileIndexAction::Skip {
         return Ok(());
     }
-    let Some(rec) = prepare_file_record(&db_path, &meta, config, registry, scratch) else {
+    let Some(mut rec) = prepare_file_record(&db_path, &meta, config, scratch) else {
         return Ok(());
     };
-    atomically(tx, || {
-        let written = match stored {
-            Some(_) => repo::update_file_basic(tx, &rec.as_new_file())?,
-            None => repo::insert_file(tx, &rec.as_new_file())?,
-        };
-        // `None`: lost a race with another writer; the row that won is
-        // current enough.
-        let Some(file_id) = written else {
-            return Ok(());
-        };
+    let written = match stored {
+        Some(_) => repo::update_file_basic(tx, &rec.as_new_file())?,
+        None => repo::insert_file(tx, &rec.as_new_file())?,
+    };
+    // `None`: lost a race with another writer; the row that won is
+    // current enough.
+    let Some(file_id) = written else {
+        return Ok(());
+    };
 
-        // A row that needs no content is already NA: both writers above set
-        // its state from `rec`. That gate is also the only size gate on this
-        // path: `decide_content` has none, and falling through would read a
-        // multi-gigabyte `.txt` whole into memory.
-        if rec.needs_content {
-            match rec.inline_text.as_deref() {
-                // `prepare_file_record` already read the whole file.
-                Some(text) => {
-                    let zstd = repo::encode_one(text)?;
-                    repo::store_pending_text(tx, file_id, text, zstd.as_deref())?;
-                }
-                None => {
-                    extract_and_store(tx, file_id, rec.path(), rec.mime, registry, config, scratch)?
-                }
-            }
-        }
-        Ok(())
-    })
+    // A row that needs no content is already NA: both writers above set
+    // its state from `rec`. That gate is also the only size gate on this
+    // path: `decide_content` has none, and falling through would read a
+    // multi-gigabyte `.txt` whole into memory.
+    if rec.needs_content {
+        let outcome = match rec.inline_text.take() {
+            // `prepare_file_record` already read the whole file.
+            Some(text) => ContentOutcome::Done { text },
+            // The record's MIME is authoritative, `None` included: the
+            // head was sniffed for it, and sniffing again gives the same
+            // answer.
+            None => decide_content(rec.path(), rec.mime, config, scratch),
+        };
+        let zstd = match outcome_body(&outcome) {
+            Some(text) => repo::encode_one(text)?,
+            None => None,
+        };
+        repo::complete_pending(tx, file_id, &outcome, zstd.as_deref())?;
+    }
+    Ok(())
 }
 
-/// Delete what `path` no longer holds, inside the caller's transaction: its
-/// row unless a regular file is there now, and everything indexed beneath it
-/// unless a directory is. What the disk still holds is left to its own
-/// `Create` or `Modify`, the live view or the next full run. A path that
-/// cannot be stat'ed keeps everything, as the walk keeps an unreadable
-/// entry's rows; so does the old name after a case-only rename on a
-/// case-insensitive volume, which still stats as the file.
+/// Delete what `path` no longer holds, inside the caller's transaction, to be
+/// rolled back on an error as [`upsert_path`]'s is: its row unless a regular
+/// file is there now, and everything indexed beneath it unless a directory
+/// is. What the disk still holds is left to its own `Create` or `Modify`, the
+/// live view or the next full run. A path that cannot be stat'ed keeps
+/// everything, as the walk keeps an unreadable entry's rows; so does the old
+/// name after a case-only rename on a case-insensitive volume, which still
+/// stats as the file.
 ///
 /// With `rewalk` (a `Create` for the same path is queued behind this), the
 /// stat is skipped and the row and the subtree both go: the walk that
@@ -300,15 +279,13 @@ pub fn remove_path(tx: &Transaction<'_>, path: &Path, rewalk: bool) -> Result<()
     // link, so `canonicalize` cannot be trusted with it;
     // `db_key_for_missing_path` resolves only its ancestors.
     let key = db_key_for_missing_path(path);
-    atomically(tx, || {
-        if row {
-            repo::delete_file_by_path(tx, &key)?;
-        }
-        if subtree {
-            repo::delete_subtree(tx, &RootRange::for_root(&key))?;
-        }
-        Ok(())
-    })
+    if row {
+        repo::delete_file_by_path(tx, &key)?;
+    }
+    if subtree {
+        repo::delete_subtree(tx, &RootRange::for_root(&key))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -327,7 +304,6 @@ mod tests {
         db: std::path::PathBuf,
         config: Config,
         ignore: Arc<IgnoreSet>,
-        registry: Registry,
     }
 
     impl Fixture {
@@ -347,7 +323,6 @@ mod tests {
                 db,
                 config,
                 ignore,
-                registry: Registry::default_set(),
             }
         }
 
@@ -387,17 +362,8 @@ mod tests {
         fn apply_with(&mut self, event: &FsEvent, budget: &Budget<'_>) -> Applied {
             let scope = self.scope();
             let tx = self.conn.transaction().unwrap();
-            let upsert = |path: &Path, walk| {
-                upsert_path(
-                    &tx,
-                    path,
-                    walk,
-                    &self.config,
-                    &scope,
-                    &self.registry,
-                    budget,
-                )
-            };
+            let upsert =
+                |path: &Path, walk| upsert_path(&tx, path, walk, &self.config, &scope, budget);
             let applied = match event {
                 FsEvent::Create(p) => upsert(p, true),
                 FsEvent::Modify(p) => upsert(p, false),
@@ -506,17 +472,7 @@ mod tests {
 
         /// Every stored path, sorted.
         fn keys(&self) -> Vec<String> {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT parent || name FROM files")
-                .unwrap();
-            let mut keys: Vec<String> = stmt
-                .query_map([], |r| r.get(0))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            keys.sort();
-            keys
+            crate::testutil::stored_paths(&self.conn)
         }
     }
 
@@ -1263,7 +1219,7 @@ mod tests {
         assert_eq!(f.keys(), before);
     }
 
-    /// `coordinator::inner::apply_pending` turns any `Err` here into
+    /// The coordinator's `Inner::apply_queue` turns any `Err` here into
     /// `needs_full_run`, and a full run screens the same subtree out, so the
     /// reindex would loop forever. Live on Windows, where a `\\wsl.localhost\`
     /// or Samba tree can hold such a directory and the root watch is recursive.
@@ -1285,7 +1241,6 @@ mod tests {
             true,
             &f.config,
             &scope,
-            &f.registry,
             &Budget {
                 deadline: Instant::now() + Duration::from_secs(3600),
                 cancel: &AtomicBool::new(false),

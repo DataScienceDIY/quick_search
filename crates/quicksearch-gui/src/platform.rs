@@ -196,7 +196,10 @@ fn keyboard_settings_for(desktops: &str) -> Option<KeyboardSettings> {
                     "Open Keyboard settings",
                 ),
                 "XFCE" => ("xfce4-keyboard-settings", &[], "Open Keyboard settings"),
-                "CINNAMON" => ("cinnamon-settings", &["keyboard"], "Open Keyboard settings"),
+                // Cinnamon calls itself `X-Cinnamon`.
+                "CINNAMON" | "X-CINNAMON" => {
+                    ("cinnamon-settings", &["keyboard"], "Open Keyboard settings")
+                }
                 _ => return None,
             };
         Some(KeyboardSettings {
@@ -257,7 +260,7 @@ mod tests {
         );
     }
 
-    /// The first entry that is recognised wins, so a desktop that lists
+    /// The first entry that is recognized wins, so a desktop that lists
     /// itself ahead of a generic fallback gets its own settings application.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
@@ -269,6 +272,9 @@ mod tests {
         let gnome =
             super::keyboard_settings_for("ubuntu:GNOME").expect("GNOME after a vendor prefix");
         assert_eq!(gnome.program, "gnome-control-center");
+
+        let cinnamon = super::keyboard_settings_for("X-Cinnamon").expect("Cinnamon is known");
+        assert_eq!(cinnamon.program, "cinnamon-settings");
     }
 
     /// The spec does not pin the case and desktops disagree.

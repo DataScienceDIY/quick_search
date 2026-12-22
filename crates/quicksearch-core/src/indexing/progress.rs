@@ -37,10 +37,12 @@ pub struct RootProgress {
     /// What to divide `walked` by; `None` until one lands. A first-time root's
     /// count reads high; read it through [`RootProgress::walk_denominator`].
     pub walk_total: Option<usize>,
-    /// Rows with searchable text, including earlier runs' once `extract_total` is known.
+    /// Rows the content pass has finished, whatever the outcome, plus the rows
+    /// stored with text before it began once `extract_total` is known.
     pub extracted: usize,
-    /// The count of files that have or will have text, not of files under the
-    /// root. `None` until the content pass has counted its range.
+    /// The rows waiting for the content pass when it began plus those already
+    /// stored with text, not every file under the root. `None` until the pass
+    /// has counted its range.
     pub extract_total: Option<usize>,
     /// A file the root has recently reached, as a whole path in every phase:
     /// sampled, not every file, and during extraction the last one *written*.

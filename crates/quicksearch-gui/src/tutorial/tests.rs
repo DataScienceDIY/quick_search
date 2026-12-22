@@ -2,7 +2,7 @@ use super::*;
 
 use crate::test_ui::{
     button, click_at, key_press, painted_rect, painted_rects, painted_spans, painted_text,
-    raw_input_at, run_panel,
+    raw_input_at, repaint_delay, run_panel,
 };
 
 const SCREEN: egui::Vec2 = egui::vec2(1000.0, 700.0);
@@ -90,16 +90,6 @@ fn marked_pass(
     })
 }
 
-/// How long the pass asked egui to wait before the next one;
-/// `Duration::MAX` is not at all.
-fn repaint_delay(out: &egui::FullOutput) -> Duration {
-    out.viewport_output
-        .values()
-        .map(|v| v.repaint_delay)
-        .min()
-        .expect("a viewport")
-}
-
 /// Eight passes a quarter second apart from `from`, the last returned:
 /// egui's own work (sizing, placing and fading in the window) is over by then.
 fn settle(ctx: &egui::Context, tour: &mut Tutorial, from: f64) -> egui::FullOutput {
@@ -155,7 +145,7 @@ fn every_page_paints_its_own_title_and_body() {
             "page {page} did not say where it is: {painted:?}"
         );
         // The brackets are markup. Painting one means a keyword was not
-        // recognised, and it is the reader who finds out.
+        // recognized, and it is the reader who finds out.
         for text in &painted {
             assert!(
                 !text.contains('[') && !text.contains(']'),
@@ -167,7 +157,7 @@ fn every_page_paints_its_own_title_and_body() {
 }
 
 /// The keyword-to-spot pairing is positional, so a page that adds a keyword
-/// without a spot (or the reverse) silently starts colouring the wrong things.
+/// without a spot (or the reverse) silently starts coloring the wrong things.
 #[test]
 fn every_keyword_has_a_spot_to_point_at() {
     for (page, spec) in PAGES.iter().enumerate() {
@@ -211,9 +201,9 @@ fn brackets_mark_keywords_and_survive_being_unbalanced() {
 }
 
 /// The point of the whole exercise: the word and the widget it names are the
-/// same colour, and different words are different colours.
+/// same color, and different words are different colors.
 #[test]
-fn each_keyword_is_painted_in_the_colour_of_the_spot_it_names() {
+fn each_keyword_is_painted_in_the_color_of_the_spot_it_names() {
     let ctx = crate::test_ui::ctx();
     let mut tour = at(page_titled("Search: Input"));
     let (out, _) = frame(&ctx, &mut tour, Vec::new());
@@ -230,7 +220,7 @@ fn each_keyword_is_painted_in_the_colour_of_the_spot_it_names() {
     assert_ne!(
         accent(0, dark_mode),
         accent(1, dark_mode),
-        "two keywords on one page must not share a colour"
+        "two keywords on one page must not share a color"
     );
 }
 
@@ -455,6 +445,18 @@ fn the_slider_starts_at_the_current_zoom() {
         painted.iter().any(|t| t == "1.40"),
         "the slider does not read back a 1.4 zoom: {painted:?}"
     );
+}
+
+/// A zoom between two steps of the slider is not a choice waiting for Apply.
+#[test]
+fn drawing_the_slider_stages_nothing() {
+    let ctx = crate::test_ui::ctx();
+    ctx.set_zoom_factor(1.33);
+    let mut tour = at(page_with(Extra::Scale));
+    let out = settle(&ctx, &mut tour, 0.0);
+    assert_eq!(tour.staged_scale, None);
+    let painted = painted_text(&out);
+    assert!(painted.iter().any(|t| t == "1.33"), "{painted:?}");
 }
 
 /// The slider belongs to its page: on every other one the tour is prose and
@@ -1018,7 +1020,7 @@ fn skip_and_finish_both_dismiss() {
 /// screen. Until the user drags it, it belongs in the middle of whatever the
 /// window currently is.
 #[test]
-fn the_window_centres_itself_on_the_window_it_is_in() {
+fn the_window_centers_itself_on_the_window_it_is_in() {
     let ctx = crate::test_ui::ctx();
     let mut tour = at(0);
     let roots = roots();
@@ -1038,7 +1040,7 @@ fn the_window_centres_itself_on_the_window_it_is_in() {
         let (window, screen) = run(SCREEN);
         assert!(
             (window - screen).length() < 2.0,
-            "the window sits at {window:?} in a screen centred on {screen:?}"
+            "the window sits at {window:?} in a screen centered on {screen:?}"
         );
     }
 }

@@ -24,7 +24,7 @@ mod alloc;
 
 use quicksearch_core::config::Config;
 use quicksearch_core::db::repo::{self, DocEncoder};
-use quicksearch_core::extract::{Registry, Scratch};
+use quicksearch_core::extract::Scratch;
 use quicksearch_core::file_handling::{decide_content, prepare_file_record};
 use quicksearch_core::testutil::{sniff, Lcg};
 
@@ -61,10 +61,9 @@ fn main() {
     }
     let (dir, samples) = corpus::build("index-alloc");
     let config = Config::default();
-    let registry = Registry::default_set();
 
-    extraction_traffic_per_file(&samples, &config, &registry);
-    walk_traffic_per_file(&samples, &config, &registry);
+    extraction_traffic_per_file(&samples, &config);
+    walk_traffic_per_file(&samples, &config);
     compression_traffic_per_chunk(&config);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -72,7 +71,7 @@ fn main() {
 
 /// The content pass's half: a `qs-extract` worker runs `decide_content` per
 /// file, and that is its whole per-file cost outside the connection.
-fn extraction_traffic_per_file(samples: &[corpus::Sample], config: &Config, registry: &Registry) {
+fn extraction_traffic_per_file(samples: &[corpus::Sample], config: &Config) {
     println!(
         "extraction — decide_content, the content worker's per-file work\n\n\
          {:<10} {:>10} {:>10} {:>10} {:>12} {:>12} {:>8}",
@@ -92,8 +91,8 @@ fn extraction_traffic_per_file(samples: &[corpus::Sample], config: &Config, regi
         };
         // Warm once: a format's first call may build a lazy static the file
         // after it does not pay for.
-        let _ = decide_content(&path, Some(mime), registry, config, &mut scratch);
-        let usage = measure(|| decide_content(&path, Some(mime), registry, config, &mut scratch));
+        let _ = decide_content(&path, Some(mime), config, &mut scratch);
+        let usage = measure(|| decide_content(&path, Some(mime), config, &mut scratch));
         rows.push((sample.label, size, usage));
     }
 
@@ -124,7 +123,7 @@ fn extraction_traffic_per_file(samples: &[corpus::Sample], config: &Config, regi
 
 /// The walk's half: one `stat`'s metadata in, one finished record out,
 /// including hashing, the MIME sniff and the inline-text shortcut.
-fn walk_traffic_per_file(samples: &[corpus::Sample], config: &Config, registry: &Registry) {
+fn walk_traffic_per_file(samples: &[corpus::Sample], config: &Config) {
     println!(
         "walk — prepare_file_record, the walk worker's per-file work\n\n\
          {:<10} {:>10} {:>10} {:>10} {:>12} {:>12}",
@@ -138,8 +137,8 @@ fn walk_traffic_per_file(samples: &[corpus::Sample], config: &Config, registry: 
         let Ok(meta) = std::fs::metadata(&sample.path) else {
             continue;
         };
-        let _ = prepare_file_record(&path, &meta, config, registry, &mut scratch);
-        let usage = measure(|| prepare_file_record(&path, &meta, config, registry, &mut scratch));
+        let _ = prepare_file_record(&path, &meta, config, &mut scratch);
+        let usage = measure(|| prepare_file_record(&path, &meta, config, &mut scratch));
         println!(
             "{:<10} {:>10} {:>10} {:>10} {:>12} {:>12}",
             sample.label,

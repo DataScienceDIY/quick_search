@@ -10,9 +10,9 @@ use super::*;
 /// configuration, short of deleting and rebuilding it.
 ///
 /// Every field is independently satisfiable and applying the whole is
-/// idempotent, so the same plan can come from a live edit or from the
-/// `config_validation` fingerprint of a config hand-edited while the app was
-/// closed. [`crate::scope`] applies it.
+/// idempotent, so the same plan can come from a live edit or, for a config
+/// edited while the app was closed, from the settings the index records
+/// ([`crate::scope::stored_config`]). [`crate::scope`] applies it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct IndexWork {
     /// Deconfigured roots, in stored spelling. Purely a row delete: a root
@@ -103,13 +103,15 @@ pub struct ConfigActions {
 /// configured spelling (exact duplicates reported once). Disallowed because
 /// one walker per root would race for the same files and split progress.
 /// Each root is resolved as the walk resolves it ([`Config::resolve`]) and
-/// compared canonicalized ([`canonical_spelling`]), a missing one included.
+/// compared canonicalized, a missing one included: compared as resolved, a
+/// missing child would not read as nested until it appeared and every run was
+/// refused.
 pub fn nested_roots(config: &Config) -> Vec<(String, String)> {
     let roots = &config.paths.indexing_paths;
     let resolved: Vec<PathBuf> = config
         .resolved_indexing_paths()
         .iter()
-        .map(|p| canonical_spelling(p))
+        .map(|p| crate::file_handling::canonical_spelling(p))
         .collect();
     let mut out = Vec::new();
     for (i, child) in resolved.iter().enumerate() {
@@ -122,29 +124,6 @@ pub fn nested_roots(config: &Config) -> Vec<(String, String)> {
         }
     }
     out
-}
-
-/// `path` canonicalized; a missing one through its deepest existing
-/// ancestor, with the missing tail re-joined. Not left as resolved: an
-/// existing root canonicalizes to `\\?\C:\...` on Windows, or through a
-/// linked parent on Unix, and a missing child under it would then never
-/// read as nested, until it appeared and every run was refused. As resolved
-/// only when no ancestor resolves.
-fn canonical_spelling(path: &Path) -> PathBuf {
-    let mut tail = Vec::new();
-    let mut cursor = path;
-    loop {
-        if let Ok(real) = fs::canonicalize(cursor) {
-            return tail.iter().rev().fold(real, |p, part| p.join(part));
-        }
-        match (cursor.file_name(), cursor.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name);
-                cursor = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
 }
 
 /// `content_extensions` normalized the way [`content_allowed`] compares:

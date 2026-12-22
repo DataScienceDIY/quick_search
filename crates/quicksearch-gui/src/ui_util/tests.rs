@@ -1,8 +1,9 @@
 use super::{
-    dir_ignore_pattern, grow_balanced, ignore_pattern_valid, middle_elide, palette, pattern_border,
-    pattern_hint, wipe_mesh, Cow, IgnoreSet, WIPE_BAND_MIN,
+    dir_ignore_pattern, drag_value, grow_balanced, ignore_pattern_valid, middle_elide, palette,
+    pattern_border, pattern_hint, progress_bar, spinner, wipe_mesh, Cow, IgnoreSet, WIPE_BAND_MIN,
 };
-use crate::test_ui::with_ui;
+use crate::test_ui::{click_at, key_press, repaint_delay, run_panel, with_ui};
+use std::time::Duration;
 
 fn body_font(ui: &egui::Ui) -> egui::FontId {
     egui::TextStyle::Body.resolve(ui.style())
@@ -234,6 +235,67 @@ fn typed_text_is_judged() {
     }
 }
 
+/// egui does not hold the arrow keys to the range itself, and Escape leaves
+/// the field without the check that Enter makes.
+#[test]
+fn arrow_keys_do_not_leave_a_field_s_range() {
+    let none = egui::Modifiers::NONE;
+    for (start, held) in [(50, 50), (7, 50), (200_000, 100_000)] {
+        let ctx = crate::test_ui::ctx();
+        let mut value: usize = start;
+        let mut field = egui::Rect::NOTHING;
+        let mut frame = |events| {
+            run_panel(&ctx, egui::vec2(400.0, 200.0), events, |ui| {
+                field = ui.add(drag_value(&mut value, 50..=100_000)).rect;
+            });
+            (field.center(), value)
+        };
+        let (center, _) = frame(vec![]);
+        frame(click_at(center));
+        assert_eq!(frame(vec![]).1, start, "focus alone is not an edit");
+        frame(key_press(egui::Key::Tab, none));
+        assert_eq!(frame(vec![]).1, start, "nor is leaving the field");
+        frame(click_at(center));
+        frame(vec![]);
+        // One press is a quarter of a step, so a frame needs several.
+        let presses = vec![key_press(egui::Key::ArrowDown, none); 8].concat();
+        assert_eq!(frame(presses).1, held);
+        assert_eq!(frame(key_press(egui::Key::Escape, none)).1, held);
+    }
+}
+
+/// The delay a frame of `draw` asks for, past the first frames, which egui's
+/// own layout asks for.
+fn settled_delay(draw: impl Fn(&mut egui::Ui)) -> Duration {
+    let ctx = crate::test_ui::ctx();
+    let frame = || run_panel(&ctx, egui::vec2(400.0, 200.0), vec![], &draw);
+    (0..8).for_each(|_| drop(frame()));
+    repaint_delay(&frame())
+}
+
+/// A bar can stand for as long as a run cannot tell its total, and every
+/// frame it asks for paints the whole window.
+#[test]
+fn a_bar_with_an_unknown_total_asks_for_no_frames() {
+    for fraction in [None, Some(0.0), Some(0.5), Some(1.0)] {
+        assert_eq!(
+            settled_delay(|ui| progress_bar(ui, fraction, 160.0)),
+            Duration::MAX,
+            "{fraction:?}"
+        );
+    }
+}
+
+/// egui takes the frame it expects to spend off the delay, hence the range.
+#[test]
+fn a_spinner_asks_for_about_ten_frames_a_second() {
+    let delay = settled_delay(|ui| spinner(ui, 16.0));
+    assert!(
+        (Duration::from_millis(80)..=Duration::from_millis(100)).contains(&delay),
+        "{delay:?}"
+    );
+}
+
 // --- The results wipe ---------------------------------------------------
 
 const SECTION: egui::Rect = egui::Rect {
@@ -312,7 +374,7 @@ fn less_of_the_section_shows_the_further_the_wipe_is_from_done() {
     // How much of the section's height the scrim swallows: the integral of
     // alpha down it, so a widening gradient counts as well as a solid block.
     let hidden_height = |wipe: f32| {
-        let mesh = wipe_mesh(SECTION, wipe, FILL).expect("travelling");
+        let mesh = wipe_mesh(SECTION, wipe, FILL).expect("traveling");
         mesh.vertices
             .chunks(4)
             .map(|quad| {

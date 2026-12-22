@@ -1,125 +1,5 @@
-//! Fast subtree entry counting for progress denominators: `find | wc -l`
-//! on Unix, raw directory enumeration on Windows.
-
-#[cfg(unix)]
-use std::process::{Command, Stdio};
-
-#[cfg(unix)]
-fn parse_wc_l_stdout(bytes: &[u8]) -> Result<usize, String> {
-    let s = String::from_utf8_lossy(bytes);
-    let token = s
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| "wc: empty output".to_string())?;
-    token
-        .parse()
-        .map_err(|e| format!("wc: invalid count {:?}: {}", token, e))
-}
-
-/// Poll interval while waiting on count subprocesses; the granularity of
-/// cancellation.
-#[cfg(unix)]
-const COUNT_POLL_MS: u64 = 50;
-
-/// Wait on every member of the pipeline but the last, which the caller
-/// already reaped, so none lives on as a zombie. Their statuses are not read:
-/// GNU `find` exits 1 after one unreadable subdirectory, having listed the
-/// rest of the tree.
-#[cfg(unix)]
-fn reap_all(children: &mut [&mut std::process::Child]) {
-    let last = children.len().saturating_sub(1);
-    for child in &mut children[..last] {
-        let _ = child.wait();
-    }
-}
-
-#[cfg(unix)]
-fn kill_all(children: &mut [&mut std::process::Child]) {
-    for child in children.iter_mut() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-#[cfg(unix)]
-fn wait_pipeline_cancellable(
-    children: &mut [&mut std::process::Child],
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<Vec<u8>, String> {
-    use std::sync::atomic::Ordering;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            kill_all(children);
-            return Err("count cancelled".to_string());
-        }
-        let Some(terminal) = children.last_mut() else {
-            return Err("count pipeline spawned no processes".to_string());
-        };
-        match terminal.try_wait() {
-            Ok(Some(status)) => {
-                // The terminal child's output is a couple dozen bytes, so
-                // reading after exit can't deadlock.
-                let mut out = Vec::new();
-                if let Some(mut stdout) = terminal.stdout.take() {
-                    use std::io::Read;
-                    let _ = stdout.read_to_end(&mut out);
-                }
-                reap_all(children);
-                if !status.success() {
-                    return Err(format!("count pipeline exited with {}", status));
-                }
-                return Ok(out);
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(COUNT_POLL_MS)),
-            Err(e) => {
-                kill_all(children);
-                return Err(format!("count wait: {}", e));
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn count_find_pipe_wc(
-    path: &str,
-    cancel: &std::sync::atomic::AtomicBool,
-    printf_newlines: bool,
-) -> Result<usize, String> {
-    let mut find_cmd = Command::new("find");
-    // `--` keeps a leading-`-` path from reading as a flag, so root
-    // resolution's absolutizing never becomes load-bearing here.
-    find_cmd.arg("--").arg(path);
-    if printf_newlines {
-        // GNU find: one newline per entry without formatting paths.
-        find_cmd.arg("-printf").arg("\n");
-    }
-    let mut find = find_cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("find: {}", e))?;
-    let find_stdout = find.stdout.take().ok_or("find: stdout")?;
-    let mut wc = match Command::new("wc")
-        .arg("-l")
-        .stdin(find_stdout)
-        .stdout(Stdio::piped())
-        .spawn()
-    {
-        Ok(wc) => wc,
-        Err(e) => {
-            let _ = find.kill();
-            let _ = find.wait();
-            return Err(format!("wc: {}", e));
-        }
-    };
-    let out = wait_pipeline_cancellable(&mut [&mut find, &mut wc], cancel)?;
-    // A zero count is the failure: `find` prints its start point, so 0 lines
-    // means a missing root or a `find` that rejected `-printf`.
-    match parse_wc_l_stdout(&out)? {
-        0 => Err("find listed nothing".to_string()),
-        n => Ok(n),
-    }
-}
+//! Fast subtree entry counting for progress denominators: a plain directory
+//! scan, or raw directory enumeration on Windows.
 
 /// The oracle [`count_tree_entries_win32`] is tested against. Gated on
 /// `test` as well as `windows` because its only caller is a Windows-only
@@ -150,7 +30,7 @@ pub(super) fn count_tree_entries_walkdir(
 /// `GetFileInformationByHandleEx`: one syscall per 64 KiB of directory data
 /// instead of `read_dir`'s one per entry. Iterative so a deep tree cannot
 /// exhaust the stack. Links (junctions, directory symlinks, mount points) are
-/// counted, not followed, like `find -P` and the walker.
+/// counted, not followed, like the walker.
 #[cfg(windows)]
 pub(super) fn count_tree_entries_win32(
     path: &str,
@@ -295,26 +175,40 @@ pub fn count_tree_entries_fast(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<usize, String> {
     #[cfg(windows)]
+    return count_tree_entries_win32(path, cancel);
+
+    #[cfg(not(windows))]
     {
-        return count_tree_entries_win32(path, cancel);
-    }
-    #[cfg(all(unix, target_os = "linux"))]
-    {
-        count_find_pipe_wc(path, cancel, true).or_else(|e| {
-            if e.contains("cancelled") {
-                Err(e)
-            } else {
-                // Non-GNU find without -printf: plain listing.
-                count_find_pipe_wc(path, cancel, false)
+        // The root is an entry of its own.
+        let mut count = 1;
+        // Iterative so a deep tree cannot exhaust the stack. Links are
+        // counted, not followed: `DirEntry::file_type` is the entry's own.
+        let mut pending = vec![std::path::PathBuf::from(path)];
+        while let Some(dir) = pending.pop() {
+            // Here as well as per entry: a run of empty or unreadable
+            // directories yields no entry to check at.
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("count cancelled".to_string());
             }
-        })
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        return count_find_pipe_wc(path, cancel, false);
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        Err("tree entry count is not supported on this target".to_string())
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if count == 1 && e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(e.to_string())
+                }
+                // An unreadable directory costs its own entries, not the
+                // tree's.
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("count cancelled".to_string());
+                }
+                count += 1;
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        Ok(count)
     }
 }

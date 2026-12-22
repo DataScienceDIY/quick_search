@@ -36,19 +36,20 @@ fn fresh_install_defaults_to_home_as_only_root() {
     assert_eq!(partial.paths.indexing_paths, cfg.paths.indexing_paths);
 }
 
-/// Only head and tail identities survive a load: the head hash alone that
+/// Only identities as groups spell them survive a load: the longer ones
 /// earlier versions saved, and anything malformed, would match no group yet
 /// still count as hidden.
 #[test]
 fn hidden_groups_that_are_not_identities_are_dropped_on_load() {
     let dir = tmp_dir();
     let path = dir.join("config.toml");
-    let identity = "ab".repeat(32) + &"cd".repeat(32);
+    let identity = "ab".repeat(16) + &"cd".repeat(32);
     let stale = [
-        "ab".repeat(32),       // head hash alone, as saved before
-        "AB".repeat(64),       // uppercase
-        "zz".repeat(64),       // not hex
-        "ab".repeat(64) + "a", // one digit too many
+        "ab".repeat(64),       // the whole head hash, as 1.3 saved it
+        "ab".repeat(32),       // that alone, as versions before it did
+        "AB".repeat(48),       // uppercase
+        "zz".repeat(48),       // not hex
+        "ab".repeat(48) + "a", // one digit too many
         String::new(),
     ];
     let mut entries: Vec<String> = stale.to_vec();
@@ -912,7 +913,7 @@ fn removed_precount_key_still_parses() {
     assert_eq!(cfg.processing.batch_size, 42, "known keys still load");
 }
 
-/// Links are no longer followed: a config that still sets the old key loads,
+/// Links are never followed: a config that still sets the removed key loads,
 /// and the next save drops it.
 #[test]
 fn removed_follow_symlinks_key_still_parses_and_is_dropped_on_save() {
@@ -1261,7 +1262,7 @@ fn ui_bookkeeping_fields_are_soft_knobs() {
             c.duplicates.exclude_patterns = vec!["*.iso".to_string()]
         }),
         ("duplicates.hidden_groups", |c| {
-            c.duplicates.hidden_groups = vec!["ab".repeat(64)]
+            c.duplicates.hidden_groups = vec!["ab".repeat(48)]
         }),
     ];
     for (label, mutate) in cases {
@@ -1285,7 +1286,7 @@ fn newer_fields_round_trip() {
     cfg.search.fuzzy_max_edits = 4;
     cfg.duplicates.exclude_patterns = vec!["*.iso".to_string()];
     // A group's identity: its head hash, then its tail digest.
-    cfg.duplicates.hidden_groups = vec!["ab".repeat(32) + &"cd".repeat(32)];
+    cfg.duplicates.hidden_groups = vec!["ab".repeat(16) + &"cd".repeat(32)];
     cfg.save().unwrap();
     let loaded = Config::load_from(&path).unwrap();
     assert_eq!(
@@ -1327,7 +1328,7 @@ fn newer_fields_default_when_absent() {
     assert_eq!(cfg.search.display_limit, 250);
 }
 
-/// A value nobody recognises is not a broken config file.
+/// A value nobody recognizes is not a broken config file.
 #[test]
 fn an_unknown_color_scheme_still_loads() {
     let dir = tmp_dir();
@@ -1418,7 +1419,7 @@ fn the_search_table_ships_without_size_or_modified() {
 /// The guard consulted before opening a path that came from a `files` row;
 /// see [`crate::file_handling::index_file_set`] for what opening one costs.
 #[test]
-fn the_index_and_every_sidecar_are_recognised() {
+fn the_index_and_every_sidecar_are_recognized() {
     let mut c = Config::default();
     c.paths.database_path = "/var/lib/qs/index.sqlite".to_string();
 
@@ -1430,7 +1431,7 @@ fn the_index_and_every_sidecar_are_recognised() {
         "index.sqlite.lock",
     ] {
         let p = PathBuf::from(format!("/var/lib/qs/{}", name));
-        assert!(c.is_index_file(&p), "{} should be recognised", name);
+        assert!(c.is_index_file(&p), "{} should be recognized", name);
     }
 
     for p in [

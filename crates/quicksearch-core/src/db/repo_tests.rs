@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::db::open_or_recreate;
-use crate::testutil::{zstd_of, Scratch};
+use crate::testutil::{na_row, text_row, zstd_of, Scratch};
 
 /// A fresh index in its own scratch directory, and its path.
 fn fresh() -> (Scratch, String, Connection) {
@@ -11,31 +11,6 @@ fn fresh() -> (Scratch, String, Connection) {
     let path = path.to_str().unwrap().to_string();
     let conn = open_or_recreate(&path, &Default::default()).unwrap();
     (dir, path, conn)
-}
-
-/// A `text/plain` row that wants content; tests vary it with struct update
-/// syntax.
-fn text_row<'a>(parent: &'a str, name: &'a str) -> NewFile<'a> {
-    NewFile {
-        name,
-        parent,
-        size: 1,
-        mtime: 1,
-        mime: Some("text/plain"),
-        ftype: FileType::TEXT,
-        hash: None,
-        needs_content: true,
-    }
-}
-
-/// A row no extractor claims: born `STATE_NA`.
-fn na_row<'a>(parent: &'a str, name: &'a str) -> NewFile<'a> {
-    NewFile {
-        mime: None,
-        ftype: FileType::EMPTY,
-        needs_content: false,
-        ..text_row(parent, name)
-    }
 }
 
 fn insert_at(tx: &Transaction<'_>, path: &str, needs_content: bool) -> i64 {
@@ -148,7 +123,7 @@ fn a_pending_write_leaves_exactly_one_fts_row() {
         let id = insert_file(tx, &row(1)).unwrap().unwrap();
         done(tx, id, "sphinx quartz");
 
-        // The update path: the sequence `process_batch_updates` performs.
+        // The update path: the sequence `process_batch` performs.
         let same = update_file_basic(tx, &row(2)).unwrap().unwrap();
         assert_eq!(same, id, "the same row");
         done(tx, id, "sphinx onyx");
@@ -219,28 +194,14 @@ fn frame_len(blob: &[u8]) -> Option<u64> {
     zstd::zstd_safe::get_frame_content_size(blob).ok().flatten()
 }
 
-/// [`DocDecoder`] sizes its buffer from each body's zstd frame header, which
-/// records the length only because [`DocEncoder`] is handed the whole input
-/// up front. A streaming encoder would leave it out, and every decode would
-/// grow its buffer by doubling.
-#[test]
-fn a_compressed_body_carries_its_uncompressed_length() {
-    let mut enc = DocEncoder::new().unwrap();
-    let long = "lorem ipsum dolor sit amet ".repeat(4096);
-    for text in ["", "hello world", &long] {
-        let blob = enc.encode(text).unwrap();
-        assert_eq!(
-            frame_len(&blob),
-            Some(text.len() as u64),
-            "frame header lost the content size for a {}-byte body",
-            text.len()
-        );
-    }
-}
-
 /// Several rows through one encoder, as the writer does: each body must come
 /// back byte-identical from the slice handed out for it, whatever the size
 /// of the rows before it, and an empty body gets none.
+///
+/// [`DocDecoder`] sizes its buffer from each body's zstd frame header, which
+/// records the length only because [`DocEncoder`] is handed the whole input
+/// up front. A streaming encoder would leave it out, and no decode would
+/// succeed.
 #[test]
 fn one_encoder_serves_every_row_it_is_given() {
     let mut enc = DocEncoder::new().unwrap();
@@ -260,10 +221,33 @@ fn one_encoder_serves_every_row_it_is_given() {
             Some(text),
             "a row did not survive the reused buffer"
         );
+        if text == long {
+            assert!(blob.len() < text.len() / 10, "stored uncompressed");
+        }
     }
 }
 
-/// The totals the triggers keep, checked against a count over the rows.
+/// A damaged blob costs its own row, and a header that claims terabytes must
+/// not reach the allocator, which answers by aborting the process.
+#[test]
+fn a_corrupt_or_hostile_frame_decodes_to_nothing() {
+    let text = "a stored document ".repeat(64);
+    let blob = encode_one(&text).unwrap().unwrap();
+    let mut wrong_magic = blob.clone();
+    wrong_magic[0] ^= 0xff;
+    // Magic, a descriptor for an 8-byte content size, a window byte, the size.
+    let mut huge = vec![0x28, 0xb5, 0x2f, 0xfd, 0b1100_0000, 0];
+    huge.extend((1u64 << 50).to_le_bytes());
+    assert_eq!(frame_len(&huge), Some(1 << 50));
+
+    let mut dec = DocDecoder::new().unwrap();
+    for bad in [&blob[..blob.len() / 2], &wrong_magic, &huge, &[]] {
+        assert_eq!(dec.decode(bad), None);
+    }
+    assert_eq!(dec.decode(&blob), Some(text.as_str()), "still usable");
+}
+
+/// The totals the write paths keep, checked against a count over the rows.
 fn totals_agree(conn: &Connection) -> (i64, i64) {
     let kept = text_totals(conn).unwrap();
     let counted = conn
@@ -313,9 +297,9 @@ fn text_totals_count_each_stored_text_in_decoded_bytes() {
 }
 
 /// Every way text leaves the index moves the totals: clearing one row's
-/// content or many, deleting the file by path, by id or by subtree (those
-/// three through `ON DELETE CASCADE`), and a changed file going back to
-/// pending. Its new text then counts at its new length.
+/// content or many, deleting the file by path, by id or by subtree, and a
+/// changed file going back to pending. Its new text then counts at its new
+/// length.
 #[test]
 fn text_totals_follow_every_way_text_leaves() {
     let (_dir, _path, mut conn) = fresh();
@@ -504,7 +488,7 @@ fn delete_subtree_clears_every_dependent_table() {
             "/tree/deep/b.txt",
             "/tree/deep/c.txt",
             // Outside the range: a prefix sibling, and a LIKE-metacharacter
-            // neighbour that a `LIKE 'tree_%'` sweep would have swallowed.
+            // neighbor that a `LIKE 'tree_%'` sweep would have swallowed.
             "/tree2/keep.txt",
             "/treeX/keep.txt",
         ],
@@ -745,7 +729,7 @@ fn dir_rows_seeks_the_parent_index() {
 fn a_row_reads_back_as_its_stamp() {
     let (_dir, _path, mut conn) = fresh();
     let parent = format!("{0}d{0}", std::path::MAIN_SEPARATOR);
-    let hash = [7u8; 32];
+    let hash = [7u8; 16];
     with_tx(&mut conn, |tx| {
         let hashed = NewFile {
             size: 7,
@@ -788,7 +772,7 @@ fn a_row_reads_back_as_its_stamp() {
 }
 
 /// The range form is an index seek; `LIKE … ESCAPE` cannot be (SQLite
-/// disables the LIKE optimisation whenever ESCAPE is present).
+/// disables the LIKE optimization whenever ESCAPE is present).
 #[test]
 fn the_subtree_range_is_an_index_seek_not_a_scan() {
     let (_dir, _path, conn) = fresh();
@@ -871,12 +855,13 @@ fn an_unreadable_stamp_is_an_error_not_never() {
 }
 
 #[test]
-fn checkpoint_and_close_truncates_wal() {
+fn checkpoint_or_warn_truncates_wal() {
     let (_dir, p, mut conn) = fresh();
     with_tx(&mut conn, |tx| {
         insert_file(tx, &na_row("/tmp/", "w.txt")).unwrap()
     });
-    checkpoint_and_close(conn);
+    checkpoint_or_warn(&conn);
+    drop(conn);
     assert_eq!(wal_bytes(&p), 0, "WAL should be truncated on clean close");
     let conn = crate::db::open_existing(&p, false).unwrap();
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM files"), 1);
@@ -939,9 +924,7 @@ fn checkpoint_truncate_accepts_a_database_without_a_log() {
 /// The limit is not a checkpoint: `sqlite3WalFrames` applies it at the first
 /// commit after the log restarts, which is the next write once a checkpoint
 /// has copied every frame out. So the space comes back from whichever writer
-/// touches the index next, with no successful TRUNCATE. `db::schema`'s
-/// `every_writing_profile_bounds_the_log` keeps the profiles at
-/// [`crate::config::MINIMUM_WAL_SIZE`]; this shows the limit works.
+/// touches the index next, with no successful TRUNCATE.
 #[test]
 fn journal_size_limit_gives_the_space_back_after_a_blocked_truncate() {
     // With positions: the test needs more than 16 MiB of log, and position
@@ -992,7 +975,7 @@ fn journal_size_limit_gives_the_space_back_after_a_blocked_truncate() {
         "a checkpoint that does not restart the log cannot trim it"
     );
 
-    // The next write restarts it, and that commit honours the limit. No
+    // The next write restarts it, and that commit honors the limit. No
     // TRUNCATE was ever accepted.
     seed_rows(&mut writer, 10_000..10_001);
     let after = wal_bytes(&p);
@@ -1010,7 +993,7 @@ fn journal_size_limit_gives_the_space_back_after_a_blocked_truncate() {
 /// explicit checkpoint retries the same lock under `busy_timeout` and gets it.
 #[test]
 fn a_busy_reader_defeats_the_autocheckpoint_but_not_a_forced_one() {
-    // Bare rows: no zstd or tokenising, so the test stays fast.
+    // Bare rows: no zstd or tokenizing, so the test stays fast.
     fn seed_bare(conn: &mut Connection, range: std::ops::Range<usize>) {
         with_tx(conn, |tx| {
             for i in range {
@@ -1018,7 +1001,7 @@ fn a_busy_reader_defeats_the_autocheckpoint_but_not_a_forced_one() {
                 let row = NewFile {
                     size: i as u64,
                     mime: None,
-                    hash: Some(&[0u8; 32]),
+                    hash: Some(&[0u8; 16]),
                     needs_content: false,
                     ..text_row("/tmp/bare/", &name)
                 };
@@ -1087,7 +1070,8 @@ fn a_busy_reader_defeats_the_autocheckpoint_but_not_a_forced_one() {
 /// root, rather than counting rows.
 #[test]
 fn stored_file_count_sums_the_counted_roots() {
-    let (_dir, _path, conn) = fresh();
+    let (_dir, _path, mut conn) = fresh();
+    with_tx(&mut conn, |tx| insert_at(tx, "/a/f.txt", false));
     assert_eq!(stored_file_count(&conn), 0, "no completed run, no files");
 
     set_root_counts(&conn, "/a", RootCounts { files: 120, fts: 7 }).unwrap();
@@ -1369,7 +1353,7 @@ fn the_parent_scan_reaches_the_roots_own_directory() {
             "/tree/deep/b.txt",        // a subdirectory
             "/tree/deep/deeper/c.txt", // deeper still
             "/tree2/outside.txt",      // prefix sibling: outside
-            "/treeX/outside.txt",      // and the LIKE-metacharacter neighbour
+            "/treeX/outside.txt",      // and the LIKE-metacharacter neighbor
         ],
     );
 
@@ -1422,27 +1406,57 @@ fn deleting_a_file_row_cascades_the_fk_tables() {
     );
 }
 
+/// A failure waits a day for its retry, unless its record is dated in the
+/// future; with no wait asked for, none does.
 #[test]
-fn retry_failed_files_resets_state_and_clears_records() {
+fn retry_failed_files_takes_the_records_that_are_due() {
     let (_dir, _path, mut conn) = fresh();
-    let ids = seeded(&mut conn, &["/retry/bad.txt", "/retry/good.txt"]);
+    // The test may take up to a minute without a record changing sides.
+    let ages = [
+        ("/retry/a_new.txt", 0),
+        ("/retry/b_almost.txt", FAILED_RETRY_SECS - 60),
+        ("/retry/c_due.txt", FAILED_RETRY_SECS),
+        ("/retry/d_future.txt", -3600),
+    ];
+    let ids = seeded(&mut conn, &ages.map(|(path, _)| path));
+    seeded(&mut conn, &["/retry/e_good.txt"]);
     with_tx(&mut conn, |tx| {
-        fail(tx, ids["/retry/bad.txt"], "parser choked")
+        for (path, age) in ages {
+            fail(tx, ids[path], "parser choked");
+            tx.execute(
+                "UPDATE failed_files SET ts = ts - ?1 WHERE file_id = ?2",
+                params![age, ids[path]],
+            )
+            .unwrap();
+        }
     });
+    // Each file's state and failure records, in name order.
+    let rows = |conn: &Connection| -> Vec<(i64, i64)> {
+        conn.prepare(
+            "SELECT content_state, (SELECT COUNT(*) FROM failed_files WHERE file_id = id) \
+             FROM files ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let (failed, reset, good) = ((STATE_FAILED, 1), (STATE_PENDING, 0), (STATE_DONE, 0));
 
-    assert_eq!(with_tx(&mut conn, |tx| retry_failed_files(tx).unwrap()), 1);
+    let due = with_tx(&mut conn, |tx| {
+        retry_failed_files(tx, FAILED_RETRY_SECS).unwrap()
+    });
+    assert_eq!(due, 2);
+    assert_eq!(rows(&conn), [failed, failed, reset, reset, good]);
 
-    assert_eq!(state(&conn, ids["/retry/bad.txt"]), STATE_PENDING);
-    assert_eq!(
-        state(&conn, ids["/retry/good.txt"]),
-        STATE_DONE,
-        "done rows untouched"
-    );
-    assert_eq!(count(&conn, "SELECT COUNT(*) FROM failed_files"), 0);
+    let left = with_tx(&mut conn, |tx| retry_failed_files(tx, 0).unwrap());
+    assert_eq!(left, 2);
+    assert_eq!(rows(&conn), [reset, reset, reset, reset, good]);
 }
 
 /// `update_file_basic` must clear a stale failure record on both content
-/// paths, or `list-failed` keeps reporting a fixed file as broken.
+/// paths, or a fixed file keeps reading as broken.
 #[test]
 fn a_changed_file_clears_its_failure_record() {
     let (_dir, _path, mut conn) = fresh();

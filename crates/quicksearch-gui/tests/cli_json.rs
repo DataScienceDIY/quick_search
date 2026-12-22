@@ -3,9 +3,12 @@
 //! said on stderr, with a non-zero exit and an empty stdout. `--path` holds
 //! the results to one folder, whatever the query's own text says.
 
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+mod common;
 
+use std::path::Path;
+use std::process::Output;
+
+use common::config_for;
 use quicksearch_core::testutil::{seed_index, Scratch, SeedSpec, NEEDLE};
 use serde_json::Value;
 
@@ -26,24 +29,12 @@ fn seeded(tag: &str) -> (Scratch, std::path::PathBuf) {
             ..SeedSpec::default()
         },
     );
-    let config_home = dir.join("config");
-    std::fs::create_dir_all(config_home.join("quicksearch")).unwrap();
-    std::fs::write(
-        config_home.join("quicksearch").join("config.toml"),
-        format!("[paths]\ndatabase_path = '{}'\n", db.display()),
-    )
-    .unwrap();
+    let config_home = config_for(&dir, &db);
     (dir, config_home)
 }
 
 fn search(config_home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_quicksearch-cli"))
-        .args(args)
-        .env("XDG_CONFIG_HOME", config_home)
-        .env("APPDATA", config_home)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+    common::cli(config_home).args(args).output().unwrap()
 }
 
 /// Stdout as the hits it must be: every line one JSON object.
@@ -230,16 +221,7 @@ fn json_errors_go_to_stderr_with_a_failing_exit() {
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("--json and --long"));
 
     // No index where the config says.
-    let empty_home = dir.join("empty");
-    std::fs::create_dir_all(empty_home.join("quicksearch")).unwrap();
-    std::fs::write(
-        empty_home.join("quicksearch").join("config.toml"),
-        format!(
-            "[paths]\ndatabase_path = '{}'\n",
-            dir.join("none.sqlite").display()
-        ),
-    )
-    .unwrap();
+    let empty_home = config_for(&dir.join("empty"), &dir.join("none.sqlite"));
     let out = search(&empty_home, &["--json", NEEDLE]);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());

@@ -117,7 +117,7 @@ const UNSUPPORTED: &str = "this desktop is not supported";
 
 /// The command line the key runs, with `exe` quoted if it holds a space:
 /// GNOME's `command` key and a desktop file's `Exec` both split on
-/// whitespace and honour double quotes.
+/// whitespace and honor double quotes.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn toggle_command(exe: &str) -> String {
     if exe.contains(char::is_whitespace) {
@@ -349,12 +349,6 @@ mod kde {
         data_dir().join("applications").join(COMPONENT)
     }
 
-    /// Where an earlier build put the file; deleted on sight so upgrades
-    /// leave one binding, not two.
-    fn legacy_desktop_file() -> PathBuf {
-        data_dir().join("kglobalaccel").join(COMPONENT)
-    }
-
     /// `NoDisplay` keeps it out of menus next to the real QuickSearch entry
     /// (the shortcut detection reads it regardless); `X-KDE-Shortcuts` is the
     /// key itself, in QKeySequence text.
@@ -367,7 +361,7 @@ mod kde {
     }
 
     pub(super) fn installed() -> bool {
-        desktop_file().is_file() || legacy_desktop_file().is_file()
+        desktop_file().is_file()
     }
 
     pub(super) fn install(binding: &Binding, command: &str) -> Result<super::Installed, String> {
@@ -421,10 +415,9 @@ mod kde {
     /// keep serving the old Exec line (fatal for an AppImage, whose old
     /// mount path died with the last run).
     fn tear_down_previous() {
-        if desktop_file().is_file() || legacy_desktop_file().is_file() {
+        if installed() {
             let _ = call("unregister", &[COMPONENT, ACTION]);
             let _ = std::fs::remove_file(desktop_file());
-            let _ = std::fs::remove_file(legacy_desktop_file());
             if rebuild_sycoca() {
                 // Gone when getComponent stops answering; bounded, and a
                 // timeout just falls through to the rebuild.
@@ -478,12 +471,11 @@ mod kde {
         // Disarms live; deleting the file and rebuilding the database keeps
         // the next login from re-detecting it.
         let _ = call("unregister", &[COMPONENT, ACTION]);
-        for path in [desktop_file(), legacy_desktop_file()] {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("deleting {}: {}", path.display(), e)),
-            }
+        let path = desktop_file();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("deleting {}: {}", path.display(), e)),
         }
         rebuild_sycoca();
         Ok(())
@@ -645,9 +637,9 @@ mod tests {
 
     /// The holder tuples come out in the daemon's own field order (captured
     /// live from Plasma 6.6), and it is the portal's leftover entry that the
-    /// ours-test must recognise.
+    /// ours-test must recognize.
     #[test]
-    fn key_holders_parse_and_ours_is_recognised() {
+    fn key_holders_parse_and_ours_is_recognized() {
         let reply = "([('search', 'Focus the QuickSearch search box', \
                      'some-portal-id', 'Portal App', 'default', \
                      'Default Context', [100663366], @ai [])],)";
@@ -655,7 +647,7 @@ mod tests {
         assert_eq!(holders.len(), 1);
         assert_eq!(holders[0].action, "search");
         assert_eq!(holders[0].component, "some-portal-id");
-        assert!(holders[0].is_ours(), "the portal leftover was not recognised");
+        assert!(holders[0].is_ours(), "the portal leftover was not recognized");
 
         let foreign = kde::parse_holders(
             "([('copy', 'Copy Screenshot', 'org.kde.spectacle.desktop', \

@@ -3,7 +3,7 @@
 //! (`RegisterHotKey` on Windows, `XGrabKey` on X11). It needs no setup, so the
 //! Settings tab can offer any combination, but it cannot fire while
 //! QuickSearch is closed; [`crate::activate`] and `--toggle` cover that, and
-//! both paths set the same pending flag.
+//! both paths end in the same pending press.
 //!
 //! Wayland refuses grabs and gets no in-app half ([`Status::DesktopOnly`]).
 //! The XDG GlobalShortcuts portal is not used: it prompts on every launch,
@@ -47,22 +47,11 @@ pub enum Status {
 }
 
 struct Registry {
-    backend: Backend,
-    status: Status,
-}
-
-enum Backend {
-    /// A Wayland session (see the module docs): nothing is ever registered.
-    Idle,
-    /// Windows and X11, holding no key, and so no manager either: on X11 one
-    /// polls the display twenty times a second for as long as it exists,
+    /// The registered key and its manager. No key, no manager either: on X11
+    /// one polls the display twenty times a second for as long as it exists,
     /// whether or not it holds anything.
-    Ready,
-    /// Windows and X11, holding `registered`.
-    Grab {
-        manager: GlobalHotKeyManager,
-        registered: HotKey,
-    },
+    held: Option<(GlobalHotKeyManager, HotKey)>,
+    status: Status,
 }
 
 /// Starts the shortcut and registers `setting`. Must be called on the
@@ -74,21 +63,13 @@ pub fn init(ctx: &egui::Context, setting: &str) {
     let repaint = ctx.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
         if event.state == HotKeyState::Pressed {
-            crate::activate::fire(&repaint);
+            crate::activate::fire(&repaint, String::new());
         }
     }));
 
-    // No X11 grab as a fallback under Wayland: it succeeds inside a Wayland
-    // session and then only fires while an XWayland window has focus, which
-    // looks broken.
-    let backend = if crate::activate::raise::is_wayland() {
-        Backend::Idle
-    } else {
-        Backend::Ready
-    };
     REGISTRY.with_borrow_mut(|slot| {
         *slot = Some(Registry {
-            backend,
+            held: None,
             status: Status::Disabled,
         })
     });
@@ -109,12 +90,14 @@ pub fn apply(setting: &str) {
         // the probe is a file check on KDE and one subprocess on GNOME, and
         // `apply` only runs on saves.
         if crate::shortcut_setup::installed() {
-            let _ = registry.backend.register(None);
+            let _ = registry.register(None);
             registry.status = Status::SystemOwned;
             return;
         }
         // Wayland with nothing installed: the compositor refuses grabs, so
-        // say where the key has to live.
+        // say where the key has to live. No X11 grab as a fallback: it
+        // succeeds inside a Wayland session and then only fires while an
+        // XWayland window has focus, which looks broken.
         if crate::activate::raise::is_wayland() {
             registry.status = Status::DesktopOnly;
             return;
@@ -123,11 +106,11 @@ pub fn apply(setting: &str) {
             Ok(binding) => binding,
             Err(e) => {
                 registry.status = Status::Error(format!("{:?} is not a shortcut: {}", setting, e));
-                let _ = registry.backend.register(None);
+                let _ = registry.register(None);
                 return;
             }
         };
-        registry.status = match registry.backend.register(wanted) {
+        registry.status = match registry.register(wanted) {
             Ok(()) if wanted.is_some() => Status::Active,
             Ok(()) => Status::Disabled,
             Err(e) => Status::Error(e),
@@ -151,20 +134,13 @@ pub fn status() -> Status {
     })
 }
 
-impl Backend {
+impl Registry {
     /// Hold `wanted` and nothing else. `None` releases without registering,
     /// and drops the manager with it.
     fn register(&mut self, wanted: Option<Binding>) -> Result<(), String> {
-        if matches!(self, Backend::Idle) {
-            return Ok(());
-        }
-        if let Backend::Grab {
-            manager,
-            registered,
-        } = std::mem::replace(self, Backend::Ready)
-        {
+        if let Some((manager, hotkey)) = self.held.take() {
             // Worth reporting, not worth refusing the new binding over.
-            if let Err(e) = manager.unregister(registered) {
+            if let Err(e) = manager.unregister(hotkey) {
                 quicksearch_core::log_warn!("releasing the old global shortcut: {}", e);
             }
         }
@@ -183,10 +159,7 @@ impl Backend {
             }
             other => format!("{} could not be registered: {}", binding, other),
         })?;
-        *self = Backend::Grab {
-            manager,
-            registered: hotkey,
-        };
+        self.held = Some((manager, hotkey));
         Ok(())
     }
 }
@@ -197,30 +170,21 @@ mod tests {
 
     /// Nothing may touch an OS registration before `init`.
     #[test]
-    fn an_uninitialised_registry_is_inert() {
+    fn an_uninitialized_registry_is_inert() {
         apply("Ctrl+Shift+F");
         assert_eq!(status(), Status::Disabled);
-        assert!(!crate::activate::take_pending());
-    }
-
-    /// `Idle` must accept every call: `apply` runs on every config save.
-    #[test]
-    fn an_idle_backend_accepts_everything() {
-        let mut backend = Backend::Idle;
-        assert_eq!(backend.register(None), Ok(()));
-        assert_eq!(
-            backend.register(Some("Ctrl+Shift+F".parse().unwrap())),
-            Ok(())
-        );
-        assert!(matches!(backend, Backend::Idle));
+        assert_eq!(crate::activate::take_pending(), None);
     }
 
     /// Holding no key must not start a manager: on X11 its thread polls the
     /// display until it is dropped.
     #[test]
     fn releasing_holds_no_manager() {
-        let mut backend = Backend::Ready;
-        assert_eq!(backend.register(None), Ok(()));
-        assert!(matches!(backend, Backend::Ready));
+        let mut registry = Registry {
+            held: None,
+            status: Status::Disabled,
+        };
+        assert_eq!(registry.register(None), Ok(()));
+        assert!(registry.held.is_none());
     }
 }

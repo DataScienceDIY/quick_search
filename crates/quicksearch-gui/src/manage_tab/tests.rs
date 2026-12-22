@@ -277,6 +277,34 @@ fn a_typed_worker_count_reaches_the_applied_config() {
     assert_eq!(applied.indexing.root_workers.get("/data"), Some(&8));
 }
 
+/// The config holds more workers than the field reaches. Drawing the field
+/// leaves the count alone; only what is typed is held to the range.
+#[test]
+fn a_worker_count_outside_the_field_stays_until_edited() {
+    let ctx = crate::test_ui::ctx();
+    let mut tab = ManageTab::default();
+    let mut cfg = cfg_with_root();
+    cfg.indexing.root_workers.insert("/data".into(), 100);
+    let state = idle_state();
+
+    for _ in 0..4 {
+        frame(&ctx, &mut tab, &cfg, &state, vec![]);
+    }
+    assert_eq!(staged_workers(&tab, "/data"), Some(100));
+    assert!(!tab.is_dirty(), "drawing the field read as an edit");
+
+    let field = widget("workers").1.center();
+    for events in [
+        click_at(field),
+        vec![],
+        vec![egui::Event::Text("200".into())],
+    ] {
+        frame(&ctx, &mut tab, &cfg, &state, events);
+    }
+    assert_eq!(staged_workers(&tab, "/data"), Some(64));
+    assert!(tab.is_dirty());
+}
+
 #[test]
 fn a_dragged_worker_count_is_staged() {
     let ctx = crate::test_ui::ctx();
@@ -634,7 +662,6 @@ fn each_prologue_step_says_what_it_is_waiting_on() {
     let mut tab = ManageTab::default();
 
     for (step, expected) in [
-        (PrepStep::PreviousRun, "Finishing the previous run…"),
         (PrepStep::OpeningIndex, "Opening the index…"),
         (PrepStep::Starting, "Getting the index ready…"),
     ] {
@@ -769,7 +796,6 @@ fn the_starting_placeholder_is_gone() {
     let ctx = crate::test_ui::ctx();
     let mut tab = ManageTab::default();
     for state in [
-        preparing_state(PrepStep::PreviousRun),
         preparing_state(PrepStep::OpeningIndex),
         preparing_state(PrepStep::Reconciling(ReconcileProgress::default())),
         idle_state(),
@@ -802,7 +828,7 @@ fn db_size_counts_the_database_and_both_sidecars() {
     write_bytes(&dir.join("index.sqlite-shm"), 32);
     assert_eq!(measure_db_size(&db), 5152, "-shm was not added");
 
-    // Decoys: a rollback journal and an unrelated neighbour.
+    // Decoys: a rollback journal and an unrelated neighbor.
     write_bytes(&dir.join("index.sqlite-journal"), 999);
     write_bytes(&dir.join("index.sqlite.bak"), 777);
     assert_eq!(measure_db_size(&db), 5152, "a decoy was counted");

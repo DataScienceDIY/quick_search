@@ -9,7 +9,9 @@ use egui::Color32;
 
 const PI: f64 = std::f64::consts::PI;
 
-/// Each Newton step doubles the correct digits; far past f64's 53 bits.
+/// Each Newton step doubles the correct digits; far past f64's 53 bits. Most
+/// roots stop at a fixpoint after six to nine steps. This cap is for the one
+/// cube or fifth root in twenty that alternates between two neighbors.
 const NEWTON_STEPS: usize = 60;
 
 /// The `n`-th root by Newton: x <- ((n-1)x + a/x^(n-1)) / n. It starts at
@@ -28,7 +30,11 @@ const fn nth_root(a: f64, n: u32) -> f64 {
             p *= x;
             k += 1;
         }
-        x = ((n - 1) as f64 * x + a / p) / n as f64;
+        let next = ((n - 1) as f64 * x + a / p) / n as f64;
+        if next == x {
+            return x;
+        }
+        x = next;
         i += 1;
     }
     x
@@ -122,27 +128,17 @@ const fn from_oklab(l: f64, a: f64, b: f64) -> Color32 {
     )
 }
 
-/// Channels with the alpha divided back out: `Color32` stores premultiplied,
-/// and measuring without undoing that reports translucent colors too dark.
-const fn unmultiplied(c: Color32) -> (f64, f64, f64, f64) {
-    let a = c.a() as f64 / 255.0;
-    if a <= 0.0 {
-        return (0.0, 0.0, 0.0, 0.0);
-    }
-    (
-        c.r() as f64 / 255.0 / a,
-        c.g() as f64 / 255.0 / a,
-        c.b() as f64 / 255.0 / a,
-        a,
-    )
-}
-
-/// An sRGB color measured back into OKLab; alpha is divided out first.
+/// An sRGB color measured back into OKLab. Alpha is divided out first:
+/// `Color32` stores premultiplied, and measuring without undoing that reports
+/// translucent colors too dark.
 pub const fn to_oklab(color: Color32) -> (f64, f64, f64) {
-    let (sr, sg, sb, _) = unmultiplied(color);
-    let r = decode(sr);
-    let g = decode(sg);
-    let b = decode(sb);
+    let alpha = color.a() as f64 / 255.0;
+    if alpha <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let r = decode(color.r() as f64 / 255.0 / alpha);
+    let g = decode(color.g() as f64 / 255.0 / alpha);
+    let b = decode(color.b() as f64 / 255.0 / alpha);
     let l = nth_root(
         0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b,
         3,
@@ -276,7 +272,7 @@ pub fn palette(dark_mode: bool) -> Palette {
 
 // --- Plain text ---
 
-/// Darkens (light theme) or lightens (dark theme) egui's text greys, which
+/// Darkens (light theme) or lightens (dark theme) egui's text grays, which
 /// read thin on its own panel fills (5.1:1 in dark, 7.6:1 in light). Applied
 /// to both styles at once: styling only the live theme reverts to egui's the
 /// moment the color scheme is switched.

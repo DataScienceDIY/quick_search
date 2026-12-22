@@ -28,9 +28,8 @@ use rusqlite::{Connection, Transaction};
 use crate::config::{diff_actions, Config, IgnoreSet, IndexWork};
 use crate::db;
 use crate::extract::sandbox::KillMark;
-use crate::extract::Registry;
 use crate::incremental::{Applied, Budget};
-use crate::indexing::{ConfigChange, IndexingService, IndexingStatus, PrepStep, ReconcileProgress};
+use crate::indexing::{IndexingService, IndexingStatus, PrepStep, ReconcileProgress};
 use crate::log::now_unix;
 use crate::scope::{Scope, WorkCursor};
 use crate::shutdown::{join_within, EXIT_GRACE};
@@ -182,7 +181,7 @@ impl IndexCoordinator {
     }
 
     /// [`Self::start`] with explicit watcher debounce tuning.
-    pub fn start_with_watcher_config(
+    fn start_with_watcher_config(
         config: Config,
         notify: Notify,
         watcher_config: WatcherConfig,
@@ -239,8 +238,7 @@ impl IndexCoordinator {
             write_conn: None,
             held: false,
             unreported: None,
-            ignore: Arc::new(IgnoreSet::compile(&[]).expect("empty ignore set")),
-            registry: Registry::default_set(),
+            ignore: Arc::new(IgnoreSet::default()),
             mode: initial_mode,
         };
         inner.reload_filters()?;
@@ -311,8 +309,9 @@ impl IndexCoordinator {
         let _ = self.cmd_tx.send(CoordCmd::SetMode(mode));
     }
 
-    /// Force a full reindex now. In manual mode the coordinator enters
-    /// `ManualRunning` and returns to `ManualStopped` when done.
+    /// Force a full reindex now, which also tries every failed file again; a
+    /// scheduled run leaves each for a day. In manual mode the coordinator
+    /// enters `ManualRunning` and returns to `ManualStopped` when done.
     pub fn reindex_now(&self) {
         let _ = self.cmd_tx.send(CoordCmd::ReindexNow);
     }
@@ -326,7 +325,10 @@ impl IndexCoordinator {
 
     /// Delete the index and rebuild from scratch (user confirmed). A delete
     /// that fails is reported in [`IndexerState::activity`] and starts
-    /// nothing.
+    /// nothing. A held search connection needs no release first: the delete
+    /// has it let go (`db::hold_index`). Any other reader, such as a running
+    /// duplicates scan, keeps the file open; on Windows the delete waits for
+    /// it to finish, within the stop grace.
     pub fn rebuild_index(&self) {
         let _ = self.cmd_tx.send(CoordCmd::RebuildIndex);
     }
@@ -371,11 +373,10 @@ impl IndexCoordinator {
     pub fn check_config_validation(
         &self,
         config: &Config,
-    ) -> Result<Option<Vec<ConfigChange>>, String> {
+    ) -> Result<Vec<crate::db::ConfigChange>, String> {
         let db = config.resolved_database_path();
-        let roots: Vec<String> = config.normalized_indexing_paths().into_iter().collect();
         self.indexing
-            .check_config_validation(&db.to_string_lossy(), config, &roots)
+            .check_config_validation(&db.to_string_lossy(), config)
     }
 
     /// Stop the watcher, any running index pass, and the coordinator thread.

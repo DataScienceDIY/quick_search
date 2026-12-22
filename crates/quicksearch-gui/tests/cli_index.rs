@@ -204,6 +204,33 @@ fn the_headless_indexer_follows_its_folder_until_a_signal_stops_it() {
     );
 }
 
+/// The binary's own start-up enables the sandbox and answers as its child: a
+/// FLAC whose comment list declares 1,679,818,758 comments, 80 GB that lofty
+/// asks for at once, aborts that child and not the indexer.
+#[test]
+fn a_file_that_aborts_its_parser_does_not_end_the_indexer() {
+    let fx = Fixture::new("cli-index-sandbox");
+    let silence = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../quicksearch-core/tests/fixtures/silence.flac");
+    // "fLaC" and the stream info block, then the comment block, the last one:
+    // an empty vendor string and the count.
+    let mut flac = std::fs::read(silence).unwrap()[..4 + 4 + 34].to_vec();
+    flac.extend_from_slice(&[0x80 | 4, 0, 0, 8, 0, 0, 0, 0]);
+    flac.extend_from_slice(&1_679_818_758u32.to_le_bytes());
+    touch(&fx.root.join("track.flac"), &flac);
+    touch(&fx.root.join("a.txt"), b"an obsidian arrowhead");
+    let log = fx.home.join("indexer.log");
+    let mut indexer = fx.start_indexer(&log);
+    let said = || std::fs::read_to_string(&log).unwrap_or_default();
+
+    wait_for("the damaged file to fail", Duration::from_secs(120), || {
+        said().contains(".flac: extractor crashed on ")
+    });
+    assert_eq!(fx.found("obsidian"), ["a.txt"]);
+    let status = stop(&mut indexer, "-TERM");
+    assert_eq!(status.code(), Some(0), "{}", said());
+}
+
 /// `--index` is a command of its own: with anything beside it, it is a usage
 /// error, and nothing starts.
 #[test]

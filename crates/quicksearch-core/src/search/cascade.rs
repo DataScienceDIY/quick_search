@@ -43,9 +43,6 @@ mod passes;
 #[cfg(test)]
 mod tests;
 
-/// Cancellation check stride for row-cheap passes; decompression-heavy passes check every row.
-const CANCEL_CHECK_ROWS: usize = 256;
-
 /// Snippet window budget: the GUI trims to column width; mouseover shows the rest.
 const SNIPPET_WINDOW_BYTES: usize = 600;
 
@@ -64,13 +61,12 @@ pub struct BodyMatch {
 /// [`crate::live`], so a re-cut matches. `lower` is reused scratch for the
 /// folded body a literal is searched in.
 ///
-/// One sweep per body where there were three: a literal counts both cases in
-/// its one folded scan, and a wildcard is never folded, its exact-case regex
-/// giving the count and the first match together. Measured against folding
-/// every body, then a folded scan, a case-sensitive recount and, for a
-/// wildcard, a third scan for the window (`searchtime`, cargo registry, 41k
-/// files): `Hash*Map` 103.5–104.2 → 97.4–98.0 ms, `Serial*ize` 56–59 → 53.5;
-/// literals within ±2% (`serialize` 38.6–39.2 → 38.7–39.2).
+/// A literal counts both cases in one folded scan. A wildcard needs no folded
+/// copy: its exact-case regex gives the count and the first match together,
+/// and the other regex runs only where that one finds nothing. Folding every
+/// body and scanning again for the count and the window measured 6% slower
+/// for wildcards and no different for literals (`searchtime`, cargo
+/// registry, 41k files).
 pub fn body_match(
     pattern: &crate::query::pattern::TermPattern,
     text: &str,
@@ -159,20 +155,16 @@ pub fn run(
 
     // With no term at all the regex drives its own scans; the path flush
     // still emits the rank-10 hits the name pass sets aside.
-    let passes: &[Pass] = if query.pattern.is_empty() {
-        &[
-            Pass::RegexName,
-            Pass::RegexContent,
-            Pass::Flush(DeferSlot::Path),
-        ]
+    let passes: &[fn(&mut _) -> Result<bool, String>] = if query.pattern.is_empty() {
+        &[Cx::pass_regex_name, Cx::pass_regex_content, Cx::flush_path]
     } else {
         &[
-            Pass::Filename,
-            Pass::FullText,
-            Pass::FuzzyFilename,
-            Pass::FuzzyFullText,
-            Pass::Flush(DeferSlot::Path),
-            Pass::Flush(DeferSlot::FuzzyPath),
+            Cx::pass_filename,
+            Cx::pass_fulltext,
+            Cx::pass_fuzzy_filename,
+            Cx::pass_fuzzy_fulltext,
+            Cx::flush_path,
+            Cx::flush_fuzzy_path,
         ]
     };
     for pass in passes {
@@ -185,20 +177,7 @@ pub fn run(
             cx.limited = true;
             break;
         }
-        let run_pass = match *pass {
-            Pass::Filename => cx.pass_filename(),
-            Pass::FullText => cx.pass_fulltext(),
-            Pass::FuzzyFilename => cx.pass_fuzzy_filename(),
-            Pass::FuzzyFullText => cx.pass_fuzzy_fulltext(),
-            Pass::RegexName => cx.pass_regex_name(),
-            Pass::RegexContent => cx.pass_regex_content(),
-            Pass::Flush(slot) => {
-                let d = std::mem::take(cx.deferred_mut(slot));
-                cx.flush_deferred(d);
-                Ok(true)
-            }
-        };
-        match run_pass {
+        match pass(&mut cx) {
             Ok(true) => {}
             Ok(false) => return Ok(None), // cancelled mid-pass
             Err(e) => {
@@ -220,38 +199,20 @@ pub fn run(
     }))
 }
 
-enum Pass {
-    Filename,
-    FullText,
-    FuzzyFilename,
-    FuzzyFullText,
-    /// Regex-only: name hits at rank 4 now, path hits deferred to rank 10.
-    RegexName,
-    /// Regex-only: content hits at rank 6.
-    RegexContent,
-    /// Emit the hits the earlier scans set aside in this slot.
-    Flush(DeferSlot),
-}
-
-/// Which [`Deferred`] buffer a scan's held-back hits go to.
-#[derive(Clone, Copy)]
-enum DeferSlot {
-    /// Ranks 9–10, set aside by pass A and the regex name pass.
-    Path,
-    /// Rank 11, set aside by pass C.
-    FuzzyPath,
-}
-
 fn col<T: rusqlite::types::FromSql>(row: &rusqlite::Row<'_>, idx: usize) -> Result<T, String> {
     row.get(idx).map_err(|e| e.to_string())
 }
 
 /// Rank, then name, then path; the path tiebreak makes the order total.
 fn rank_order(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
-    a.rank
-        .total_cmp(&b.rank)
-        .then_with(|| a.name.cmp(&b.name))
-        .then_with(|| a.path.cmp(&b.path))
+    key_order((a.rank, &a.name, &a.path), b)
+}
+
+/// [`rank_order`] for a hit not built yet: its rank, name and path.
+fn key_order((rank, name, path): (f64, &str, &str), b: &SearchHit) -> std::cmp::Ordering {
+    rank.total_cmp(&b.rank)
+        .then_with(|| name.cmp(&b.name))
+        .then_with(|| path.cmp(&b.path))
 }
 
 /// The columns every pass selects, in the order the passes index them:
@@ -259,24 +220,9 @@ fn rank_order(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
 /// A pass spelling its own order would quietly serve parents as names.
 const HIT_COLUMNS: &str = "f.id, f.name, f.parent, f.size, f.mtime";
 
-/// Columns 3 and 4. `size` is signed in SQLite; without the clamp a corrupt
-/// `-1` would become 18 exabytes on the way to `u64`.
-fn size_and_mtime(row: &rusqlite::Row<'_>) -> Result<(u64, i64), String> {
-    let size = col::<i64>(row, 3)?.max(0) as u64;
-    let mtime = col(row, 4)?;
-    Ok((size, mtime))
-}
-
 /// Same specificity floor as the trigram pass; wildcards count only literals.
 fn path_tiers_enabled(pattern: &crate::query::pattern::TermPattern) -> bool {
     pattern.literal_char_count() >= prefilter::TRIGRAM_FLOOR
-}
-
-/// Hits ranked below later scans, held back until every better stage emitted.
-#[derive(Default)]
-struct Deferred {
-    hits: Vec<SearchHit>,
-    overflowed: bool,
 }
 
 /// Longest a pass may sit on hits. Draining on a clock keeps a sparse query
@@ -293,19 +239,13 @@ impl Hasher for IdHasher {
         self.0
     }
 
-    // Only `write_i64` is ever used; `write` exists because the trait requires it.
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
+    // `i64` hashes through `write_i64` alone; the trait requires this one.
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only rowids are hashed")
     }
 
     fn write_i64(&mut self, n: i64) {
-        self.write_u64(n as u64);
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        let mixed = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mixed = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.0 = mixed.rotate_left(31) ^ mixed;
     }
 }
@@ -329,10 +269,11 @@ struct Cx<'a> {
     latest_gen: &'a AtomicU64,
     ignore: IgnoreSet,
     emitted: IdSet,
-    /// Ranks 9–10, filled by pass A.
-    deferred_path: Deferred,
-    /// Rank 11, filled by pass C.
-    deferred_fuzzy_path: Deferred,
+    /// Ranks 9–10, held back by pass A and the regex name pass until every
+    /// better stage emitted.
+    deferred_path: Vec<SearchHit>,
+    /// Rank 11, held back by pass C.
+    deferred_fuzzy_path: Vec<SearchHit>,
     /// Decoder for [`Cx::regex_accepts`]'s per-row content fetches, built once
     /// per search when the query carries a regex.
     regex_doc: Option<crate::db::repo::DocDecoder>,
@@ -385,8 +326,8 @@ impl<'a> Cx<'a> {
             latest_gen,
             ignore,
             emitted: IdSet::default(),
-            deferred_path: Deferred::default(),
-            deferred_fuzzy_path: Deferred::default(),
+            deferred_path: Vec::new(),
+            deferred_fuzzy_path: Vec::new(),
             regex_doc: query
                 .regex
                 .as_ref()
@@ -432,13 +373,6 @@ impl<'a> Cx<'a> {
         p
     }
 
-    fn deferred_mut(&mut self, slot: DeferSlot) -> &mut Deferred {
-        match slot {
-            DeferSlot::Path => &mut self.deferred_path,
-            DeferSlot::FuzzyPath => &mut self.deferred_fuzzy_path,
-        }
-    }
-
     fn skip(&self, file_id: i64, path: &str) -> bool {
         self.emitted.contains(&file_id) || self.ignore.matches_path(std::path::Path::new(path))
     }
@@ -473,7 +407,7 @@ impl<'a> Cx<'a> {
         }
         let doc = regex_doc
             .as_mut()
-            .expect("built in run() whenever the query carries a regex");
+            .expect("built with Cx whenever the query carries a regex");
         let accepted = conn
             .prepare_cached("SELECT text_zstd FROM documents_text WHERE file_id = ?1")
             .and_then(|mut stmt| {
@@ -496,8 +430,7 @@ impl<'a> Cx<'a> {
             return;
         }
         let batch = std::mem::take(buf);
-        // `overflowed` belongs to the pass as a whole; the final flush reports it.
-        self.flush_pass(batch, false);
+        self.flush_pass(batch);
         clock.mark_sent();
     }
 
@@ -509,10 +442,10 @@ impl<'a> Cx<'a> {
     /// scan order, and an exact name behind `limit` substring matches is not
     /// shown. Accepted: a query for more of the exact name narrows the pass
     /// and finds it.
-    fn flush_pass(&mut self, mut buf: Vec<SearchHit>, overflowed: bool) {
+    fn flush_pass(&mut self, mut buf: Vec<SearchHit>) {
         buf.sort_by(rank_order);
         let room = self.remaining();
-        self.limited |= overflowed || buf.len() > room;
+        self.limited |= buf.len() > room;
         buf.truncate(room);
         self.total += buf.len();
         for hit in &buf {
@@ -530,27 +463,60 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Emit a held-back buffer; anything a better stage emitted since drops out here.
-    fn flush_deferred(&mut self, mut deferred: Deferred) {
-        deferred.hits.retain(|h| !self.emitted.contains(&h.file_id));
-        self.flush_pass(deferred.hits, deferred.overflowed);
+    /// Emit ranks 9–10.
+    fn flush_path(&mut self) -> Result<bool, String> {
+        let held = std::mem::take(&mut self.deferred_path);
+        self.flush_deferred(held)
     }
 
-    /// Cut a deferred buffer back to display-limit room once past the cap;
-    /// true if anything dropped. Partitioned, not sorted: [`Cx::flush_pass`]
-    /// sorts what is left. Measured against a full sort (`searchtime`, cargo
-    /// registry, terms every path holds): `1949cf` 25–30 → 21–22 ms, `src`
-    /// 40–42 → 37–39, `crates` 89–99 → 86–87.
-    fn enforce_cap(&self, buf: &mut Vec<SearchHit>) -> bool {
-        if buf.len() <= self.buffer_cap() {
-            return false;
+    /// Emit rank 11.
+    fn flush_fuzzy_path(&mut self) -> Result<bool, String> {
+        let held = std::mem::take(&mut self.deferred_fuzzy_path);
+        self.flush_deferred(held)
+    }
+
+    /// Emit a held-back buffer; anything a better stage emitted since drops out here.
+    fn flush_deferred(&mut self, mut held: Vec<SearchHit>) -> Result<bool, String> {
+        held.retain(|h| !self.emitted.contains(&h.file_id));
+        self.flush_pass(held);
+        Ok(true)
+    }
+
+    /// Hold a path hit back, cutting its buffer to display-limit room once
+    /// past the cap. Partitioned, not sorted: [`Cx::flush_pass`] sorts what is
+    /// left. Measured against a full sort (`searchtime`, cargo registry, terms
+    /// every path holds): `1949cf` 25–30 → 21–22 ms, `src` 40–42 → 37–39,
+    /// `crates` 89–99 → 86–87.
+    ///
+    /// A cut gives the place of the worst hit it kept. One that sorts behind
+    /// it need not be held, or built: as many better ones as there was room
+    /// for are, and each hit another pass emits takes one place and at most
+    /// one of them. With [`PATH_LIKE`](super::prefilter::PATH_LIKE) in place
+    /// of a `LIKE` per column, and paths searched only when the name misses
+    /// (`searchtime`, 493k files of /usr): `share` 101 → 77 ms, `li*ux`
+    /// 160 → 108, `lib/python` 122 → 53.
+    fn defer(&mut self, hit: SearchHit) -> Option<usize> {
+        let (cap, keep) = (self.buffer_cap(), self.remaining());
+        let buf = self.held(hit.stage);
+        buf.push(hit);
+        if buf.len() <= cap {
+            return None;
         }
-        let keep = self.remaining();
-        if keep > 0 {
-            // In bounds: past the cap, `buf` holds more than `keep` hits.
-            buf.select_nth_unstable_by(keep - 1, rank_order);
-        }
+        // The scan stops once there is no room left.
+        let worst = keep.checked_sub(1)?;
+        // In bounds: past the cap, `buf` holds more than `keep` hits.
+        buf.select_nth_unstable_by(worst, rank_order);
         buf.truncate(keep);
-        true
+        self.limited = true;
+        Some(worst)
+    }
+
+    /// The buffer path hits of `stage` are held back in.
+    fn held(&mut self, stage: u8) -> &mut Vec<SearchHit> {
+        if stage < 11 {
+            &mut self.deferred_path
+        } else {
+            &mut self.deferred_fuzzy_path
+        }
     }
 }

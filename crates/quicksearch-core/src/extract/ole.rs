@@ -13,51 +13,32 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use super::office::{parser_for, Parser};
-use super::{ExtractError, Extractor, Limits, Scratch};
+use super::{ExtractError, Limits};
 
-/// The legacy formats: the MIMEs whose [`Parser`] is an OLE2 one. Apart from
-/// [`super::office::OfficeExtractor`], with which it shares the dispatch, so
-/// that the registry can sandbox cfb's reader alone.
-pub struct OleExtractor;
-
-impl Extractor for OleExtractor {
-    fn supports(&self, mime: &str) -> bool {
-        parser_for(mime).is_some_and(Parser::is_ole)
-    }
-
-    fn extract(
-        &self,
-        path: &Path,
-        mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-    ) -> Result<(), ExtractError> {
-        super::office::extract_office(path, mime, out, scratch)
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Parser {
+    Doc,
+    Xls,
+    Ppt,
 }
 
-/// Extract a legacy Office document's text from `file` into `out`, stopping
-/// at [`Limits::text`]; a workbook's shared strings also stop at
-/// [`Limits::inflate`]. `parser` is the one its MIME named; any but the
-/// three OLE2 ones is an error.
-pub(crate) fn extract_ole_text(
-    file: File,
-    parser: Parser,
-    out: &mut String,
-    scratch: &mut Scratch,
-) -> Result<(), Box<dyn Error>> {
-    let limits = scratch.limits();
+pub(super) fn extract(path: &Path, parser: Parser, limits: Limits) -> Result<String, ExtractError> {
+    let (file, _) = super::open_for_extract(path, limits.read)?;
+    extract_document(file, parser, limits)
+        .map_err(|e| format!("office extractor {}: {}", path.display(), e))
+}
+
+/// The text of `file`, a legacy Office document, which `parser` reads,
+/// stopping at [`Limits::text`]; a workbook's shared strings also stop at
+/// [`Limits::inflate`].
+fn extract_document(file: File, parser: Parser, limits: Limits) -> Result<String, Box<dyn Error>> {
     let mut cfb = cfb::CompoundFile::open(file)
         .map_err(|e| format!("not a readable OLE2 compound file: {}", e))?;
-    let text = match parser {
+    match parser {
         Parser::Doc => doc::extract(&mut cfb, limits.text),
         Parser::Xls => xls::extract(&mut cfb, &limits),
         Parser::Ppt => ppt::extract(&mut cfb, limits.text),
-        other => Err(format!("no OLE2 parser for {:?}", other).into()),
-    }?;
-    super::append(out, text);
-    Ok(())
+    }
 }
 
 fn stream<F: Read + std::io::Seek>(cfb: &mut cfb::CompoundFile<F>, name: &str) -> Option<Vec<u8>> {

@@ -1,13 +1,11 @@
 //! A lipsum corpus in every format QuickSearch claims to extract text from.
 //!
 //! The per-extractor unit tests build fixtures with the libraries that read
-//! them back; a writer and reader sharing a wrong assumption agree with each
-//! other. This module is the other half: well-formed documents whose writer
-//! differs from their reader. Most writers are foreign producers. The
-//! generated pptx, odt, ods, odp and rtf are not: no Rust crate writes those
-//! formats, so they are hand-assembled here from the spec, independent code
-//! by the reader's author. For each of the five, a committed LibreOffice
-//! file adds a foreign producer.
+//! them back, and a writer and a reader sharing a wrong assumption agree with
+//! each other. Here every document's writer differs from its reader. No Rust
+//! crate writes pptx, odt, ods, odp or rtf, so those are assembled by hand
+//! from the spec, and a committed LibreOffice file adds a foreign producer
+//! for each.
 //!
 //! | format | written by | read by |
 //! |---|---|---|
@@ -23,14 +21,10 @@
 //! | odt, ods, odp, pptx | LibreOffice, committed — see [`legacy`] | `zip` 0.6 + `quick-xml` |
 //! | rtf | LibreOffice, committed — see [`legacy`] | `extract/rtf.rs` |
 //!
-//! Two places take committed bytes: the LibreOffice files, whose text is
-//! fixed (no Rust crate is a foreign producer of their formats; see
-//! `tests/fixtures/legacy/README.md`), and the `.flac`'s fifty milliseconds
-//! of silence (`lofty` reads a real frame for stream properties; see
-//! [`audio`]), whose text still comes from the generator.
-//!
-//! Everything on-the-fly comes from one LCG seeded by [`seed`]
-//! (`QUICKSEARCH_CORPUS_SEED` overrides); failing assertions print the seed.
+//! The LibreOffice files' text is fixed; see
+//! `tests/fixtures/legacy/README.md`. All other text comes from one LCG seeded
+//! by [`seed`] (`QUICKSEARCH_CORPUS_SEED` overrides), the tags over the
+//! committed FLAC stream included; failing assertions print the seed.
 
 // Only `extraction_corpus.rs`, `extract_fuzz.rs` and the `index_alloc` bench
 // compile this, and each writer exposes a little more surface than any one
@@ -163,7 +157,7 @@ pub struct Sample {
     /// Planted in the body and absent from the file name.
     pub needle: String,
     /// Whether the walk may extract this format without reopening the file
-    /// (`Extractor::extract_from_head`); only plaintext and RTF do.
+    /// (`extract::extract_complete_head`); only plaintext and RTF do.
     pub head_path: bool,
 }
 

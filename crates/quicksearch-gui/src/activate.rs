@@ -22,17 +22,16 @@ pub use raise::raise;
 use std::path::Path;
 #[cfg(any(unix, test))]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-/// A flag rather than a queue: two presses before the app can redraw mean
-/// the same thing as one.
-static PENDING: AtomicBool = AtomicBool::new(false);
+use quicksearch_core::lock_ok;
 
-/// The xdg-activation token that came with the pending press, when a
-/// `--toggle` sender forwarded one (see the unix module). Read together with
-/// [`take_pending`]; a later press's token simply replaces an unread one,
-/// matching the flag's "two presses mean one" rule.
-static TOKEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// The activation waiting to be acted on, as the xdg-activation token a
+/// `--toggle` sender forwarded with it (see the unix module), empty without
+/// one. One slot rather than a queue: two presses before the app can redraw
+/// mean the same thing as one, so a later press replaces an unread one, token
+/// and all.
+static PENDING: Mutex<Option<String>> = Mutex::new(None);
 
 /// The most a PID reply can be: a 32-bit PID is at most ten digits, and the
 /// newline ends it. Also the pipe's buffer size, so the server's write never
@@ -79,7 +78,7 @@ fn parse_pid_reply(reply: &[u8]) -> Option<u32> {
 /// or land on a read-only portable install; otherwise in [`runtime_dir`]'s
 /// fallback. An error means neither is a directory we can trust.
 #[cfg(unix)]
-pub fn path_for(config_path: &Path) -> std::io::Result<PathBuf> {
+fn path_for(config_path: &Path) -> std::io::Result<PathBuf> {
     Ok(runtime_dir()?.join(format!("quicksearch-{:016x}.sock", key(config_path))))
 }
 
@@ -113,15 +112,10 @@ fn runtime_dir() -> std::io::Result<PathBuf> {
     quicksearch_core::platform::private_dir_under(&std::env::temp_dir(), "quicksearch")
 }
 
-/// Takes the activation asked for since the last call.
-pub fn take_pending() -> bool {
-    PENDING.swap(false, Ordering::SeqCst)
-}
-
-/// The token belonging to the press [`take_pending`] just returned; call
-/// right after it, on the same thread's handling of the same frame.
-pub fn take_token() -> Option<String> {
-    TOKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+/// Takes the activation asked for since the last call: its token, empty when
+/// none came with it.
+pub fn take_pending() -> Option<String> {
+    lock_ok(&PENDING).take()
 }
 
 /// What to tell the user (or a desktop binding) to run: the installed name
@@ -157,16 +151,10 @@ fn durable_command(exe: &Path) -> String {
 /// Records an activation and wakes the window; without the repaint an idle
 /// event loop would leave it unread until the user moved the mouse. Called by
 /// the listener here and by `crate::hotkey`, so both paths look the same to
-/// the UI.
-pub(crate) fn fire(ctx: &egui::Context) {
-    fire_with_token(ctx, None);
-}
-
-/// [`fire`], carrying the activation token a `--toggle` sender forwarded (on
-/// Wayland, the compositor's permission to take focus).
-pub(crate) fn fire_with_token(ctx: &egui::Context, token: Option<String>) {
-    *TOKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = token;
-    PENDING.store(true, Ordering::SeqCst);
+/// the UI. `token` is the activation token a `--toggle` sender forwarded (on
+/// Wayland, the compositor's permission to take focus), empty without one.
+pub(crate) fn fire(ctx: &egui::Context, token: String) {
+    *lock_ok(&PENDING) = Some(token);
     ctx.request_repaint();
 }
 
@@ -175,7 +163,7 @@ mod imp {
     use super::*;
     // The socket is the only reader and writer here; Windows uses the Win32
     // pipe calls rather than `std::io`.
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
 
     /// The most a request line may be. Real xdg-activation tokens run some
@@ -237,7 +225,7 @@ mod imp {
         loop {
             match stream.read(&mut ack) {
                 Ok(1) => return Signal::Delivered,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {
                     let left = deadline.saturating_duration_since(std::time::Instant::now());
                     if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
                         return Signal::Unanswered;
@@ -275,7 +263,7 @@ mod imp {
             }
         };
         // Ours alone: this socket is a way to make the window jump to the
-        // front, and `bind` honours the umask rather than any mode we want.
+        // front, and `bind` honors the umask rather than any mode we want.
         if let Err(e) = restrict(&path) {
             quicksearch_core::log_warn!("securing {}: {}", path.display(), e);
         }
@@ -308,7 +296,7 @@ mod imp {
                 // on "delivered", and delivered means the window was already
                 // asked to come forward.
                 Ok(token) => {
-                    fire_with_token(ctx, (!token.is_empty()).then_some(token));
+                    fire(ctx, token);
                     let _ = acknowledge(&mut stream);
                 }
                 // One stalled or truncated peer must not stop the loop, and
@@ -321,35 +309,25 @@ mod imp {
     /// Reads the request: one newline-terminated line carrying the sender's
     /// activation token, usually empty.
     ///
-    /// Hostile input is the norm: any process of this user can connect. The read is bounded in bytes ([`REQUEST_CAP`])
-    /// and time, so a peer that connects and stalls, or pours data without a
-    /// newline, cannot wedge the one thread that answers every activation.
+    /// Hostile input is the norm: any process of this user can connect. The
+    /// read is bounded in bytes ([`REQUEST_CAP`]) and time, so a peer that
+    /// connects and stalls, or pours data without a newline, cannot wedge the
+    /// one thread that answers every activation.
     pub(super) fn request(stream: &mut UnixStream) -> std::io::Result<String> {
-        use std::io::{Error, ErrorKind};
-
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
-        let mut buf = [0u8; REQUEST_CAP];
-        let mut len = 0;
-        loop {
-            let n = stream.read(&mut buf[len..])?;
-            if n == 0 {
-                return Err(ErrorKind::UnexpectedEof.into());
-            }
-            len += n;
-            if let Some(newline) = buf[..len].iter().position(|&b| b == b'\n') {
-                let token = std::str::from_utf8(&buf[..newline])
-                    .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-                return Ok(token.to_string());
-            }
-            if len == buf.len() {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "no newline within the request cap",
-                ));
-            }
+        let mut line = String::new();
+        BufReader::new(stream.take(REQUEST_CAP as u64)).read_line(&mut line)?;
+        // Without its newline the request was cut off, by the cap or by the
+        // peer hanging up; `read_line` calls neither an error.
+        if line.pop() != Some('\n') {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "it ended without a newline",
+            ));
         }
+        Ok(line)
     }
 
     /// The reply that lets the sender tell a live instance from a leftover
@@ -661,7 +639,7 @@ mod imp {
             // Fired before the disconnect, so a client watching the pipe
             // close can already rely on the window having been asked.
             if read == Ok(1) {
-                fire(ctx);
+                fire(ctx, String::new());
             }
             // SAFETY: the pipe is open, and nothing is pending on it.
             unsafe { DisconnectNamedPipe(pipe.0) };
@@ -677,12 +655,12 @@ mod tests {
 
     /// `PENDING` is process-wide and these tests run in parallel, so the ones
     /// that read it must not overlap: without this, one test's `take_pending`
-    /// consumes the flag another just set and both look correct in isolation
+    /// consumes the press another just fired and both look correct in isolation
     /// while failing together perhaps one run in fifty.
     static PENDING_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Ignore poisoning: a failed test elsewhere must not cascade into
-    /// every other test that touches the flag.
+    /// every other test that touches it.
     fn pending_guard() -> std::sync::MutexGuard<'static, ()> {
         PENDING_TESTS
             .lock()
@@ -743,29 +721,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_pending_activation_is_consumed_once() {
-        let _serial = pending_guard();
-        PENDING.store(true, Ordering::SeqCst);
-        assert!(take_pending());
-        assert!(!take_pending(), "the flag is consumed");
-    }
-
-    /// The token rides the flag: consumed with it, and a fresh press without
+    /// A press is consumed once, its token with it, and a fresh press without
     /// one clears a stale token rather than resurrecting it.
     #[test]
-    fn the_token_is_consumed_with_the_press() {
+    fn a_pending_activation_is_consumed_once_with_its_token() {
         let _serial = pending_guard();
         let ctx = egui::Context::default();
-        fire_with_token(&ctx, Some("tok".to_string()));
-        assert!(take_pending());
-        assert_eq!(take_token(), Some("tok".to_string()));
-        assert_eq!(take_token(), None, "the token is consumed");
+        fire(&ctx, "tok".to_string());
+        assert_eq!(take_pending().as_deref(), Some("tok"));
+        assert_eq!(take_pending(), None, "the press is consumed");
 
-        fire_with_token(&ctx, Some("stale".to_string()));
-        fire(&ctx);
-        assert!(take_pending());
-        assert_eq!(take_token(), None, "a tokenless press cleared the older token");
+        fire(&ctx, "stale".to_string());
+        fire(&ctx, String::new());
+        assert_eq!(
+            take_pending().as_deref(),
+            Some(""),
+            "a tokenless press cleared the older token"
+        );
     }
 
     /// A config path unique to this test, so the sockets these bind never
@@ -790,7 +762,7 @@ mod tests {
     /// Nothing is listening on a path that was never bound.
     #[cfg(unix)]
     #[test]
-    fn signalling_nothing_reports_nothing() {
+    fn signaling_nothing_reports_nothing() {
         assert_eq!(signal(&scratch("absent")), Signal::Absent);
     }
 
@@ -909,7 +881,10 @@ mod tests {
 
         // Proof the listener took the path over: a signal now lands.
         assert_eq!(signal(&db), Signal::Delivered, "the new listener answers");
-        assert!(take_pending(), "and the window was asked to come forward");
+        assert!(
+            take_pending().is_some(),
+            "and the window was asked to come forward"
+        );
     }
 
     /// A peer that connects and says nothing must not wedge the listener,
@@ -923,7 +898,7 @@ mod tests {
         let path = path_for(&db).unwrap();
         let listener = UnixListener::bind(&path).expect("bind");
 
-        // Connect, send nothing, close: `read_exact` sees EOF.
+        // Connect, send nothing, close: the read sees EOF.
         let peer = UnixStream::connect(&path).expect("connect");
         drop(peer);
 
@@ -962,7 +937,7 @@ mod tests {
     /// there is no stale-file case to cover as there is on unix.
     #[cfg(windows)]
     #[test]
-    fn signalling_nothing_reports_nothing() {
+    fn signaling_nothing_reports_nothing() {
         assert_eq!(signal(&scratch("absent")), Signal::Absent);
     }
 
@@ -981,7 +956,7 @@ mod tests {
 
     /// End to end: `listen` serves the pipe and a signal reaches it. The
     /// sender returns only once the server has hung up, which it does after
-    /// firing, so the flag is already set.
+    /// firing, so the press is already there.
     #[cfg(windows)]
     #[test]
     fn a_signal_crosses_the_pipe() {
@@ -991,7 +966,10 @@ mod tests {
         listen(&ctx, &config);
 
         assert!(signal_once_up(&config), "the listener never answered");
-        assert!(take_pending(), "the window was never asked to come forward");
+        assert!(
+            take_pending().is_some(),
+            "the window was never asked to come forward"
+        );
     }
 
     /// An instance of `name` made as a squatter would make it: any number of
@@ -1113,12 +1091,12 @@ mod tests {
         listen(&ctx, &config);
 
         assert!(signal_once_up(&config), "the listener never answered");
-        assert!(take_pending(), "the first press never fired");
+        assert!(take_pending().is_some(), "the first press never fired");
         assert_eq!(
             signal(&config),
             Signal::Delivered,
             "the second press found no instance"
         );
-        assert!(take_pending(), "the second press never fired");
+        assert!(take_pending().is_some(), "the second press never fired");
     }
 }

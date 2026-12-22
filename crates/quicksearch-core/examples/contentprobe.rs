@@ -1,10 +1,13 @@
 //! Where the time goes when a narrowed content filter scrubs the index.
 //!
 //! Narrowing `content_extensions` sets `IndexWork { reconcile_content: true }`
-//! (`config::diff_actions`). `scope::advance` then reads every stored row
-//! under every root, re-decides each one, and for each row whose verdict
-//! changed clears its content and flips `files.content_state`. This probe
-//! attributes that time to a phase and prices the shapes that could replace it.
+//! (`config::diff_actions`): `scope::advance` re-decides every stored row,
+//! and a row whose verdict changed loses its content and has its
+//! `content_state` flipped. This probe attributes that time to a phase and
+//! prices the shapes that could replace it. [`pruneprobe`](pruneprobe.rs)
+//! measures the other half of the same function, an added ignore pattern's
+//! deletes; there 14% of the doomed rows hold a posting, here 95% of the
+//! rewritten ones, so this path is the slower.
 //!
 //! ```text
 //! cargo build -p quicksearch-core --example contentprobe --release
@@ -14,15 +17,6 @@
 //! `QSB_FILES`, `QSB_DIRS`, `QSB_DIR_DEPTH` and `QSB_PENDING_EVERY` size the
 //! corpus; `QSB_ARMS=plain|keyed|both` picks the key states (see
 //! `common::arms`).
-//!
-//! # The sibling probe
-//!
-//! `pruneprobe` measures the other half of the same function: an added ignore
-//! pattern, which deletes rows outright. The two differ in how much of what
-//! they touch holds a posting. A narrowed content filter targets rows that do
-//! (95% of the rewritten rows on this corpus, against 14% of the doomed rows
-//! on pruneprobe's), so this path is the slower one and gains the most from
-//! the `deletemerge` lever below.
 //!
 //! The stages are cumulative, so consecutive rows subtract to a phase cost:
 //!
@@ -36,22 +30,16 @@
 //! +chunk state         ...and the state flip chunked too
 //! ```
 //!
-//! # What it found
+//! # Reading it
 //!
-//! The FTS5 tombstone dominates the clears: 786 ms of a 975 ms pass, against
-//! 13 ms for `documents_text` and 1 ms for `failed_files`. The table splits
-//! the three because one `clear` column would suggest fixing the wrong thing.
-//!
-//! Statement shape barely matters, and is easy to misread. Chunking the clears
-//! takes `fts` from 786 ms to 19 ms and puts 848 ms into `commit`, for 6% off
-//! `total`: SQLite spills the work to whichever statement is executing when
-//! the page cache fills, so compare only `total` across shapes. `+chunk state`
-//! demonstrates it, moving the same ~850 ms onto an `UPDATE` that the query
-//! plans show is a plain rowid seek.
-//!
-//! `deletemerge` is the lever, worth 6-7x; read the knob sweep.
-//! `file_handling::fts_begin_tombstone_burst` owns the result and ships it,
-//! so `live` lands far under every stage.
+//! - The FTS5 tombstone dominates the clears: 786 ms of a 975 ms pass, against
+//!   13 ms for `documents_text` and 1 ms for `failed_files`.
+//! - Compare only `total` across shapes. SQLite does the work in whichever
+//!   statement is executing when the page cache fills: chunking the clears
+//!   takes `fts` from 786 ms to 19, puts 848 into `commit`, and saves 6%.
+//! - `deletemerge` is the lever, worth 6-7x (the knob sweep), and
+//!   `file_handling::fts_begin_tombstone_burst` ships it, so `live` lands far
+//!   under every stage.
 
 // Timed on the allocator the shipped binaries install; see
 // `platform::Allocator`.
@@ -67,14 +55,13 @@ use rusqlite::Connection;
 
 use quicksearch_core::config::Config;
 use quicksearch_core::db::repo;
-use quicksearch_core::extract::Registry;
 use quicksearch_core::file_handling::{content_extractable, RootRange, FTS_DELETEMERGE};
 use quicksearch_core::scope::{self, WorkCursor};
 use quicksearch_core::testutil::{self, Arm, SeedSpec};
 
 use common::{
     chunked, clone_arm, count, env_usize, merge_to_quiescence, open, placeholders, print_merge,
-    set_cache, Commit, Io, CHUNK, MERGE_PAGES, PAGE, SHIPPED_MIB,
+    set_cache, Commit, CHUNK, MERGE_PAGES, PAGE, SHIPPED_MIB,
 };
 
 /// The root every `seed_index` row hangs under. It need not exist on disk:
@@ -107,8 +94,8 @@ const EXT_MIX: &[(&str, &str)] = &[
 /// posting: 3 of 11.
 ///
 /// [`NARROWED`] and the fraction sweep are written in terms of these three, so
-/// `main` checks them against `Registry::default_set()`: an extractor gaining
-/// or losing a MIME fails there instead of reshaping every figure.
+/// `main` checks them against `extract::supports`: an extractor gaining or
+/// losing a MIME fails there instead of reshaping every figure.
 const EXTRACTABLE: [&str; 3] = ["txt", "md", "pdf"];
 
 /// The filter the stage table narrows to, from an unfiltered index. Keeping
@@ -233,15 +220,10 @@ struct Timing {
     failed: Duration,
     commit: Duration,
     total: Duration,
-    examined: usize,
     /// Rows whose content was withdrawn.
     to_na: usize,
     /// Rows put back in the pending queue.
     to_pending: usize,
-    /// Bytes the block layer served this pass. The arm was just copied, so
-    /// near zero means the working set was in memory and every duration is
-    /// CPU and page-cache work.
-    read_bytes: u64,
     misses: i64,
 }
 
@@ -354,20 +336,13 @@ fn set_deletemerge(conn: &Connection, percent: i64) {
 /// The writes are spelled out here rather than routed through `repo`, so the
 /// per-row and chunked variants compare in one run and the stages stay fixed
 /// when `repo` changes.
-fn run_stage(
-    conn: &Connection,
-    config: &Config,
-    registry: &Registry,
-    stage: Stage,
-    commit: Commit,
-) -> Timing {
-    run_stage_with(conn, config, registry, stage, commit, Knobs::default())
+fn run_stage(conn: &Connection, config: &Config, stage: Stage, commit: Commit) -> Timing {
+    run_stage_with(conn, config, stage, commit, Knobs::default())
 }
 
 fn run_stage_with(
     conn: &Connection,
     config: &Config,
-    registry: &Registry,
     stage: Stage,
     commit: Commit,
     knobs: Knobs,
@@ -377,7 +352,6 @@ fn run_stage_with(
 
     let mut t = Timing::default();
     knobs.apply(conn);
-    let io_before = Io::read();
     let (_, misses_before) = testutil::cache_stats(conn);
     let started = Instant::now();
 
@@ -396,7 +370,6 @@ fn run_stage_with(
         let Some(last) = rows.last() else { break };
         after = (last.parent.clone(), last.name.clone());
         pages_open += 1;
-        t.examined += rows.len();
 
         if !stage.decides() {
             continue;
@@ -407,8 +380,8 @@ fn run_stage_with(
         pending.clear();
         for row in &rows {
             let path = Path::new(&row.path);
-            let wants = row.size <= max_size
-                && content_extractable(path, row.mime.as_deref(), config, registry);
+            let wants =
+                row.size <= max_size && content_extractable(path, row.mime.as_deref(), config);
             if !wants && row.content_state != repo::STATE_NA {
                 pending.to_na.push(row.id);
             } else if wants && row.content_state == repo::STATE_NA {
@@ -448,7 +421,6 @@ fn run_stage_with(
     t.commit += at.elapsed();
 
     t.total = started.elapsed();
-    t.read_bytes = Io::read().since(&io_before).read_bytes;
     let (_, misses_after) = testutil::cache_stats(conn);
     t.misses = misses_after - misses_before;
     knobs.restore(conn);
@@ -467,9 +439,9 @@ fn write_page(tx: &Connection, stage: Stage, pending: &Pending, t: &mut Timing) 
     };
 
     // The per-row clears are `repo::remove_content_for_id` followed by a
-    // `failed_files` delete, one bound statement at a time. They prepare through the connection's cache, as
-    // `repo::exec` does; preparing afresh per row would price a mistake the
-    // product does not make.
+    // `failed_files` delete, one bound statement at a time. They prepare
+    // through the connection's cache, as `repo::exec` does; preparing afresh
+    // per row would price a mistake the product does not make.
     if stage.clears() {
         // Each target runs to completion, timed on its own, before the next
         // starts: interleaving them as `remove_content_for_id` does would
@@ -585,17 +557,16 @@ fn config_with(extensions: &[&str]) -> Config {
 
 fn main() {
     let spec = spec();
-    let registry = Registry::default_set();
 
     // Check the corpus's premise.
     let claimed: Vec<&str> = EXT_MIX
         .iter()
-        .filter(|(_, mime)| registry.supports(mime))
+        .filter(|(_, mime)| quicksearch_core::extract::supports(mime))
         .map(|(ext, _)| *ext)
         .collect();
     assert_eq!(
         claimed, EXTRACTABLE,
-        "the registry no longer claims exactly the extensions this probe is \
+        "the extractors no longer claim exactly the extensions this probe is \
          written around; NARROWED and the fraction sweep name them by hand"
     );
     assert_eq!(
@@ -754,10 +725,10 @@ fn main() {
         for stage in Stage::ALL {
             let arm = clone_arm(&master, &format!("content-{}-{}", label, stage.tag()));
             let conn = open(&arm);
-            let t = run_stage(&conn, &config, &registry, stage, Commit::PerPage);
+            let t = run_stage(&conn, &config, stage, Commit::PerPage);
             row(stage.label(), &t);
-            // Consolidation, priced apart: merge until `%_data` stops changing,
-            // as `fts_end_tombstone_burst` ends a burst.
+            // Consolidation, priced apart: merge until nothing changes, as
+            // `fts_end_tombstone_burst` ends a burst.
             if stage.clears() {
                 print_merge(&conn, 16, "");
             }
@@ -779,20 +750,14 @@ fn main() {
                     &format!("content-{}-{}-tx{}", label, stage.tag(), pages),
                 );
                 let conn = open(&arm);
-                let t = run_stage(&conn, &config, &registry, stage, Commit::Pages(pages));
+                let t = run_stage(&conn, &config, stage, Commit::Pages(pages));
                 row(&format!("{} page/tx", pages), &t);
                 drop(conn);
                 arm.discard();
             }
             let arm = clone_arm(&master, &format!("content-{}-{}-slice", label, stage.tag()));
             let conn = open(&arm);
-            let t = run_stage(
-                &conn,
-                &config,
-                &registry,
-                stage,
-                Commit::Slice(scope::SLICE),
-            );
+            let t = run_stage(&conn, &config, stage, Commit::Slice(scope::SLICE));
             row(&format!("{:?} slice", scope::SLICE), &t);
             drop(conn);
             arm.discard();
@@ -826,7 +791,6 @@ fn main() {
             let t = run_stage_with(
                 &conn,
                 &config,
-                &registry,
                 Stage::Chunked,
                 Commit::Slice(scope::SLICE),
                 knobs,
@@ -837,7 +801,7 @@ fn main() {
             arm.discard();
         }
 
-        // The page cache. `PRAGMAS_INCREMENTAL` gives the reconcile a flat
+        // The page cache. `INCREMENTAL_CACHE_KIB` gives the reconcile a flat
         // 4 MiB for a pass across the whole index. The scan reads
         // `idx_files_parent` in order but fetches a table row per entry, and
         // the writes scatter into `%_docsize`, `documents_text` and FTS5's
@@ -859,7 +823,7 @@ fn main() {
                 );
                 let conn = open(&arm);
                 set_cache(&conn, mib);
-                let t = run_stage(&conn, &config, &registry, Stage::ClearAll, commit);
+                let t = run_stage(&conn, &config, Stage::ClearAll, commit);
                 row(&format!("{} MiB, {}", mib, name), &t);
                 drop(conn);
                 arm.discard();
@@ -886,7 +850,7 @@ fn main() {
                 let arm = clone_arm(&master, &format!("content-{}-{}-{}", label, tag, what));
                 let conn = open(&arm);
                 let before = common::fts_data_rows(&conn);
-                let t = run_stage(&conn, &config, &registry, stage, commit);
+                let t = run_stage(&conn, &config, stage, commit);
                 let (merge, _, _, after) = merge_to_quiescence(&conn, MERGE_PAGES);
                 let left = count(&conn, "SELECT COUNT(*) FROM searchabletext");
                 timings.push((t, merge, before, after, left));
@@ -925,7 +889,6 @@ fn main() {
                 scope::advance(
                     &mut conn,
                     &config,
-                    &registry,
                     &mut cursor,
                     Instant::now() + scope::SLICE,
                     &run,

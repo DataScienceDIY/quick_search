@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
 use quicksearch_core::config::Config;
-use quicksearch_core::extract::Registry;
+use quicksearch_core::extract;
 use quicksearch_core::mime;
 use quicksearch_core::query::split_for_cascade;
 use quicksearch_core::search::cascade;
@@ -53,20 +53,18 @@ fn ctx(sample: &Sample) -> String {
 #[test]
 fn every_format_extracts_its_planted_text() {
     let (_dir, samples) = corpus::build("corpus-extract");
-    let registry = Registry::default_set();
 
     for sample in &samples {
         let head = head_of(&sample.path);
         let mime = mime::guess_mime_from_head(&sample.path, &head)
             .unwrap_or_else(|| panic!("{} no MIME resolved", ctx(sample)));
         assert!(
-            registry.supports(mime),
+            extract::supports(mime),
             "{} MIME {mime:?} is claimed by no extractor",
             ctx(sample)
         );
 
-        let content = registry
-            .extract_to_string(&sample.path, mime, &Config::default())
+        let content = extract::extract_to_string(&sample.path, mime, &Config::default())
             .unwrap_or_else(|e| panic!("{} extraction failed: {e}", ctx(sample)))
             .unwrap_or_else(|| panic!("{} MIME {mime:?} dispatched nowhere", ctx(sample)));
 
@@ -86,14 +84,13 @@ fn every_format_extracts_its_planted_text() {
 #[test]
 fn head_extraction_agrees_with_reading_the_file() {
     let (_dir, samples) = corpus::build("corpus-head");
-    let registry = Registry::default_set();
     let mut opted_in = 0;
 
     for sample in &samples {
         let head = head_of(&sample.path);
         let mime = mime::guess_mime_from_head(&sample.path, &head).expect("MIME");
         let whole = std::fs::read(&sample.path).expect("read whole file");
-        let from_head = registry.extract_head_to_string(&sample.path, mime, &whole);
+        let from_head = extract::extract_complete_head(&sample.path, mime, &whole);
 
         if !sample.head_path {
             // A format that seeks or reads a trailer must never be handed a
@@ -110,8 +107,7 @@ fn head_extraction_agrees_with_reading_the_file() {
         let from_head = from_head
             .unwrap_or_else(|| panic!("{} declined the head path", ctx(sample)))
             .unwrap_or_else(|e| panic!("{} head extraction failed: {e}", ctx(sample)));
-        let from_disk = registry
-            .extract_to_string(&sample.path, mime, &Config::default())
+        let from_disk = extract::extract_to_string(&sample.path, mime, &Config::default())
             .expect("on-disk extraction")
             .expect("claimed");
 
@@ -152,7 +148,6 @@ fn the_whole_corpus_indexes_and_is_searchable() {
         roots: vec![dir.to_string_lossy().into_owned()],
         config: &config,
         fresh_marker: false,
-        encrypted: false,
     }
     .run();
 
@@ -211,12 +206,10 @@ fn search(conn: &rusqlite::Connection, term: &str) -> Vec<String> {
 #[test]
 fn rtf_unicode_escapes_survive_extraction() {
     let dir = Scratch::dir("rtf-escapes");
-    let registry = Registry::default_set();
     let extract = |name: &str, body: &str| {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
-        registry
-            .extract_to_string(&path, "application/rtf", &Config::default())
+        extract::extract_to_string(&path, "application/rtf", &Config::default())
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .unwrap_or_else(|| panic!("{name}: rtf dispatched nowhere"))
     };

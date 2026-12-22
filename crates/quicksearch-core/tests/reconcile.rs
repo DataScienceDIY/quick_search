@@ -6,18 +6,15 @@
 //! the next run rebuilds it.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
 
 use quicksearch_core::config::{diff_actions, Config};
 use quicksearch_core::db;
-use quicksearch_core::extract::Registry;
 use quicksearch_core::file_handling::get_file_hash;
-use quicksearch_core::scope::{advance, WorkCursor, SLICE};
-use quicksearch_core::testutil::Scratch;
+use quicksearch_core::scope::{WorkCursor, SLICE};
+use quicksearch_core::testutil::{stored_paths, Scratch};
 
 mod common;
-use common::touch;
+use common::{conn, count, fts_count, touch};
 
 fn index_once(db: &Path, config: &Config) {
     common::IndexOnce {
@@ -25,7 +22,6 @@ fn index_once(db: &Path, config: &Config) {
         roots: config.paths.indexing_paths.clone(),
         config,
         fresh_marker: true,
-        encrypted: false,
     }
     .run()
 }
@@ -39,39 +35,14 @@ fn reconcile(db: &Path, old: &Config, new: &Config) -> (usize, usize) {
         "this change must not need a wipe"
     );
     let mut conn = db::open_existing(&db.to_string_lossy(), true).unwrap();
-    let registry = Registry::default_set();
     let mut cursor = WorkCursor::new(actions.work, new).unwrap();
-    let run = AtomicBool::new(false);
-    while !cursor.done() {
-        advance(
-            &mut conn,
-            new,
-            &registry,
-            &mut cursor,
-            Instant::now() + SLICE,
-            &run,
-        )
-        .unwrap();
-    }
+    common::drive(&mut conn, new, &mut cursor, SLICE);
     (cursor.deleted, cursor.recontented)
 }
 
-fn conn(db: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(db).unwrap()
-}
-
-/// Every indexed path, sorted by path rather than by the index's own
-/// `(parent, name)` order, which groups by directory.
+/// Every indexed path, sorted.
 fn paths(db: &Path) -> Vec<String> {
-    let c = conn(db);
-    let mut stmt = c.prepare("SELECT parent || name FROM files").unwrap();
-    let mut out: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    out.sort();
-    out
+    stored_paths(&conn(db))
 }
 
 /// The file names of [`paths`], in the same order.
@@ -86,15 +57,6 @@ fn names(db: &Path) -> Vec<String> {
                 .into_owned()
         })
         .collect()
-}
-
-/// FTS rows matching `term`, asked for as the index's layout allows.
-fn fts_count(db: &Path, term: &str) -> i64 {
-    quicksearch_core::testutil::fts_count(&conn(db), term)
-}
-
-fn count(db: &Path, sql: &str) -> i64 {
-    conn(db).query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
 /// The index's birth certificate. A rebuild deletes the file, so this value
@@ -353,7 +315,7 @@ fn turning_hidden_files_off_prunes_whole_hidden_subtrees() {
 }
 
 /// A config changed while the app was not running is reconciled by the next
-/// run, from the `config_validation` record of what the index was built with.
+/// run, from the record of what the index was built with.
 #[test]
 fn a_run_reconciles_a_config_edited_while_it_was_closed() {
     let base = Scratch::canonical("offline");
@@ -494,14 +456,10 @@ fn reconciling_is_idempotent() {
 
 /// The roots the index's record names, in recorded spelling.
 fn recorded_roots(db: &Path) -> Vec<String> {
-    let value: String = conn(db)
-        .query_row(
-            "SELECT value FROM config_validation WHERE key = 'indexing_path'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    value.lines().map(str::to_string).collect()
+    quicksearch_core::scope::stored_config(&conn(db), &Config::default())
+        .unwrap()
+        .paths
+        .indexing_paths
 }
 
 /// `dir` spelled with a trailing separator, which canonicalizing drops.

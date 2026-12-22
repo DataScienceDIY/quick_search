@@ -29,7 +29,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use quicksearch_core::config::{Config, IgnoreSet};
-use quicksearch_core::extract::Registry;
 use quicksearch_core::file_handling::{filtered_walk, prepare_file_record, UnreadableDirs};
 use quicksearch_core::walk::{walk_indexable_files, WalkEvent};
 
@@ -64,7 +63,6 @@ fn main() {
 /// Prepares every file, as the parallel walk does against the empty index.
 fn serial(root: &str, config: &Config) -> (usize, usize) {
     let ignore = IgnoreSet::compile(&[]).unwrap();
-    let registry = Registry::default_set();
     // One for the whole walk, as a walk worker holds one.
     let mut scratch = quicksearch_core::extract::Scratch::new(config);
     let (mut seen, mut prepared) = (0, 0);
@@ -84,7 +82,7 @@ fn serial(root: &str, config: &Config) -> (usize, usize) {
         let Ok(meta) = std::fs::metadata(entry.path()) else {
             continue;
         };
-        if prepare_file_record(&path, &meta, config, &registry, &mut scratch).is_some() {
+        if prepare_file_record(&path, &meta, config, &mut scratch).is_some() {
             prepared += 1;
         }
     }
@@ -94,12 +92,11 @@ fn serial(root: &str, config: &Config) -> (usize, usize) {
 fn parallel(root: &str, config: &Config, db_path: &str) -> (usize, usize) {
     let (mut seen, mut prepared) = (0, 0);
     for event in walk_indexable_files(
-        &[root.to_string()],
+        root,
         false,
         IgnoreSet::compile(&[]).unwrap(),
         db_path,
         config.clone(),
-        Arc::new(Registry::default_set()),
         Arc::new(AtomicBool::new(false)),
         4,
     ) {

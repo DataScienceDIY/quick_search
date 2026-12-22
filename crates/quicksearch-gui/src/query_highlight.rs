@@ -1,23 +1,23 @@
 //! Syntax highlighting for the search box. [`classify`] mirrors
 //! `split_for_cascade` branch for branch: it must never claim something is a
-//! filter (or a wildcard) that the engine treats as plain text. Literal
-//! chains (`std::string`, `Re: meeting`) take their extent from the engine's
-//! own `literal_chain`, so a filter after whitespace chips in both. A
-//! recognized key with an invalid value is marked as an error, as the engine
-//! rejects it.
+//! filter (or a wildcard) that the engine treats as plain text. What starts a
+//! filter and how far a literal chain (`std::string`, `Re: meeting`) runs come
+//! from the engine's own `filter_shape` and `literal_chain`, so a filter after
+//! whitespace chips in both. A recognized key with an invalid value is marked
+//! as an error, as the engine rejects it.
 //!
 //! Colors: keywords red, arguments blue, syntax characters green, invalid
 //! arguments error-colored; a complete recognized filter gets a chip tint.
 
-use std::ops::{Range, RangeInclusive};
+use std::ops::Range;
 use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, Galley, Stroke};
 use quicksearch_core::query::lexer::{tokenize_spanned, Token};
 use quicksearch_core::query::pattern::RegexQuery;
-use quicksearch_core::query::split::literal_chain;
-use quicksearch_core::query::translator::{check_filter, is_filter_key, is_regex_key};
+use quicksearch_core::query::split::{filter_shape, literal_chain};
+use quicksearch_core::query::translator::{check_filter, is_regex_key};
 use quicksearch_core::query::Op;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,7 @@ type Spanned = (Token, Range<usize>);
 
 /// Classify `text` into contiguous segments tiling `0..text.len()`.
 pub fn classify(text: &str) -> Vec<Seg> {
-    let (tokens, err) = tokenize_spanned(text);
+    let (tokens, unterminated) = tokenize_spanned(text);
     let mut em = Emitter {
         text,
         cursor: 0,
@@ -58,7 +58,7 @@ pub fn classify(text: &str) -> Vec<Seg> {
     let mut regex_seen = false;
 
     while i < tokens.len() {
-        if let Some((key, op, op_end, value_idx)) = filter_shape(&tokens, i) {
+        if let Some((key, op, value_idx)) = filter_shape(&tokens, i) {
             let is_regex = is_regex_key(key);
             match tok(value_idx) {
                 // A complete recognized filter.
@@ -72,7 +72,7 @@ pub fn classify(text: &str) -> Vec<Seg> {
                         check_filter(key, op, value, value_is_word).is_ok()
                     };
                     em.emit(span(i), Class::Keyword, true, false);
-                    em.emit_all(&tokens, i + 1..=op_end, Class::Operator, true);
+                    em.emit_all(&tokens[i + 1..value_idx], Class::Operator, true);
                     let vspan = span(value_idx);
                     if !valid {
                         em.emit(vspan, Class::InvalidArg, true, true);
@@ -89,16 +89,19 @@ pub fn classify(text: &str) -> Vec<Seg> {
                 // but earn no chip until complete.
                 _ => {
                     em.emit(span(i), Class::Keyword, false, false);
-                    em.emit_all(&tokens, i + 1..=op_end, Class::Operator, false);
-                    i = op_end + 1;
+                    em.emit_all(&tokens[i + 1..value_idx], Class::Operator, false);
+                    i = value_idx;
                 }
             }
             continue;
         }
         // The engine searches a chain as one literal (stars included).
         if let Some((_, end)) = literal_chain(&tokens, i) {
-            for j in i..end {
-                em.emit_glued_value(span(j), tok(j));
+            for (token, span) in &tokens[i..end] {
+                match token {
+                    Token::Quoted(_) => em.emit_quoted(span.clone(), Class::Plain, false),
+                    _ => em.emit(span.clone(), Class::Plain, false, false),
+                }
             }
             i = end;
             continue;
@@ -114,28 +117,10 @@ pub fn classify(text: &str) -> Vec<Seg> {
     }
 
     // An unterminated quote is a quote-in-progress, not a mistake.
-    if let Some(err) = err {
-        if err.offset < text.len() && text.as_bytes()[err.offset] == b'"' {
-            em.emit(err.offset..err.offset + 1, Class::Operator, false, false);
-        }
+    if let Some(at) = unterminated {
+        em.emit(at..at + 1, Class::Operator, false, false);
     }
     em.finish(text.len())
-}
-
-/// The `Word(key) Op [Op]` shape of a recognized key at `i`, as
-/// `split_for_cascade` sees it: the key, the operator, the index of its last
-/// token, and where the value would be.
-fn filter_shape(tokens: &[Spanned], i: usize) -> Option<(&str, Op, usize, usize)> {
-    let (Token::Word(key), Some((Token::Op(op1), _))) = (&tokens[i].0, tokens.get(i + 1)) else {
-        return None;
-    };
-    if !is_filter_key(key) && !is_regex_key(key) {
-        return None;
-    }
-    Some(match tokens.get(i + 2) {
-        Some((Token::Op(op2), _)) => (key, *op2, i + 2, i + 3),
-        _ => (key, *op1, i + 1, i + 2),
-    })
 }
 
 /// Keys whose word-form values interpret `*` as live syntax.
@@ -153,105 +138,50 @@ struct Emitter<'a> {
 }
 
 impl Emitter<'_> {
-    fn gap_to(&mut self, pos: usize, chip: bool) {
-        if pos > self.cursor {
-            self.segs.push(Seg {
-                range: self.cursor..pos,
-                class: Class::Plain,
-                chip,
-            });
-            self.cursor = pos;
+    /// Nothing for an empty range.
+    fn push(&mut self, range: Range<usize>, class: Class, chip: bool) {
+        if !range.is_empty() {
+            self.cursor = range.end;
+            self.segs.push(Seg { range, class, chip });
         }
+    }
+
+    fn gap_to(&mut self, pos: usize, chip: bool) {
+        self.push(self.cursor..pos, Class::Plain, chip);
     }
 
     /// `gap_chip` tints the whitespace before the span, so a filter's
     /// interior chips as one run.
     fn emit(&mut self, range: Range<usize>, class: Class, chip: bool, gap_chip: bool) {
         self.gap_to(range.start, gap_chip);
-        if range.end > range.start {
-            self.segs.push(Seg {
-                range: range.clone(),
-                class,
-                chip,
-            });
-            self.cursor = range.end;
-        }
+        self.push(range, class, chip);
     }
 
-    /// Every token in `idx` as `class`, the gaps between them chipped alike.
-    fn emit_all(
-        &mut self,
-        tokens: &[Spanned],
-        idx: RangeInclusive<usize>,
-        class: Class,
-        chip: bool,
-    ) {
-        for (_, span) in &tokens[idx] {
+    /// Every one of `tokens` as `class`, the gaps between them chipped alike.
+    fn emit_all(&mut self, tokens: &[Spanned], class: Class, chip: bool) {
+        for (_, span) in tokens {
             self.emit(span.clone(), class, chip, chip);
         }
     }
 
     fn emit_word(&mut self, range: Range<usize>, base: Class, chip: bool, gap_chip: bool) {
         self.gap_to(range.start, gap_chip);
-        let bytes = self.text.as_bytes();
-        let mut piece_start = range.start;
-        for pos in range.clone() {
-            if bytes[pos] == b'*' {
-                if pos > piece_start {
-                    self.segs.push(Seg {
-                        range: piece_start..pos,
-                        class: base,
-                        chip,
-                    });
-                }
-                self.segs.push(Seg {
-                    range: pos..pos + 1,
-                    class: Class::Operator,
-                    chip,
-                });
-                piece_start = pos + 1;
-            }
+        for (at, _) in self.text[range.clone()].match_indices('*') {
+            let star = range.start + at;
+            self.push(self.cursor..star, base, chip);
+            self.push(star..star + 1, Class::Operator, chip);
         }
-        if range.end > piece_start {
-            self.segs.push(Seg {
-                range: piece_start..range.end,
-                class: base,
-                chip,
-            });
-        }
-        self.cursor = self.cursor.max(range.end);
+        self.push(self.cursor..range.end, base, chip);
     }
 
     /// Quotes green, content in `content`; inner `""` escapes are just
     /// content bytes, no offset math needed.
     fn emit_quoted(&mut self, range: Range<usize>, content: Class, chip: bool) {
         self.gap_to(range.start, chip);
-        self.segs.push(Seg {
-            range: range.start..range.start + 1,
-            class: Class::Operator,
-            chip,
-        });
-        if range.end - range.start > 2 {
-            self.segs.push(Seg {
-                range: range.start + 1..range.end - 1,
-                class: content,
-                chip,
-            });
-        }
-        if range.end - range.start >= 2 {
-            self.segs.push(Seg {
-                range: range.end - 1..range.end,
-                class: Class::Operator,
-                chip,
-            });
-        }
-        self.cursor = self.cursor.max(range.end);
-    }
-
-    fn emit_glued_value(&mut self, range: Range<usize>, token: Option<&Token>) {
-        match token {
-            Some(Token::Quoted(_)) => self.emit_quoted(range, Class::Plain, false),
-            _ => self.emit(range, Class::Plain, false, false),
+        self.push(range.start..range.start + 1, Class::Operator, chip);
+        self.push(range.start + 1..range.end - 1, content, chip);
+        if range.len() >= 2 {
+            self.push(range.end - 1..range.end, Class::Operator, chip);
         }
     }
 

@@ -1,13 +1,14 @@
 use super::*;
+use crate::extract::Format;
 use std::io::{Cursor, Write};
 use std::path::Path;
 
-/// The one-file form: these assert on extracted text, not on the buffer
-/// reuse a pool worker gets.
-fn extract_ole_text(path: &Path, parser: Parser) -> Result<String, Box<dyn Error>> {
-    let mut out = String::new();
-    let mut scratch = Scratch::new(&crate::config::Config::default());
-    super::extract_ole_text(File::open(path)?, parser, &mut out, &mut scratch).map(|()| out)
+fn extract(path: &Path, parser: Parser) -> Result<String, ExtractError> {
+    super::extract(
+        path,
+        parser,
+        Limits::for_config(&crate::config::Config::default()),
+    )
 }
 
 fn container(tag: &str, ext: &str, streams: &[(&str, Vec<u8>)]) -> std::path::PathBuf {
@@ -119,16 +120,13 @@ fn word_doc(pieces: &[(&str, bool)]) -> Vec<(&'static str, Vec<u8>)> {
 #[test]
 fn doc_reads_a_compressed_piece() {
     let p = container("doc-cp", "doc", &word_doc(&[("Hello from Word\r", true)]));
-    assert_eq!(
-        extract_ole_text(&p, Parser::Doc).unwrap(),
-        "Hello from Word\n"
-    );
+    assert_eq!(extract(&p, Parser::Doc).unwrap(), "Hello from Word\n");
 }
 
 #[test]
 fn doc_reads_a_wide_piece() {
     let p = container("doc-wide", "doc", &word_doc(&[("Καλημέρα\r", false)]));
-    assert_eq!(extract_ole_text(&p, Parser::Doc).unwrap(), "Καλημέρα\n");
+    assert_eq!(extract(&p, Parser::Doc).unwrap(), "Καλημέρα\n");
 }
 
 #[test]
@@ -138,10 +136,7 @@ fn doc_concatenates_pieces_in_document_order() {
         "doc",
         &word_doc(&[("First ", true), ("δεύτερο ", false), ("third\r", true)]),
     );
-    assert_eq!(
-        extract_ole_text(&p, Parser::Doc).unwrap(),
-        "First δεύτερο third\n"
-    );
+    assert_eq!(extract(&p, Parser::Doc).unwrap(), "First δεύτερο third\n");
 }
 
 /// Field instructions are markup. `HYPERLINK "http://…"` between 0x13 and
@@ -150,7 +145,7 @@ fn doc_concatenates_pieces_in_document_order() {
 fn doc_drops_field_instructions_but_keeps_results() {
     let body = "See \u{13}HYPERLINK \"http://example.com\"\u{14}the site\u{15} now\r";
     let p = container("doc-field", "doc", &word_doc(&[(body, true)]));
-    let text = extract_ole_text(&p, Parser::Doc).unwrap();
+    let text = extract(&p, Parser::Doc).unwrap();
     assert_eq!(text, "See the site now\n");
     assert!(!text.contains("HYPERLINK"), "{text}");
 }
@@ -160,7 +155,7 @@ fn doc_without_a_table_stream_is_an_error() {
     let streams = word_doc(&[("x\r", true)]);
     let doc_only = vec![streams[0].clone()];
     let p = container("doc-notable", "doc", &doc_only);
-    let err = extract_ole_text(&p, Parser::Doc).unwrap_err().to_string();
+    let err = extract(&p, Parser::Doc).unwrap_err();
     assert!(err.contains("1Table"), "{err}");
 }
 
@@ -172,13 +167,13 @@ fn doc_survives_a_piece_pointing_past_the_stream() {
     let pcd_two = table.len() - 8;
     table[pcd_two + 2..pcd_two + 6].copy_from_slice(&le32(0x3FFF_0000 | doc::FC_COMPRESSED));
     let p = container("doc-oob", "doc", &streams);
-    assert_eq!(extract_ole_text(&p, Parser::Doc).unwrap(), "Good text\n");
+    assert_eq!(extract(&p, Parser::Doc).unwrap(), "Good text\n");
 }
 
 #[test]
 fn doc_with_a_truncated_fib_is_an_error() {
     let p = container("doc-trunc", "doc", &[("WordDocument", vec![0u8; 4])]);
-    assert!(extract_ole_text(&p, Parser::Doc).is_err());
+    assert!(extract(&p, Parser::Doc).is_err());
 }
 
 /// The pieces here are plain text, so only the flag can refuse them; a real
@@ -189,7 +184,7 @@ fn doc_with_fencrypted_is_an_error() {
     let flags = doc::FLAG_WHICH_TBL_STM | doc::FLAG_ENCRYPTED;
     streams[0].1[doc::FIB_FLAGS..doc::FIB_FLAGS + 2].copy_from_slice(&le16(flags));
     let p = container("doc-encrypted", "doc", &streams);
-    let err = extract_ole_text(&p, Parser::Doc).unwrap_err().to_string();
+    let err = extract(&p, Parser::Doc).unwrap_err();
     assert!(err.contains("encrypted document"), "{err}");
 }
 
@@ -294,7 +289,7 @@ fn xls_resolves_shared_strings() {
     book.extend_from_slice(&biff(xls::REC_LABELSST, &labelsst(1)));
 
     let p = container("xls-sst", "xls", &[("Workbook", book)]);
-    let text = extract_ole_text(&p, Parser::Xls).unwrap();
+    let text = extract(&p, Parser::Xls).unwrap();
     assert!(text.contains("Revenue"), "{text}");
     assert!(text.contains("Ω omega"), "{text}");
 }
@@ -315,12 +310,12 @@ fn xls_reads_a_string_split_across_a_continue_record() {
     book.extend_from_slice(&biff(xls::REC_LABELSST, &labelsst(0)));
 
     let p = container("xls-cont", "xls", &[("Workbook", book)]);
-    let text = extract_ole_text(&p, Parser::Xls).unwrap();
+    let text = extract(&p, Parser::Xls).unwrap();
     assert!(text.contains("ABCDEFGHIJ"), "{text}");
 }
 
 #[test]
-fn xls_honours_a_width_change_at_a_continue_boundary() {
+fn xls_honors_a_width_change_at_a_continue_boundary() {
     let sst = sst(&[[&le16(6)[..], &[0x00], b"abc"].concat()]);
 
     let mut cont = vec![0x01u8]; // wide from here on
@@ -333,7 +328,7 @@ fn xls_honours_a_width_change_at_a_continue_boundary() {
     book.extend_from_slice(&biff(xls::REC_LABELSST, &labelsst(0)));
 
     let p = container("xls-width", "xls", &[("Workbook", book)]);
-    let text = extract_ole_text(&p, Parser::Xls).unwrap();
+    let text = extract(&p, Parser::Xls).unwrap();
     assert!(text.contains("abcΔΕΖ"), "{text}");
 }
 
@@ -347,7 +342,7 @@ fn xls_indexes_numbers_as_typed() {
 
     let book = biff(xls::REC_NUMBER, &number);
     let p = container("xls-num", "xls", &[("Workbook", book)]);
-    let text = extract_ole_text(&p, Parser::Xls).unwrap();
+    let text = extract(&p, Parser::Xls).unwrap();
     assert!(text.contains("2024"), "{text}");
     assert!(
         !text.contains("2024.0"),
@@ -363,7 +358,7 @@ fn xls_drops_an_out_of_range_shared_string_index() {
     book.extend_from_slice(&biff(xls::REC_LABELSST, &labelsst(9999)));
 
     let p = container("xls-oob", "xls", &[("Workbook", book)]);
-    assert_eq!(extract_ole_text(&p, Parser::Xls).unwrap().trim(), "only");
+    assert_eq!(extract(&p, Parser::Xls).unwrap().trim(), "only");
 }
 
 #[test]
@@ -375,7 +370,7 @@ fn xls_ignores_a_lying_shared_string_count() {
     book.extend_from_slice(&biff(xls::REC_LABELSST, &labelsst(0)));
 
     let p = container("xls-liar", "xls", &[("Workbook", book)]);
-    assert_eq!(extract_ole_text(&p, Parser::Xls).unwrap().trim(), "real");
+    assert_eq!(extract(&p, Parser::Xls).unwrap().trim(), "real");
 }
 
 #[test]
@@ -386,18 +381,18 @@ fn xls_record_running_past_the_stream_is_not_fatal() {
     book.extend_from_slice(&le16(5000));
     book.extend_from_slice(b"short");
     let p = container("xls-past", "xls", &[("Workbook", book)]);
-    assert!(extract_ole_text(&p, Parser::Xls).is_err());
+    assert!(extract(&p, Parser::Xls).is_err());
 }
 
 #[test]
 fn xls_without_a_workbook_stream_is_an_error() {
     let p = container("xls-none", "xls", &[("Unrelated", vec![1, 2, 3])]);
-    assert!(extract_ole_text(&p, Parser::Xls).is_err());
+    assert!(extract(&p, Parser::Xls).is_err());
 }
 
-/// Each read used to rescan the table's records from the first, so every
-/// empty `CONTINUE` ahead of a string was paid for again by each read after
-/// it: quadratic, and hours for a few million records.
+/// A read must not rescan the table's records from the first: each string
+/// would pay again for every empty `CONTINUE` ahead of it, quadratic, and
+/// hours for a few million records.
 #[test]
 fn xls_sst_with_many_empty_continue_records_is_linear() {
     let text = crate::extract::on_worker(|| {
@@ -498,7 +493,7 @@ fn xls_with_filepass_is_an_error() {
     book.extend_from_slice(&biff(xls::REC_FILEPASS, &[&le16(1)[..], &[0; 52]].concat()));
     book.extend_from_slice(&biff(xls::REC_NUMBER, &number));
     let p = container("xls-filepass", "xls", &[("Workbook", book)]);
-    let err = extract_ole_text(&p, Parser::Xls).unwrap_err().to_string();
+    let err = extract(&p, Parser::Xls).unwrap_err();
     assert!(err.contains("encrypted workbook"), "{err}");
 }
 
@@ -514,10 +509,7 @@ fn biff5_label_is_read() {
     lying[6..8].copy_from_slice(&le16(500));
     book.extend_from_slice(&biff(xls::REC_LABEL, &lying));
     let p = container("xls-biff5", "xls", &[("Book", book)]);
-    assert_eq!(
-        extract_ole_text(&p, Parser::Xls).unwrap(),
-        "abc café trunc \n"
-    );
+    assert_eq!(extract(&p, Parser::Xls).unwrap(), "abc café trunc \n");
 }
 
 #[test]
@@ -528,7 +520,7 @@ fn biff5_rstring_is_read() {
     let mut book = biff(xls::REC_BOF, &bof(xls::BIFF5));
     book.extend_from_slice(&biff(xls::REC_RSTRING, &rstring));
     let p = container("xls-biff5-rstring", "xls", &[("Book", book)]);
-    assert_eq!(extract_ole_text(&p, Parser::Xls).unwrap(), "rich five \n");
+    assert_eq!(extract(&p, Parser::Xls).unwrap(), "rich five \n");
 }
 
 /// Excel and LibreOffice store a row's adjacent numbers as one `MULRK`.
@@ -577,19 +569,18 @@ fn ppt_reads_both_atom_widths() {
     doc.extend_from_slice(&ppt_record(0x0000, ppt::TEXT_CHARS_ATOM, &wide));
 
     let p = container("ppt-atoms", "ppt", &[("PowerPoint Document", doc)]);
-    let text = extract_ole_text(&p, Parser::Ppt).unwrap();
+    let text = extract(&p, Parser::Ppt).unwrap();
     assert!(text.contains("Slide title"), "{text}");
     assert!(text.contains("Ωmega body"), "{text}");
 }
 
-/// The text of `path` through the registry, under the MIME sniffed from its
-/// name and bytes, as a real index reads it; and the parser that MIME names.
-fn extract_as_indexed(path: &Path) -> (Option<Parser>, String) {
+/// The text of `path` under the MIME sniffed from its name and bytes, as a
+/// real index reads it; and the format that MIME names.
+fn extract_as_indexed(path: &Path) -> (Option<Format>, String) {
     let head = std::fs::read(path).unwrap();
     let mime = crate::mime::guess_mime_from_head(path, &head).expect("sniffed as something");
-    let parser = crate::extract::office::parser_for(&mime.to_ascii_lowercase());
-    let text = crate::extract::Registry::default_set()
-        .extract_to_string(path, mime, &crate::config::Config::default())
+    let format = crate::extract::format_of(mime);
+    let text = crate::extract::extract_to_string(path, mime, &crate::config::Config::default())
         .unwrap_or_else(|e| panic!("{} failed: {e}", path.display()))
         .unwrap_or_else(|| {
             panic!(
@@ -597,7 +588,7 @@ fn extract_as_indexed(path: &Path) -> (Option<Parser>, String) {
                 path.display()
             )
         });
-    (parser, text)
+    (format, text)
 }
 
 /// Every name the sniff gives a legacy format's document, template,
@@ -634,7 +625,11 @@ fn legacy_alias_names_reach_the_same_parser() {
         for ext in *names {
             let p = container(&format!("ole-alias-{ext}"), ext, streams);
             let (reached, text) = extract_as_indexed(&p);
-            assert_eq!(reached, Some(*parser), ".{ext} reached the wrong parser");
+            assert_eq!(
+                reached,
+                Some(Format::Ole(*parser)),
+                ".{ext} reached the wrong parser"
+            );
             assert!(text.contains(expected), ".{ext} gave {text:?}");
         }
     }
@@ -648,8 +643,8 @@ fn an_xla_named_workbook_reaches_the_xls_parser() {
     let mut book = biff(xls::REC_SST, &sst(&[sst_string("Add-in macros", false)]));
     book.extend_from_slice(&biff(xls::REC_LABELSST, &labelsst(0)));
     let p = container("ole-xla", "xla", &[("Workbook", book)]);
-    let (parser, text) = extract_as_indexed(&p);
-    assert_eq!(parser, Some(Parser::Xls));
+    let (format, text) = extract_as_indexed(&p);
+    assert_eq!(format, Some(Format::Ole(Parser::Xls)));
     assert_eq!(text.trim(), "Add-in macros");
 }
 
@@ -661,9 +656,7 @@ fn ppt_descends_into_containers() {
     let outer = ppt_record(0x000F, 0x03E8, &inner);
 
     let p = container("ppt-nest", "ppt", &[("PowerPoint Document", outer)]);
-    assert!(extract_ole_text(&p, Parser::Ppt)
-        .unwrap()
-        .contains("Nested deep"));
+    assert!(extract(&p, Parser::Ppt).unwrap().contains("Nested deep"));
 }
 
 #[test]
@@ -674,7 +667,7 @@ fn ppt_bounds_container_recursion() {
         rec = ppt_record(0x000F, 0x0FF0, &rec);
     }
     let p = container("ppt-deep", "ppt", &[("PowerPoint Document", rec)]);
-    assert!(extract_ole_text(&p, Parser::Ppt).is_err());
+    assert!(extract(&p, Parser::Ppt).is_err());
 }
 
 #[test]
@@ -685,13 +678,13 @@ fn ppt_record_running_past_the_stream_is_not_fatal() {
     doc.extend_from_slice(&le32(u32::MAX));
     doc.extend_from_slice(b"short");
     let p = container("ppt-past", "ppt", &[("PowerPoint Document", doc)]);
-    assert!(extract_ole_text(&p, Parser::Ppt).is_err());
+    assert!(extract(&p, Parser::Ppt).is_err());
 }
 
 #[test]
 fn ppt_without_its_stream_is_an_error() {
     let p = container("ppt-none", "ppt", &[("Pictures", vec![0; 4])]);
-    assert!(extract_ole_text(&p, Parser::Ppt).is_err());
+    assert!(extract(&p, Parser::Ppt).is_err());
 }
 
 #[test]
@@ -714,7 +707,7 @@ fn a_non_compound_file_is_an_error() {
     let dir = crate::testutil::scratch_dir("ole-notcfb");
     let p = dir.join("doc.doc");
     crate::testutil::touch(&p, b"this is not an OLE2 compound file at all");
-    let err = extract_ole_text(&p, Parser::Doc).unwrap_err().to_string();
+    let err = extract(&p, Parser::Doc).unwrap_err();
     assert!(err.contains("compound file"), "{err}");
 }
 
@@ -723,7 +716,7 @@ fn an_empty_file_is_an_error() {
     let dir = crate::testutil::scratch_dir("ole-empty");
     let p = dir.join("doc.xls");
     crate::testutil::touch(&p, b"");
-    assert!(extract_ole_text(&p, Parser::Xls).is_err());
+    assert!(extract(&p, Parser::Xls).is_err());
 }
 
 // -- decode budgets ---------------------------------------------------

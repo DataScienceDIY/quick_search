@@ -2,7 +2,7 @@
 //! `2>&1 | head -n1` once `head` has its line: a note that cannot be written
 //! is lost, never a panic that turns a finished search into exit 101.
 
-use std::process::{Command, Stdio};
+mod common;
 
 use quicksearch_core::testutil::{seed_index, Scratch, SeedSpec, NEEDLE};
 
@@ -22,21 +22,11 @@ fn a_closed_stderr_loses_the_truncation_note_not_the_exit_code() {
             ..SeedSpec::default()
         },
     );
-    // The per-user config the CLI finds, on either platform.
-    let config_home = dir.join("config");
-    std::fs::create_dir_all(config_home.join("quicksearch")).unwrap();
-    std::fs::write(
-        config_home.join("quicksearch").join("config.toml"),
-        format!("[paths]\ndatabase_path = '{}'\n", db.display()),
-    )
-    .unwrap();
+    let config_home = common::config_for(&dir, &db);
 
     let search = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_quicksearch-cli"));
-        cmd.args(["--limit", "1", NEEDLE])
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env("APPDATA", &config_home)
-            .stdin(Stdio::null());
+        let mut cmd = common::cli(&config_home);
+        cmd.args(["--limit", "1", NEEDLE]);
         cmd
     };
 

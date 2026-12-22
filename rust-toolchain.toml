@@ -1,5 +1,5 @@
 # Pinning the toolchain keeps CI from silently tracking whatever `stable` became
-# overnight, and rustup honours this file automatically, so build.sh, build.bat
+# overnight, and rustup honors this file automatically, so build.sh, build.bat
 # and a plain `cargo build` all pick it up with no extra arguments.
 #
 # The floor is 1.91, for `str::floor_char_boundary` (`is_multiple_of` alone

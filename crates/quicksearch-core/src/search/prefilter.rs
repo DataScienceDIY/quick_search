@@ -1,5 +1,5 @@
 //! Turning "something that must be present" into a SQL narrowing for the
-//! fuzzy and `regex:` passes, which would otherwise scan the whole index.
+//! cascade's passes, which would otherwise read the whole index.
 //!
 //! # The one rule
 //!
@@ -27,8 +27,8 @@ use crate::query::translator::{escape_like, quote_phrase};
 /// Characters in the smallest unit the FTS5 trigram index can be queried for.
 ///
 /// A shorter phrase matches no token at all, so a prefilter built from one
-/// would return the empty set rather than a superset. Bounds
-/// [`Required::fts_expr`] only; `LIKE` has no such floor.
+/// would return the empty set rather than a superset. `LIKE` has no such
+/// floor, but the cascade ranks by path from here up only.
 pub const TRIGRAM_FLOOR: usize = 3;
 
 /// Most literals worth OR-ing together; past this the filter stops being
@@ -78,9 +78,9 @@ pub fn fts_literal(literal: &str, positions: bool) -> Option<String> {
 /// admits nearly every name: about the cost of an unnarrowed scan such as
 /// `regex:\d+`.
 ///
-/// One fold lookup per character. Measured (`benches/search_alloc.rs`,
-/// `regex, literal`, 50k rows): 300 → 307 allocations per search, time
-/// unchanged (2.5–2.8 ms before, 2.5–2.6 after).
+/// One fold lookup per character: 7 more allocations per search, of about
+/// 300, and no measurable time (`benches/search_alloc.rs`, `regex, literal`,
+/// 50k rows).
 pub fn like_text(literal: &str, unicode_case: bool) -> String {
     let escaped = escape_like(literal);
     if !unicode_case {
@@ -102,6 +102,19 @@ fn folds_past_ascii(c: char) -> bool {
     let alone = matches!(class.ranges(), [r] if r.start() == r.end());
     !alone && !class.is_ascii()
 }
+
+/// The value a `LIKE` matches wherever `text`, a pattern already, occurs.
+/// SQLite fails a statement on a pattern over 50,000 bytes, so such a term, a
+/// pasted text, matches every row and is left to the pass's matcher.
+pub fn like_containing(text: &str) -> Value {
+    const MAX_LIKE: usize = 50_000; // SQLITE_MAX_LIKE_PATTERN_LENGTH
+    let text = if text.len() > MAX_LIKE - 2 { "" } else { text };
+    Value::Text(format!("%{}%", text))
+}
+
+/// `LIKE` on a row's path, on the joined text so that an occurrence spanning
+/// `parent` and `name` is seen.
+pub const PATH_LIKE: &str = "(f.parent || f.name) LIKE ? ESCAPE '\\'";
 
 /// Literals of which at least one occurs in anything the query can match.
 #[derive(Debug, Clone)]
@@ -143,33 +156,19 @@ impl Required {
         Some(format!("({})", each.join(" OR ")))
     }
 
-    /// A predicate over the `files` columns, plus the values it binds:
-    /// `(f.name LIKE ? OR f.parent LIKE ? OR …)`, each literal spelled by
-    /// [`like_text`]. Set `unicode_case` when the pass's matcher folds Unicode
-    /// case (`*` patterns, `regex:`); a matcher folding ASCII only (literal
-    /// terms, bitap) needs none, since `LIKE` folds ASCII itself.
-    ///
-    /// `None` when any literal contains a path separator: a path is
-    /// `parent || name`, and an occurrence spanning the join would be
-    /// invisible to both per-column `LIKE`s and take its row with it. A
-    /// separator-free literal cannot span the join, because `parent`'s last
-    /// byte is always a separator ([`crate::file_handling::dir_to_db_parent`]);
-    /// separators are uncased, so neither can any case variant of it. The set
-    /// is an OR, so one untestable literal disqualifies the whole predicate.
-    /// No trigram floor here: `LIKE '%ab%'` is a fine filter.
-    pub fn like_predicate(&self, unicode_case: bool) -> Option<(String, Vec<Value>)> {
-        if self.0.iter().any(|l| l.contains(std::path::MAIN_SEPARATOR)) {
-            return None;
-        }
-        let mut clauses = Vec::with_capacity(self.0.len());
-        let mut params = Vec::with_capacity(self.0.len() * 2);
-        for literal in &self.0 {
-            clauses.push("f.name LIKE ? ESCAPE '\\' OR f.parent LIKE ? ESCAPE '\\'");
-            let pattern = format!("%{}%", like_text(literal, unicode_case));
-            params.push(Value::Text(pattern.clone()));
-            params.push(Value::Text(pattern));
-        }
-        Some((format!("({})", clauses.join(" OR ")), params))
+    /// A predicate over a file's path, plus the values it binds:
+    /// `(path LIKE ? OR …)`, each literal spelled by [`like_text`]. A name is
+    /// the end of its path, so this holds for a match in either. Set
+    /// `unicode_case` when the pass's matcher folds Unicode case (`regex:`);
+    /// a matcher folding ASCII only (bitap) needs none, since `LIKE` folds
+    /// ASCII itself. No trigram floor here: `LIKE '%ab%'` is a fine filter.
+    pub fn like_predicate(&self, unicode_case: bool) -> (String, Vec<Value>) {
+        let clauses = vec![PATH_LIKE; self.0.len()].join(" OR ");
+        let contains = |l: &String| like_containing(&like_text(l, unicode_case));
+        (
+            format!("({})", clauses),
+            self.0.iter().map(contains).collect(),
+        )
     }
 }
 
@@ -241,31 +240,10 @@ mod tests {
     }
 
     #[test]
-    fn a_literal_with_a_separator_disqualifies_the_like_predicate() {
-        let sep = std::path::MAIN_SEPARATOR;
-        for unicode_case in [false, true] {
-            assert!(req(&["abc"])
-                .unwrap()
-                .like_predicate(unicode_case)
-                .is_some());
-            assert!(
-                req(&["abc", &format!("d{sep}e")])
-                    .unwrap()
-                    .like_predicate(unicode_case)
-                    .is_none(),
-                "one untestable literal disqualifies the whole OR"
-            );
-        }
-    }
-
-    #[test]
     fn like_metacharacters_in_a_literal_stay_literal() {
         for unicode_case in [false, true] {
-            let (sql, params) = req(&["100%_x"])
-                .unwrap()
-                .like_predicate(unicode_case)
-                .unwrap();
-            assert_eq!(params.len(), 2, "one literal, bound to both columns");
+            let (sql, params) = req(&["100%_x"]).unwrap().like_predicate(unicode_case);
+            assert_eq!(params.len(), 1);
             assert!(sql.contains("ESCAPE '\\'"));
             assert!(
                 matches!(&params[0], Value::Text(t) if t == "%100\\%\\_x%"),
@@ -276,11 +254,10 @@ mod tests {
     }
 
     #[test]
-    fn several_literals_become_one_or_over_both_columns() {
-        let (sql, params) = req(&["abc", "def"]).unwrap().like_predicate(false).unwrap();
-        assert_eq!(params.len(), 4);
-        assert_eq!(sql.matches("f.name LIKE").count(), 2);
-        assert_eq!(sql.matches("f.parent LIKE").count(), 2);
+    fn several_literals_become_one_or_over_the_path() {
+        let (sql, params) = req(&["abc", "def"]).unwrap().like_predicate(false);
+        assert_eq!(params.len(), 2);
+        assert_eq!(sql, format!("({PATH_LIKE} OR {PATH_LIKE})"));
     }
 
     #[test]
@@ -328,13 +305,13 @@ mod tests {
     #[test]
     fn the_like_predicate_spells_literals_for_its_matcher() {
         let required = req(&["café"]).unwrap();
-        let (_, folded) = required.like_predicate(true).unwrap();
+        let (_, folded) = required.like_predicate(true);
         assert!(
             matches!(&folded[0], Value::Text(t) if t == "%caf_%"),
             "{:?}",
             folded[0]
         );
-        let (_, plain) = required.like_predicate(false).unwrap();
+        let (_, plain) = required.like_predicate(false);
         assert!(
             matches!(&plain[0], Value::Text(t) if t == "%café%"),
             "{:?}",

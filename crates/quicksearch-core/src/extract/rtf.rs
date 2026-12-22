@@ -1,20 +1,17 @@
-//! RTF text extraction: a first-party, single-pass scan of the bytes. It
-//! registers before the plaintext extractor, which claims every `text/*` and
-//! would index `text/rtf` raw.
+//! RTF text extraction: a first-party, single-pass scan of the bytes.
 //!
-//! Framing: the document is the group opened by the first `{`, which `\rtf`
-//! must follow. Anything before it (a BOM, junk) and after its closing `}`
-//! (a NUL, Ctrl-Z, stray braces) is ignored, and a truncated file keeps the
-//! text read up to the cut. Besides a missing `\rtf`, the one parse error is
-//! nesting deeper than `MAX_DEPTH` groups.
+//! The document is the group opened by the first `{`, which `\rtf` must
+//! follow. Anything before it (a BOM, junk) and after its closing `}` (a NUL,
+//! Ctrl-Z, stray braces) is ignored, and a truncated file keeps the text read
+//! up to the cut. Besides a missing `\rtf`, the one parse error is nesting
+//! deeper than `MAX_DEPTH` groups.
 //!
-//! Text is what the body's groups hold, plus the separators and punctuation
-//! control words stand for (`\par`, `\tab`, `\cell`, `\rquote`, ...).
-//! Destinations that are not document text are skipped whole: `\colortbl`,
-//! `\stylesheet`, `\info`, `\pict`, `\fldinst` (a field keeps its `\fldrslt`),
-//! `\pntext`, `\listtext`, `\revtbl`, `\NeXTGraphic` and every `\*` group.
-//! `\fonttbl` is read for its codepages and emits nothing. `\binN` data is
-//! skipped in any group.
+//! Text is what the body's groups hold, plus the characters some control
+//! words stand for (`\par`, `\tab`, `\rquote`). Destinations that are not
+//! document text (`Reader::apply` lists them) and every `\*` group are skipped
+//! whole; of a field, the instruction goes and the result, `\fldrslt`, stays.
+//! `\fonttbl` is read for its codepages alone, and `\binN` data is skipped in
+//! any group.
 //!
 //! Non-ASCII arrives three ways. `\uN` is a UTF-16 unit, followed by `\ucN`
 //! fallback units that are skipped. `\'hh` and literal bytes are codepage
@@ -34,7 +31,7 @@ use std::path::Path;
 
 use encoding_rs::Encoding;
 
-use super::{ExtractError, Extractor, Scratch};
+use super::{ExtractError, Scratch};
 
 /// Deepest group nesting a document may open; one more is an error. Real
 /// documents stay in the tens.
@@ -80,7 +77,7 @@ struct Reader<'a> {
     src: &'a [u8],
     pos: usize,
     path: &'a Path,
-    out: &'a mut String,
+    out: String,
     /// Stop once `out` and `pending` together reach this.
     limit: usize,
     /// Codepage bytes not yet decoded.
@@ -104,9 +101,9 @@ struct Reader<'a> {
     high: Option<u16>,
 }
 
-/// Append the text of the RTF document in `src` to `out`, stopping once it
-/// reaches `limit` bytes.
-fn parse(src: &[u8], path: &Path, limit: usize, out: &mut String) -> Result<(), ExtractError> {
+/// The text of the RTF document in `src`, stopping once it reaches `limit`
+/// bytes. `path` only names the file in failures.
+pub(super) fn parse(src: &[u8], path: &Path, limit: usize) -> Result<String, ExtractError> {
     let not_rtf = || format!("rtf parse {}: no {{\\rtf header", path.display());
     let start = src.iter().position(|&b| b == b'{').ok_or_else(not_rtf)?;
     let body = src[start + 1..].trim_ascii_start();
@@ -117,7 +114,7 @@ fn parse(src: &[u8], path: &Path, limit: usize, out: &mut String) -> Result<(), 
         src,
         pos: src.len() - body.len(),
         path,
-        out,
+        out: String::new(),
         limit,
         pending: Vec::new(),
         cur: ROOT,
@@ -134,7 +131,7 @@ fn parse(src: &[u8], path: &Path, limit: usize, out: &mut String) -> Result<(), 
 }
 
 impl Reader<'_> {
-    fn run(&mut self) -> Result<(), ExtractError> {
+    fn run(mut self) -> Result<String, ExtractError> {
         while self.pos < self.src.len() && self.out.len() + self.pending.len() < self.limit {
             match self.src[self.pos] {
                 b'{' => {
@@ -154,7 +151,7 @@ impl Reader<'_> {
                     self.flush();
                     match self.outer.pop() {
                         Some(group) => self.cur = group,
-                        None => return Ok(()),
+                        None => return Ok(self.out),
                     }
                 }
                 b'\\' => self.control(),
@@ -163,7 +160,7 @@ impl Reader<'_> {
             }
         }
         self.flush();
-        Ok(())
+        Ok(self.out)
     }
 
     /// Spend one `\ucN` fallback unit, if any are owed.
@@ -462,8 +459,6 @@ fn charset(n: i32) -> Option<&'static Encoding> {
     })
 }
 
-pub struct RtfExtractor;
-
 /// Read `path` into `buf`, the worker's, reused file after file. A file over
 /// `read` bytes is refused at open ([`super::open_for_extract`]); the
 /// `take(read)` stops one that grew since, or whose `fstat` says zero.
@@ -476,35 +471,10 @@ fn read_capped(path: &Path, read: usize, buf: &mut Vec<u8>) -> Result<(), Extrac
     Ok(())
 }
 
-impl Extractor for RtfExtractor {
-    fn supports(&self, mime: &str) -> bool {
-        mime == "application/rtf" || mime == "text/rtf"
-    }
-
-    fn extract(
-        &self,
-        path: &Path,
-        _mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-    ) -> Result<(), ExtractError> {
-        let limits = scratch.limits();
-        let bytes = scratch.bytes_mut();
-        read_capped(path, limits.read, bytes)?;
-        parse(bytes, path, limits.text, out)
-    }
-
-    /// RTF has no trailer and needs no seeking; a complete head parses like
-    /// disk. There is no text limit here: a head is at most `hash_length`
-    /// (1 MiB), its text at most three times that, and the caller truncates.
-    fn extract_from_head(
-        &self,
-        path: &Path,
-        head: &[u8],
-        out: &mut String,
-    ) -> Option<Result<(), ExtractError>> {
-        Some(parse(head, path, usize::MAX, out))
-    }
+pub(super) fn extract(path: &Path, scratch: &mut Scratch) -> Result<String, ExtractError> {
+    let limits = scratch.limits;
+    read_capped(path, limits.read, &mut scratch.bytes)?;
+    parse(&scratch.bytes, path, limits.text)
 }
 
 #[cfg(test)]

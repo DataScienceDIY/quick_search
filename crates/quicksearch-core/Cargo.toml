@@ -11,14 +11,6 @@ description = "Indexing, storage and search engine behind QuickSearch."
 name = "quicksearch_core"
 path = "src/lib.rs"
 
-# Off by default and never enabled by a shipped build. `probe` turns on the
-# indexing run's structure census (`indexing::pipeline`), which attributes
-# peak memory to a *structure*; `smaps` can only attribute it to a mapping,
-# and every one of these lives in the same anonymous heap. Built for the
-# `memprobe` example, which reads the census off stderr.
-[features]
-probe = []
-
 # Several dependencies below are named directly despite already being in the
 # lockfile transitively ("transitive already"): they compile nothing new.
 [dependencies]
@@ -28,8 +20,16 @@ probe = []
 # no runtime library dependencies. With no `PRAGMA key` applied, SQLCipher
 # behaves identically to stock SQLite, so unencrypted indexes are unaffected.
 # `hooks` (no new dependency) is for the search worker's progress handler,
-# `search::arm_cancel`.
-rusqlite = { version = "0.39", features = ["bundled-sqlcipher-vendored-openssl", "hooks"] }
+# `search::arm_cancel`, and `pointer` (none either) for `db::trigram`, which
+# FTS5 hands its API to through a bound pointer.
+# Measured and rejected: SQLite built without the bundled
+# `SQLITE_ENABLE_MEMORY_MANAGEMENT`, whose page cache then needs no global
+# mutex. Neither searches nor a first index gained.
+rusqlite = { version = "0.39", features = [
+    "bundled-sqlcipher-vendored-openssl",
+    "hooks",
+    "pointer",
+] }
 # The allocator every shipped binary, bench and timing probe installs; see
 # `platform::Allocator` for why.
 #
@@ -97,8 +97,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # `setpriority`, for dropping indexing threads to background priority (per
 # thread on Linux, which schedules per task); `setrlimit` and `prctl` for the
-# extraction child; `statvfs`, `flock` and signal dispositions. Transitive
-# already (rusqlite, getrandom).
+# extraction child; `statvfs` and signal dispositions. Transitive already
+# (rusqlite, getrandom).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -149,8 +149,7 @@ rust_xlsxwriter = { version = "0.98", default-features = false }
 # makes it independent of `pdf-extract`.
 pdf-writer = "0.15"
 # audio tags: `id3` writes the ID3v2 frames `lofty` reads back, `metaflac`
-# the Vorbis comment block. The FLAC stream is a committed fixture — `lofty`
-# derives stream properties from a real CRC-checked frame; see
+# the Vorbis comment block. The FLAC stream is a committed fixture; see
 # `tests/corpus/audio.rs`.
 id3 = "1"
 metaflac = "0.2"
@@ -167,8 +166,8 @@ name = "hashprobe"
 path = "examples/hashprobe.rs"
 test = true
 
-# `harness = false` on both: divan supplies its own `main` via `divan::main()`,
-# so libtest must not also link one in.
+# `harness = false` throughout: the first two take their `main` from divan and
+# the rest write their own, so libtest must not also link one in.
 [[bench]]
 name = "search"
 harness = false
@@ -179,8 +178,6 @@ harness = false
 
 # Plain-main measurement probes, env-gated (QSB_SEARCH_PERF / QSB_SEARCH_ALLOC
 # / QSB_INDEX_ALLOC) so a bare `cargo bench` doesn't pay their seed cost.
-# Schema v3's FTS shape beat the earlier one on every axis measured; that
-# comparison is settled and has no bench.
 [[bench]]
 name = "search_perf"
 harness = false
@@ -198,15 +195,7 @@ harness = false
 # QSB_PGSZ: the speed half of the page-geometry question that
 # `tests/encrypted_size.rs` gates the size half of. Sweeps database page size
 # against FTS5's record size over corpora up to 1M files, so it is opt-in like
-# the two above — and wants TMPDIR pointed at real storage, not tmpfs.
+# the three above, and wants TMPDIR pointed at real storage, not tmpfs.
 [[bench]]
 name = "page_geometry"
-harness = false
-
-# QSB_HMAC: prices SQLCipher's per-page authenticator (off / SHA-256 / SHA-512)
-# against a plain index, and is what `db::schema::HMAC_MODE` is set from. Same
-# corpora and same seed cost as page_geometry, so it is opt-in for the same
-# reason.
-[[bench]]
-name = "cipher_hmac"
 harness = false

@@ -24,11 +24,11 @@
 //! [`HeadGroup`]s, not for display: [`split_by_tail`] reads their tails and
 //! returns the [`DuplicateGroup`]s a caller shows.
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{self, AtomicBool};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -77,24 +77,10 @@ impl DuplicateGroup {
 /// A ranked group, ordered so that greater is better: more reclaimable bytes
 /// first, and the lower rowid on a tie so repeated scans of an unchanged index
 /// list the same groups in the same order.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Ranked {
     redundant: i64,
-    rowid: i64,
-}
-
-impl Ord for Ranked {
-    fn cmp(&self, other: &Ranked) -> Ordering {
-        self.redundant
-            .cmp(&other.redundant)
-            .then_with(|| other.rowid.cmp(&self.rowid))
-    }
-}
-
-impl PartialOrd for Ranked {
-    fn partial_cmp(&self, other: &Ranked) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+    rowid: Reverse<i64>,
 }
 
 /// The `limit` head-hash groups with the most reclaimable bytes, largest
@@ -150,9 +136,7 @@ fn rank_candidates(
     let mut stmt = conn
         .prepare("SELECT size FROM files WHERE id = ?1")
         .map_err(|e| e.to_string())?;
-    // Peeking at the worst kept group bounds this to `limit` entries however
-    // many duplicate groups the index holds.
-    let mut best: BinaryHeap<std::cmp::Reverse<Ranked>> = BinaryHeap::new();
+    let mut ranked = Vec::new();
     for &(rowid, count) in candidates {
         let size: Option<i64> = stmt
             .query_row(params![rowid], |r| r.get(0))
@@ -165,25 +149,14 @@ fn rank_candidates(
         };
         // Saturating, not wrapping: a corrupt row must mis-rank one group, not
         // panic the scan in a debug build.
-        let ranked = Ranked {
+        ranked.push(Ranked {
             redundant: size.saturating_mul(count - 1),
-            rowid,
-        };
-        if best.len() < limit as usize {
-            best.push(std::cmp::Reverse(ranked));
-        } else if let Some(std::cmp::Reverse(worst)) = best.peek() {
-            if ranked > *worst {
-                best.pop();
-                best.push(std::cmp::Reverse(ranked));
-            }
-        }
+            rowid: Reverse(rowid),
+        });
     }
-    // Ascending in `Reverse<Ranked>` is descending in `Ranked`: best first.
-    Ok(best
-        .into_sorted_vec()
-        .into_iter()
-        .map(|std::cmp::Reverse(r)| r)
-        .collect())
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    ranked.truncate(limit as usize);
+    Ok(ranked)
 }
 
 /// Turn the winners into full groups: the hash they were ranked by, then their
@@ -201,7 +174,7 @@ fn hydrate(conn: &Connection, winners: Vec<Ranked>) -> Result<Vec<HeadGroup>, St
     let mut groups = Vec::with_capacity(winners.len());
     for winner in winners {
         let hash: Option<Vec<u8>> = hash_stmt
-            .query_row(params![winner.rowid], |r| r.get(0))
+            .query_row(params![winner.rowid.0], |r| r.get(0))
             .optional()
             .map_err(|e| e.to_string())?;
         // The row went away since it was ranked; the group goes with it.
@@ -236,43 +209,32 @@ fn hydrate(conn: &Connection, winners: Vec<Ranked>) -> Result<Vec<HeadGroup>, St
 /// as [`find_duplicate_groups`] ranks. Meant for the groups a caller is about
 /// to show: it reads a file per member.
 ///
-/// # Why tails, and why here
-///
 /// Indexing hashes each file's size and head
-/// ([`crate::file_handling::get_file_hash`]), bytes the walk reads anyway to
-/// tell the file's type, so identity costs no extra read. Same-size files
-/// that start alike then group as copies: build outputs, disk images,
-/// documents from one template. On 86k real files that misreports 3.44% of
-/// them at the default 8 KiB, and checking their last 8 KiB as well brings
-/// it to 0.10%, both against a 32 KiB head (`examples/hashprobe.rs`). The
-/// project once hashed tails during indexing and dropped it for speed: a
-/// seek and a read more on every file indexed. Here the read is paid only
-/// for the groups on screen, where precision matters.
+/// ([`crate::file_handling::get_file_hash`]), so same-size files that start
+/// alike group as copies: build outputs, disk images, documents from one
+/// template. On 86k real files that misreports 3.44% of them at the default
+/// 8 KiB, and checking their last 8 KiB as well brings it to 0.10%
+/// (`examples/hashprobe.rs`). The read is paid here, for the groups on screen,
+/// rather than by every file indexed.
 ///
-/// # Rules
-///
-/// - A member no larger than `tail_len` was hashed whole, and is not read:
-///   it holds nothing past its head, so its tail digest is of nothing, and
-///   such members group by head alone.
+/// - A member no larger than `tail_len` was hashed whole and is not read; such
+///   members group by head alone.
 /// - Any other is read from `max(tail_len, size - tail_len)` to its end, so
 ///   the tail never overlaps the head. `tail_len` is meant to be the
 ///   `hash_length` the index was built with; another value reads more or
 ///   checks less, and splits nothing that is identical.
-/// - A member whose tail goes unchecked is dropped: one whose size is no
-///   longer the one indexed (its head hash describes a file that has since
-///   changed), one that cannot be opened or read (gone, unreadable, swapped
-///   for a FIFO, or a path `never_open` names), and, once `cancel` is
-///   raised, every member not yet read. Nothing comes back on its head's
-///   word alone: a copy that cannot be checked goes unlisted.
-/// - The rest are grouped by tail digest, the head hash being shared, and a
-///   group left with fewer than two members is dropped.
+/// - A member whose tail goes unchecked is dropped, so nothing is listed on
+///   its head's word alone: one whose size is no longer the one indexed, one
+///   that cannot be opened or read (or that `never_open` names), and, once
+///   `cancel` is raised, every member not yet read.
+/// - The rest are grouped by tail digest, and a group left with fewer than two
+///   members is dropped.
 ///
 /// Verify ([`crate::verify`]) remains the byte-exact check: a difference
 /// between the head and the tail is invisible to both hashes.
 ///
-/// Members are read one at a time into one reused buffer of at most
-/// `tail_len` bytes. A read can block on slow storage, so call this on a
-/// worker thread, never a UI thread.
+/// A read can block on slow storage, so call this on a worker thread, never a
+/// UI thread.
 pub fn split_by_tail(
     groups: Vec<HeadGroup>,
     tail_len: usize,
@@ -285,11 +247,11 @@ pub fn split_by_tail(
     for group in groups {
         let mut by_tail: HashMap<[u8; 32], Vec<Member>> = HashMap::new();
         for member in group.members {
-            if cancel.load(atomic::Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) {
                 break;
             }
             let path = Path::new(&member.2);
-            if let Ok(Some(tail)) = tail_digest(path, member.3, tail_len, &never_open, &mut buf) {
+            if let Some(tail) = tail_digest(path, member.3, tail_len, &never_open, &mut buf) {
                 by_tail.entry(tail).or_default().push(member);
             }
         }
@@ -309,34 +271,35 @@ pub fn split_by_tail(
     ranked.into_iter().map(|(_, group)| group).collect()
 }
 
-/// `sha256` of the bytes a member holds past its head, or `Ok(None)` when its
-/// size has moved since indexing. A file the head hashed whole holds none and
-/// is not opened. Reads into `buf`, which is resized to the tail.
+/// `sha256` of the bytes a member holds past its head, or `None` when it cannot
+/// be read or its size has moved since indexing. A file the head hashed whole
+/// holds none and is not opened. Reads into `buf`, which is resized to the
+/// tail.
 fn tail_digest(
     path: &Path,
     size: u64,
     tail_len: u64,
     never_open: &dyn Fn(&Path) -> bool,
     buf: &mut Vec<u8>,
-) -> std::io::Result<Option<[u8; 32]>> {
+) -> Option<[u8; 32]> {
     if size <= tail_len {
-        return Ok(Some(Sha256::digest(b"").into()));
+        return Some(Sha256::digest(b"").into());
     }
     if never_open(path) {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
+        return None;
     }
     // Non-blocking, so a FIFO renamed over a member is refused rather than
     // waited on; the size comes from the handle, so it is the file read.
-    let (mut file, meta) = crate::platform::open_indexed_file(path)?;
+    let (mut file, meta) = crate::platform::open_indexed_file(path).ok()?;
     if meta.len() != size {
-        return Ok(None);
+        return None;
     }
     let start = tail_len.max(size - tail_len);
-    file.seek(SeekFrom::Start(start))?;
+    file.seek(SeekFrom::Start(start)).ok()?;
     buf.clear();
     buf.resize((size - start) as usize, 0);
-    file.read_exact(buf)?;
-    Ok(Some(Sha256::digest(&buf[..]).into()))
+    file.read_exact(buf).ok()?;
+    Some(Sha256::digest(&buf[..]).into())
 }
 
 /// [`rank_candidates`]'s order for a group in hand: priced by its lowest
@@ -348,7 +311,7 @@ fn rank(members: &[Member]) -> Ranked {
         .map_or((0, 0), |m| (m.0, m.3.min(i64::MAX as u64) as i64));
     Ranked {
         redundant: size.saturating_mul(members.len() as i64 - 1),
-        rowid,
+        rowid: Reverse(rowid),
     }
 }
 
@@ -618,7 +581,7 @@ mod tests {
             })
             .collect();
         HeadGroup {
-            hash: vec![first as u8; 32],
+            hash: vec![first as u8; 16],
             members,
         }
     }
@@ -727,7 +690,7 @@ mod tests {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
         }
         assert!(
-            refined[0].identity().starts_with(&"01".repeat(32)),
+            refined[0].identity().starts_with(&"01".repeat(16)),
             "the head hash first: {}",
             refined[0].identity()
         );
@@ -735,7 +698,7 @@ mod tests {
             refined[1].identity(),
             format!(
                 "{}{}",
-                "0a".repeat(32),
+                "0a".repeat(16),
                 // sha256 of nothing: a file the head hashed whole.
                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             )
@@ -923,7 +886,7 @@ mod tests {
         let second = path_of(&groups[0], 1);
         let raise_at_second = |p: &Path| {
             if p == second {
-                cancel.store(true, atomic::Ordering::Relaxed);
+                cancel.store(true, Ordering::Relaxed);
             }
             false
         };

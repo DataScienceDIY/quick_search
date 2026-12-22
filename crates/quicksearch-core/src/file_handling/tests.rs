@@ -54,15 +54,6 @@ fn deletemerge(conn: &rusqlite::Connection) -> Option<i64> {
     .ok()
 }
 
-#[cfg(unix)]
-fn into_conn(m: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>) -> rusqlite::Connection {
-    std::sync::Arc::try_unwrap(m)
-        .map_err(|_| ())
-        .expect("sole owner")
-        .into_inner()
-        .unwrap()
-}
-
 #[test]
 fn filtered_walk_prunes_hidden_and_ignored() {
     let root = tmp_tree();
@@ -275,11 +266,9 @@ fn the_record_describes_the_opened_file() {
     crate::testutil::set_mtime(&p, later).unwrap();
 
     let config = crate::config::Config::default();
-    let registry = crate::extract::Registry::default_set();
     let mut scratch = crate::extract::Scratch::new(&config);
     let key = path_to_db_string(&p.canonicalize().unwrap());
-    let rec =
-        prepare_file_record(&key, &stale, &config, &registry, &mut scratch).expect("a record");
+    let rec = prepare_file_record(&key, &stale, &config, &mut scratch).expect("a record");
 
     let mut head = Vec::new();
     let (hash, opened) = get_file_hash(&p, config.processing.hash_length, &mut head).unwrap();
@@ -757,14 +746,8 @@ fn seed_stale_corpus(
         let id = repo::insert_file(
             &tx,
             &NewFile {
-                name,
-                parent: "/t/",
-                size: 1,
-                mtime: 1,
-                mime: Some("text/plain"),
-                ftype: crate::mime::FileType::TEXT,
-                hash: None,
                 needs_content,
+                ..crate::testutil::text_row("/t/", name)
             },
         )
         .unwrap()
@@ -788,7 +771,7 @@ fn seed_stale_corpus(
 #[cfg(unix)]
 fn stale_cleanup_deletes_exactly_the_stale_rows_and_their_postings() {
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     let dir = crate::testutil::scratch_dir("stale-cleanup");
     let db = dir.join("index.sqlite");
@@ -808,14 +791,12 @@ fn stale_cleanup_deletes_exactly_the_stale_rows_and_their_postings() {
     .map(|n| format!("/t/{}", n))
     .collect();
 
-    let conn_mutex = Arc::new(Mutex::new(conn));
     let stop = Arc::new(AtomicBool::new(false));
     let deleted =
-        cleanup_stale_index_entries(&conn_mutex, &stale, &stop, &crate::config::Config::default())
+        cleanup_stale_index_entries(&conn, &stale, &stop, &crate::config::Config::default())
             .unwrap();
     assert_eq!(deleted, 4);
 
-    let conn = into_conn(conn_mutex);
     let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(count("SELECT COUNT(*) FROM files"), 1);
     assert_eq!(count("SELECT COUNT(*) FROM searchabletext"), 1);
@@ -843,17 +824,16 @@ fn stale_cleanup_deletes_exactly_the_stale_rows_and_their_postings() {
 #[cfg(unix)]
 fn a_stopped_stale_cleanup_deletes_nothing_and_leaves_the_burst() {
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     let dir = crate::testutil::scratch_dir("stale-cleanup-stop");
     let db = dir.join("index.sqlite");
     let mut conn = crate::db::open_or_recreate(db.to_str().unwrap(), &Default::default()).unwrap();
     seed_stale_corpus(&mut conn);
 
-    let conn_mutex = Arc::new(Mutex::new(conn));
     let stop = Arc::new(AtomicBool::new(true));
     let deleted = cleanup_stale_index_entries(
-        &conn_mutex,
+        &conn,
         &["/t/done-stale.txt".to_string()],
         &stop,
         &crate::config::Config::default(),
@@ -861,7 +841,6 @@ fn a_stopped_stale_cleanup_deletes_nothing_and_leaves_the_burst() {
     .unwrap();
     assert_eq!(deleted, 0);
 
-    let conn = into_conn(conn_mutex);
     let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(count("SELECT COUNT(*) FROM files"), 5, "a stop deletes nothing");
     assert_eq!(
@@ -885,17 +864,10 @@ fn a_file_reached_through_a_link_is_not_recorded() {
     let other = base.join("other");
     touch(&other.join("theirs.txt"), b"their words");
     let config = crate::config::Config::default();
-    let registry = crate::extract::Registry::default_set();
     let mut scratch = crate::extract::Scratch::new(&config);
     let mut record = |path: &Path| {
         let meta = std::fs::metadata(path).unwrap();
-        prepare_file_record(
-            path.to_str().unwrap(),
-            &meta,
-            &config,
-            &registry,
-            &mut scratch,
-        )
+        prepare_file_record(path.to_str().unwrap(), &meta, &config, &mut scratch)
     };
     assert!(record(&root.join("mine.txt")).is_some());
     std::fs::remove_file(root.join("mine.txt")).unwrap();

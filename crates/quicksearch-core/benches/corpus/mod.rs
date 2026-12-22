@@ -56,7 +56,7 @@ pub fn document(size: usize, hits: usize) -> String {
     out
 }
 
-/// [`document`] with the planted term capitalised: the case the cascade
+/// [`document`] with the planted term capitalized: the case the cascade
 /// pays a fold for.
 pub fn document_mixed_case(size: usize, hits: usize) -> String {
     let mut needle = NEEDLE.to_string();
@@ -96,7 +96,7 @@ pub fn text(size: usize, hits: usize) -> &'static str {
     &LOWER[&(size, hits)]
 }
 
-/// Capitalised planted terms: case-sensitive misses, folded hits.
+/// Capitalized planted terms: case-sensitive misses, folded hits.
 pub fn text_mixed(size: usize, hits: usize) -> &'static str {
     &MIXED[&(size, hits)]
 }

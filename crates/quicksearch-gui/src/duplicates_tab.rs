@@ -20,7 +20,7 @@ use quicksearch_core::search::DuplicateGroup;
 
 use crate::format::{group_thousands, human_size};
 use crate::platform;
-use crate::ui_util::{hint, stable_section};
+use crate::ui_util::{hint, spinner, stable_section};
 
 pub enum DupState {
     NotLoaded,
@@ -101,7 +101,7 @@ impl DupFilters {
     pub fn new(config: &DuplicatesConfig) -> DupFilters {
         let mut filters = DupFilters {
             config: config.clone(),
-            exclude: no_exclusions(),
+            exclude: IgnoreSet::default(),
             error: None,
             hidden: HashSet::new(),
             revision: 0,
@@ -120,7 +120,7 @@ impl DupFilters {
             .collect();
         (self.exclude, self.error) = match IgnoreSet::compile(&self.config.exclude_patterns) {
             Ok(set) => (set, None),
-            Err(e) => (no_exclusions(), Some(e)),
+            Err(e) => (IgnoreSet::default(), Some(e)),
         };
     }
 
@@ -169,10 +169,6 @@ impl DupFilters {
     }
 }
 
-fn no_exclusions() -> IgnoreSet {
-    IgnoreSet::compile(&[]).expect("an empty pattern set compiles")
-}
-
 // --- The loaded listing ----------------------------------------------------
 
 /// One group as listed: which of its members survived the exclusions, and the
@@ -205,8 +201,8 @@ fn totals(group: &DuplicateGroup, members: &[usize]) -> (i64, i64, i64) {
 }
 
 /// The scan's result, with each visible group's header line already built.
-/// Measured: building the titles in the render loop cost ~2,000 allocations a
-/// frame, on a list that repaints at 20 Hz for as long as the tab is open.
+/// Measured: building the titles in the render loop cost ~2,000 allocations on
+/// every repaint.
 pub struct LoadedGroups {
     groups: Vec<DuplicateGroup>,
     /// The scan's fetch came back full at this many groups: there may be
@@ -323,7 +319,7 @@ const HIDE_LABEL: &str = "Hide this group";
 const UNHIDE_LABEL: &str = "Unhide this group";
 const NO_GROUPS: &str = "No duplicate files found.";
 const ALL_FILTERED: &str = "Every duplicate group is hidden by your filters.";
-/// Prose wraps to this, rather than to a maximised window's full width.
+/// Prose wraps to this, rather than to a maximized window's full width.
 const PROSE_WIDTH: f32 = 720.0;
 
 /// What a context menu asked for. The listing borrows the filters, so it is
@@ -346,7 +342,7 @@ impl DuplicatesTab {
         }
     }
 
-    /// `verify_open` greys the verify entry out: there is only one verify
+    /// `verify_open` grays the verify entry out: there is only one verify
     /// window. `hash_length` is how much of each file the grouping read,
     /// which the banner quotes.
     pub fn ui(
@@ -383,7 +379,7 @@ impl DuplicatesTab {
                      the most space.",
                 );
             if loading {
-                ui.add(egui::Spinner::new().size(16.0));
+                spinner(ui, 16.0);
                 ui.label("Scanning for duplicates…");
             }
         });

@@ -1,18 +1,16 @@
-//! Content extractors: the searchable text of a file. The [`Registry`] runs
-//! the first registered [`Extractor`] that accepts the MIME.
-//!
-//! The registry dispatches by MIME, decided once upstream in
-//! [`crate::mime::guess_mime_from_head`].
+//! Content extractors: the searchable text of a file. Each module reads one
+//! family of formats; [`format_of`] picks it from the MIME, decided once
+//! upstream in [`crate::mime::guess_mime_from_head`].
 
 use std::fs::{File, Metadata};
 use std::path::Path;
 
-pub mod audio;
-pub mod office;
-pub mod ole;
-pub mod pdf;
-pub mod plaintext;
-pub mod rtf;
+mod audio;
+mod office;
+mod ole;
+mod pdf;
+pub(crate) mod plaintext;
+mod rtf;
 pub mod sandbox;
 
 /// The string reason is stored on the file row, so extractors should surface
@@ -21,7 +19,7 @@ pub type ExtractError = String;
 
 /// The error of an extraction a stop cut short
 /// ([`sandbox::kill_sandbox_children`]), or whose sandbox child could not be
-/// spawned or reaped: not a verdict on the file, so its row stays pending
+/// spawned, limited or reaped: not a verdict on the file, so its row stays pending
 /// ([`crate::file_handling::ContentOutcome::Cancelled`]). No extractor's own
 /// failure reads like this, in a sandbox child or out of one.
 pub const CANCELLED: &str = "extraction cancelled by a stop";
@@ -34,9 +32,10 @@ pub const CANCELLED: &str = "extraction cancelled by a stop";
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Largest file body an extractor opens: [`open_for_extract`] refuses a
-    /// longer file, and plaintext, RTF and PDF read through `take(read)`,
-    /// which catches a file that grew after the check or whose `fstat` lies
-    /// (procfs reports zero).
+    /// longer file, and RTF and PDF read through `take(read)`, which catches
+    /// a file that grew after the check or whose `fstat` lies (procfs reports
+    /// zero). Plaintext reads at most twice `text` of it, sized from the
+    /// `fstat`.
     pub read: usize,
     /// Largest text an extraction may produce. The caller truncates past
     /// this, so extractors stop here.
@@ -109,8 +108,9 @@ impl Limits {
 pub struct Scratch {
     /// The head bytes a walk worker hashes and sniffs each file from.
     head: Vec<u8>,
-    /// One whole file, for a parser that will not take a reader. Grows to
-    /// the largest file the worker has met and stays there.
+    /// One whole file, for a parser that will not take a reader; cleared
+    /// before each fill. Grows to the largest file the worker has met and
+    /// stays there.
     bytes: Vec<u8>,
     /// quick-xml's per-event buffer.
     events: Vec<u8>,
@@ -147,10 +147,6 @@ impl Scratch {
         }
     }
 
-    pub fn limits(&self) -> Limits {
-        self.limits
-    }
-
     /// The head buffer, to be read into, reused across files. The caller
     /// sizes it ([`crate::file_handling::get_file_hash`] does).
     pub(crate) fn head_buffer(&mut self) -> &mut Vec<u8> {
@@ -160,32 +156,18 @@ impl Scratch {
     pub(crate) fn head(&self) -> &[u8] {
         &self.head
     }
-
-    /// The raw-bytes buffer: one whole file for a format whose parser will
-    /// not take a reader. The caller clears it before filling.
-    pub(crate) fn bytes_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.bytes
-    }
-
-    /// quick-xml's event buffer, for a container's XML members.
-    pub(crate) fn events(&mut self) -> &mut Vec<u8> {
-        &mut self.events
-    }
-
-    /// The event buffer plus the shared-string table, cleared, which XLSX
-    /// needs at once; two `&mut self` accessors could not lend both.
-    pub(crate) fn xlsx_bufs(&mut self) -> (&mut Vec<u8>, &mut Vec<String>) {
-        self.strings.clear();
-        (&mut self.events, &mut self.strings)
-    }
 }
 
 /// Run `f`, turning a panic into an [`ExtractError`] naming the file and
 /// carrying the panic's message. The extractors drive third-party parsers
 /// over bytes chosen by whoever wrote the file, and several are documented
 /// to panic on malformed input.
-fn contain_panic<T>(path: &Path, f: impl FnOnce() -> T) -> Result<T, ExtractError> {
-    crate::contained(f).map_err(|m| format!("extractor panicked on {}: {}", path.display(), m))
+fn contain_panic(
+    path: &Path,
+    f: impl FnOnce() -> Result<String, ExtractError>,
+) -> Result<String, ExtractError> {
+    crate::contained(f)
+        .unwrap_or_else(|m| Err(format!("extractor panicked on {}: {}", path.display(), m)))
 }
 
 /// Open `path` for an extractor: a regular file no longer than `read`
@@ -209,248 +191,153 @@ pub(crate) fn open_for_extract(path: &Path, read: usize) -> Result<(File, Metada
     Ok((file, meta))
 }
 
-/// Append `text` to `out`, moving it rather than copying when `out` is empty,
-/// as it is for every caller today.
-fn append(out: &mut String, text: String) {
-    if out.is_empty() {
-        *out = text;
-    } else {
-        out.push_str(&text);
-    }
-}
-
-/// A stateless content extractor. Text is appended to `out`, the caller's
-/// buffer, which becomes the row sent to the writer; `scratch` holds reusable
-/// intermediates and the [`Limits`].
-pub trait Extractor: Send + Sync {
-    /// `mime` is normalized to lowercase before dispatch.
-    fn supports(&self, mime: &str) -> bool;
-
-    /// Extract this file's searchable text into `out`. An [`ExtractError`]
-    /// marks the file's content state failed (so it is not retried every
-    /// run). Empty text is fine: filename search still works.
-    ///
-    /// `mime` is the one [`Extractor::supports`] accepted, lowercase. The
-    /// file is opened through [`open_for_extract`].
-    ///
-    /// An extractor should stop once `out` reaches `scratch.limits().text`:
-    /// the caller truncates there, so anything beyond is produced to be
-    /// discarded.
-    fn extract(
-        &self,
-        path: &Path,
-        mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-    ) -> Result<(), ExtractError>;
-
-    /// Extract from bytes that are the file's *entire* contents, already in
-    /// memory at walk time; keeps the text consistent with the size, mtime
-    /// and hash read alongside it.
-    ///
-    /// The default `None` means "I need the file on disk", which formats that
-    /// seek or read a trailer must keep; `Some(Err(_))` is a real failure.
-    /// `path` only names the file in failures; nothing here may open it.
-    ///
-    /// No `Scratch`: `head` is itself the walk worker's reused buffer, so an
-    /// extractor taking both would hold two borrows of the same thing.
-    fn extract_from_head(
-        &self,
-        _path: &Path,
-        _head: &[u8],
-        _out: &mut String,
-    ) -> Option<Result<(), ExtractError>> {
-        None
-    }
-}
-
-/// Where a registered extractor parses.
+/// The parser a MIME names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Isolation {
-    /// In the caller's thread, under the registry's panic guard: first-party
-    /// parsers that bound their own work.
-    InProcess,
-    /// In a [`sandbox`] child once the binary enables one, in-process until
-    /// then: formats parsed mostly by third-party code that can abort the
-    /// process.
-    Sandboxed,
+pub(crate) enum Format {
+    Rtf,
+    Plaintext,
+    Pdf,
+    Audio,
+    Ole(ole::Parser),
+    Office(office::Parser),
 }
 
-/// An ordered dispatch table: the first extractor claiming the MIME wins,
-/// and parses where the table says.
-pub struct Registry {
-    extractors: Vec<(Box<dyn Extractor>, Isolation)>,
+impl Format {
+    /// Whether the format is parsed in a [`sandbox`] child, once the binary
+    /// enables one: those parsed mostly by third-party code (cfb, lopdf,
+    /// lofty) that can overflow the stack or allocate without bound. The
+    /// rest are first-party, budgeted parsers, run in the caller's thread.
+    fn sandboxed(self) -> bool {
+        matches!(self, Format::Ole(_) | Format::Pdf | Format::Audio)
+    }
 }
 
-impl Registry {
-    /// The first extractor claiming `lower`, a lowercased MIME. Callers fold
-    /// with [`crate::mime::LowerMime`], on the stack: this runs several times
-    /// per indexed file.
-    fn find(&self, lower: &str) -> Option<(&dyn Extractor, Isolation)> {
-        self.extractors
-            .iter()
-            .find(|(e, _)| e.supports(lower))
-            .map(|(e, isolation)| (&**e, *isolation))
-    }
-
-    /// Whether any extractor claims `mime`, matched case-insensitively,
-    /// without touching the file, so the walk can decide a row's
-    /// `content_state` up front.
-    pub fn supports(&self, mime: &str) -> bool {
-        self.find(crate::mime::LowerMime::new(mime).as_str())
-            .is_some()
-    }
-
-    /// Run the handler for `mime` against `path`, appending its text to
-    /// `out`. `Ok(false)` means no extractor claims the MIME and `out` is
-    /// untouched.
-    ///
-    /// A panicking parser becomes an `Err` here, at the boundary, so no caller
-    /// can forget to contain it: a walk worker's panic would cost the root its
-    /// content pass, the live watcher's every displayed row. A stack overflow
-    /// or a failed allocation aborts rather than unwinding: under
-    /// [`sandbox::enable_sandbox`] it aborts a sandboxed format's child,
-    /// which records the file Failed.
-    pub fn extract(
-        &self,
-        path: &Path,
-        mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-    ) -> Result<bool, ExtractError> {
-        self.extract_where(path, mime, out, scratch, sandbox::sandbox_exe())
-    }
-
-    /// [`Registry::extract`] in this process, whatever the sandbox: what a
-    /// sandbox child runs, and what its text is compared with in tests.
-    pub fn extract_in_process(
-        &self,
-        path: &Path,
-        mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-    ) -> Result<bool, ExtractError> {
-        self.extract_where(path, mime, out, scratch, None)
-    }
-
-    /// [`Registry::extract`], parsing a sandboxed format in a child of
-    /// `sandbox` when there is one.
-    fn extract_where(
-        &self,
-        path: &Path,
-        mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-        sandbox: Option<&Path>,
-    ) -> Result<bool, ExtractError> {
-        let lower = crate::mime::LowerMime::new(mime);
-        let mime = lower.as_str();
-        let Some((extractor, isolation)) = self.find(mime) else {
-            return Ok(false);
-        };
-        match sandbox.filter(|_| isolation == Isolation::Sandboxed) {
-            Some(exe) => append(
-                out,
-                sandbox::extract_in_child(exe, path, mime, scratch.limits, scratch.kills)?,
-            ),
-            None => contain_panic(path, || extractor.extract(path, mime, out, scratch))??,
+/// The format of `mime`, matched case-insensitively; `None` for one whose
+/// files hold no text to extract. The folding is on the stack: this runs
+/// several times per indexed file.
+///
+/// Order matters: RTF precedes plaintext, which claims every `text/*` and
+/// would keep `text/rtf` as raw control words; plaintext precedes audio
+/// because it claims the playlist MIMEs, whose text is worth more than their
+/// tags. Images but SVG have no format: leaving `image/*` out records them
+/// `STATE_NA` at walk time and keeps the content pass from opening them.
+pub(crate) fn format_of(mime: &str) -> Option<Format> {
+    Some(match crate::mime::LowerMime::new(mime).as_str() {
+        "application/rtf" | "text/rtf" => Format::Rtf,
+        m if m.starts_with("text/") || plaintext::EXTRA_TEXT_MIMES.contains(&m) => {
+            Format::Plaintext
         }
-        Ok(true)
-    }
-
-    /// [`Registry::extract`] for a file whose complete contents the caller
-    /// already holds. `None` means "leave this to the content pass".
-    /// Contained the same way; this one runs on a walk worker.
-    pub fn extract_complete_head(
-        &self,
-        path: &Path,
-        mime: &str,
-        head: &[u8],
-        out: &mut String,
-    ) -> Option<Result<(), ExtractError>> {
-        let (extractor, isolation) = self.find(crate::mime::LowerMime::new(mime).as_str())?;
-        // A sandboxed format leaves even a complete head to the content
-        // pass, so an extractor opting in later cannot bypass the child.
-        if isolation == Isolation::Sandboxed {
-            return None;
-        }
-        // A panic becomes `Some(Err(..))`: a failure charged to this file, not
-        // a deferral to the content pass, which would meet the same panic.
-        contain_panic(path, || extractor.extract_from_head(path, head, out))
-            .unwrap_or_else(|e| Some(Err(e)))
-    }
-
-    /// [`Registry::extract`] into a `String` of its own, under `config`'s
-    /// limits. For callers holding one file (probes, tests, a CLI
-    /// invocation); anything in a pool should own a [`Scratch`] and call
-    /// [`Registry::extract`], or it pays per-file allocations.
-    pub fn extract_to_string(
-        &self,
-        path: &Path,
-        mime: &str,
-        config: &crate::config::Config,
-    ) -> Result<Option<String>, ExtractError> {
-        let mut out = String::new();
-        let mut scratch = Scratch::new(config);
-        Ok(self
-            .extract(path, mime, &mut out, &mut scratch)?
-            .then_some(out))
-    }
-
-    /// [`Registry::extract_complete_head`] into a `String` of its own; see
-    /// [`Registry::extract_to_string`] for when to reach for it.
-    pub fn extract_head_to_string(
-        &self,
-        path: &Path,
-        mime: &str,
-        head: &[u8],
-    ) -> Option<Result<String, ExtractError>> {
-        let mut out = String::new();
-        self.extract_complete_head(path, mime, head, &mut out)
-            .map(|r| r.map(|()| out))
-    }
-
-    /// The default set. Order matters: RTF precedes plaintext, which claims
-    /// every `text/*` and would swallow `text/rtf` as raw control words;
-    /// plaintext precedes audio because it claims playlist and SVG MIMEs
-    /// whose text is worth more than their tags. There is no image extractor:
-    /// leaving `image/*` unclaimed records images `STATE_NA` at walk time and
-    /// keeps the content pass from opening them.
-    ///
-    /// Sandboxed: PDF (lopdf), audio (lofty) and legacy Office (cfb), the
-    /// formats whose parsing is mostly third-party code that can overflow
-    /// the stack or allocate without bound ([`sandbox`]). The rest are
-    /// first-party, budgeted parsers. A sandboxed file costs a process
-    /// spawn, about 13 ms.
-    pub fn default_set() -> Self {
-        use Isolation::{InProcess, Sandboxed};
-        Self {
-            extractors: vec![
-                (Box::new(rtf::RtfExtractor), InProcess),
-                (Box::new(plaintext::PlaintextExtractor), InProcess),
-                (Box::new(office::OfficeExtractor), InProcess),
-                (Box::new(ole::OleExtractor), Sandboxed),
-                (Box::new(pdf::PdfExtractor), Sandboxed),
-                (Box::new(audio::AudioExtractor), Sandboxed),
-            ],
-        }
-    }
+        "application/pdf" => Format::Pdf,
+        m if m.starts_with("audio/") => Format::Audio,
+        // One MIME for all of a legacy format's names (.doc/.dot/.wbk/.wiz,
+        // .xls/.xlt/.xla/.xlk, .ppt/.pps/.pot/.ppa/.pwz). `.xll` (a DLL) and
+        // `.slk` (SYLK text) share Excel's and fail as no compound file.
+        "application/msword" => Format::Ole(ole::Parser::Doc),
+        "application/vnd.ms-excel" => Format::Ole(ole::Parser::Xls),
+        "application/vnd.ms-powerpoint" => Format::Ole(ole::Parser::Ppt),
+        m => Format::Office(office::parser_for(m)?),
+    })
 }
 
-impl Default for Registry {
-    fn default() -> Self {
-        Self::default_set()
-    }
+/// Whether [`extract`] has a format for `mime`, without touching the file, so
+/// the walk can decide a row's `content_state` up front.
+pub fn supports(mime: &str) -> bool {
+    format_of(mime).is_some()
 }
 
-/// Run `e` on `path` into a fresh `String` under default limits: the
-/// one-file form the extractor tests assert text through. No MIME: only the
-/// office and OLE extractors read one, and their tests call their parsers.
-#[cfg(test)]
-fn extract_text(e: &dyn Extractor, path: &Path) -> Result<String, ExtractError> {
-    let mut out = String::new();
-    let mut scratch = Scratch::new(&crate::config::Config::default());
-    e.extract(path, "", &mut out, &mut scratch).map(|()| out)
+/// The searchable text of the file at `path`, read as `mime`; `Ok(None)` when
+/// no format claims the MIME. An [`ExtractError`] marks the file's content
+/// state failed, so a scheduled run leaves it for a day
+/// ([`crate::db::repo::FAILED_RETRY_SECS`]). Empty text is fine: filename
+/// search still works. The caller truncates at [`Limits::text`], so a parser
+/// stops once it has that much.
+///
+/// A panicking parser becomes an `Err` here, at the boundary, so no caller
+/// can forget to contain it: a walk worker's panic would cost the root its
+/// content pass, the live watcher's every displayed row. A stack overflow
+/// or a failed allocation aborts rather than unwinding: under
+/// [`sandbox::enable_sandbox`] it aborts a sandboxed format's child,
+/// which records the file Failed.
+pub fn extract(
+    path: &Path,
+    mime: &str,
+    scratch: &mut Scratch,
+) -> Result<Option<String>, ExtractError> {
+    extract_where(path, mime, scratch, sandbox::sandbox_exe())
+}
+
+/// [`extract`] in this process, whatever the sandbox: what a sandbox child
+/// runs, and what its text is compared with in tests.
+pub fn extract_in_process(
+    path: &Path,
+    mime: &str,
+    scratch: &mut Scratch,
+) -> Result<Option<String>, ExtractError> {
+    extract_where(path, mime, scratch, None)
+}
+
+/// [`extract`], parsing a sandboxed format in a child of `sandbox` when there
+/// is one.
+fn extract_where(
+    path: &Path,
+    mime: &str,
+    scratch: &mut Scratch,
+    sandbox: Option<&Path>,
+) -> Result<Option<String>, ExtractError> {
+    let Some(format) = format_of(mime) else {
+        return Ok(None);
+    };
+    let limits = scratch.limits;
+    match sandbox.filter(|_| format.sandboxed()) {
+        Some(exe) => sandbox::extract_in_child(exe, path, mime, limits, scratch.kills),
+        None => contain_panic(path, || match format {
+            Format::Rtf => rtf::extract(path, scratch),
+            Format::Plaintext => plaintext::extract(path, limits),
+            Format::Pdf => pdf::extract(path, limits),
+            Format::Audio => audio::extract(path, limits),
+            Format::Ole(parser) => ole::extract(path, parser, limits),
+            Format::Office(parser) => office::extract(path, parser, scratch),
+        }),
+    }
+    .map(Some)
+}
+
+/// [`extract`] from bytes that are the file's *entire* contents, already in
+/// memory at walk time; keeps the text consistent with the size, mtime and
+/// hash read alongside it. `None` means "leave this to the content pass".
+/// `path` only names the file in failures; nothing here may open it.
+///
+/// No [`Scratch`]: `head` is itself the walk worker's reused buffer, so taking
+/// both would hold two borrows of the same thing.
+pub fn extract_complete_head(
+    path: &Path,
+    mime: &str,
+    head: &[u8],
+) -> Option<Result<String, ExtractError>> {
+    let parse: fn(&[u8], &Path) -> Result<String, ExtractError> = match format_of(mime)? {
+        // No text limit: a head is at most `hash_length` (1 MiB), its text at
+        // most three times that, and the caller truncates.
+        Format::Rtf => |head, path| rtf::parse(head, path, usize::MAX),
+        Format::Plaintext => crate::textenc::decode_borrowed_text,
+        // A container is read by seeking, and a sandboxed format parsed here
+        // would bypass its child.
+        Format::Pdf | Format::Audio | Format::Ole(_) | Format::Office(_) => return None,
+    };
+    // A panic is a failure charged to this file, not a deferral to the
+    // content pass, which would meet the same panic.
+    Some(contain_panic(path, || parse(head, path)))
+}
+
+/// [`extract`] under `config`'s limits with a [`Scratch`] of its own. For
+/// tests, `tests/` and quicksearch-mcp's included: anything in a pool owns a
+/// [`Scratch`], or it pays per-file allocations.
+#[doc(hidden)]
+pub fn extract_to_string(
+    path: &Path,
+    mime: &str,
+    config: &crate::config::Config,
+) -> Result<Option<String>, ExtractError> {
+    extract(path, mime, &mut Scratch::new(config))
 }
 
 /// How long one extraction may run on [`on_worker`] before its test fails as
@@ -526,24 +413,25 @@ mod tests {
     }
 
     #[test]
-    fn complete_head_extraction_dispatches_only_to_extractors_that_opt_in() {
-        let r = Registry::default_set();
-        let head =
-            |mime, bytes: &[u8]| r.extract_head_to_string(Path::new("/tmp/whatever"), mime, bytes);
+    fn complete_head_extraction_reads_only_formats_that_need_no_file() {
+        let head = |mime, bytes: &[u8]| extract_complete_head(Path::new("/tmp/x"), mime, bytes);
 
-        assert!(matches!(head("text/plain", b"hello"), Some(Ok(ref c)) if c == "hello"));
+        assert_eq!(head("text/plain", b"hello"), Some(Ok("hello".to_string())));
 
-        // A format that seeks or reads a trailer must not be handed a buffer.
-        assert!(head("application/pdf", b"%PDF-1.4").is_none());
-        assert!(head("image/png", b"\x89PNG").is_none());
+        // A container is read by seeking, and a sandboxed format belongs in
+        // its child.
+        assert_eq!(head("application/pdf", b"%PDF-1.4"), None);
+        assert_eq!(head("audio/mpeg", b"ID3"), None);
+        assert_eq!(head("application/msword", b"\xd0\xcf\x11\xe0"), None);
+        assert_eq!(head("application/vnd.oasis.opendocument.text", b"PK"), None);
 
-        assert!(head("application/x-nonesuch", b"..").is_none());
+        assert_eq!(head("image/png", b"\x89PNG"), None);
+        assert_eq!(head("application/x-nonesuch", b".."), None);
     }
 
     #[test]
     fn complete_head_extraction_matches_the_on_disk_dispatch() {
         // Or a file's text would depend on which pass happened to handle it.
-        let r = Registry::default_set();
         let p = Path::new("/tmp/whatever");
         for mime in [
             "text/plain",
@@ -552,14 +440,14 @@ mod tests {
             "application/x-sql",
         ] {
             assert!(
-                r.extract_head_to_string(p, mime, b"x").is_some(),
+                extract_complete_head(p, mime, b"x").is_some(),
                 "{} should extract from a head",
                 mime
             );
         }
         for mime in ["application/rtf", "text/rtf"] {
             assert!(
-                r.extract_head_to_string(p, mime, br"{\rtf1 x}").is_some(),
+                extract_complete_head(p, mime, br"{\rtf1 x}").is_some(),
                 "{} should extract from a head",
                 mime
             );
@@ -568,10 +456,8 @@ mod tests {
 
     #[test]
     fn text_rtf_reaches_the_rtf_extractor_not_plaintext() {
-        let r = Registry::default_set();
         let p = Path::new("/tmp/whatever.rtf");
-        let out = r
-            .extract_head_to_string(p, "text/rtf", br"{\rtf1\ansi Hello {\b World}}")
+        let out = extract_complete_head(p, "text/rtf", br"{\rtf1\ansi Hello {\b World}}")
             .expect("claimed")
             .expect("parsed");
         assert_eq!(out, "Hello World");
@@ -582,7 +468,6 @@ mod tests {
         // The two must agree for every MIME, or the walk would write a
         // content state the content pass then contradicts. The path does not
         // exist, so a claimed MIME surfaces as `Err`, not `Ok(None)`.
-        let r = Registry::default_set();
         let missing = Path::new("/nonexistent/quicksearch-supports-probe");
         for mime in [
             "text/plain",
@@ -602,11 +487,11 @@ mod tests {
             "",
         ] {
             let claimed = !matches!(
-                r.extract_to_string(missing, mime, &crate::config::Config::default()),
+                extract_to_string(missing, mime, &crate::config::Config::default()),
                 Ok(None)
             );
             assert_eq!(
-                r.supports(mime),
+                supports(mime),
                 claimed,
                 "supports and extract disagree about {:?}",
                 mime
@@ -616,9 +501,37 @@ mod tests {
 
     #[test]
     fn images_are_not_claimed_by_any_extractor() {
-        let r = Registry::default_set();
         for mime in ["image/jpeg", "image/png", "Image/JPEG", "image/tiff"] {
-            assert!(!r.supports(mime), "{} should be unclaimed", mime);
+            assert!(!supports(mime), "{} should be unclaimed", mime);
+        }
+    }
+
+    #[test]
+    fn each_mime_names_its_format() {
+        for (mime, format) in [
+            ("text/rtf", Some(Format::Rtf)),
+            ("Application/RTF", Some(Format::Rtf)),
+            ("text/plain", Some(Format::Plaintext)),
+            ("text/x-rust", Some(Format::Plaintext)),
+            ("application/json", Some(Format::Plaintext)),
+            ("application/x-sh", Some(Format::Plaintext)),
+            ("image/svg+xml", Some(Format::Plaintext)),
+            ("audio/x-mpegurl", Some(Format::Plaintext)),
+            ("message/rfc822", Some(Format::Plaintext)),
+            // Never emitted by any MIME source; removed as dead.
+            ("application/x-shellscript", None),
+            ("APPLICATION/PDF", Some(Format::Pdf)),
+            ("audio/mpeg", Some(Format::Audio)),
+            ("audio/flac", Some(Format::Audio)),
+            ("application/msword", Some(Format::Ole(ole::Parser::Doc))),
+            (
+                "application/vnd.oasis.opendocument.text",
+                Some(Format::Office(office::Parser::OdfText)),
+            ),
+            ("application/zip", None),
+            ("video/mp4", None),
+        ] {
+            assert_eq!(format_of(mime), format, "{mime}");
         }
     }
 
@@ -626,15 +539,14 @@ mod tests {
     /// wrong.
     #[test]
     fn a_contained_panic_names_the_file_and_carries_the_message() {
-        let got: Result<(), _> = contain_panic(Path::new("/x/bad.pdf"), || panic!("bad xref"));
+        let got = contain_panic(Path::new("/x/bad.pdf"), || panic!("bad xref"));
         assert_eq!(
             got.unwrap_err(),
             "extractor panicked on /x/bad.pdf: bad xref"
         );
     }
 
-    /// One MIME per extractor that opens the file, the two office parsers'
-    /// containers apart.
+    /// One MIME per extractor, each of which opens the file itself.
     const OPENING: [&str; 6] = [
         "text/plain",
         "application/rtf",
@@ -644,15 +556,15 @@ mod tests {
         "audio/mpeg",
     ];
 
-    /// `path` through the registry as `mime` under `config`'s limits, on a
-    /// watched worker: an open or a read that blocks fails the test.
+    /// `path` read as `mime` under `config`'s limits, on a watched worker: an
+    /// open or a read that blocks fails the test.
     fn extract_watched(
         path: &Path,
         mime: &'static str,
         config: crate::config::Config,
     ) -> Result<Option<String>, ExtractError> {
         let path = path.to_path_buf();
-        on_worker(move || Registry::default_set().extract_to_string(&path, mime, &config))
+        on_worker(move || extract_to_string(&path, mime, &config))
     }
 
     /// A FIFO blocks an open for reading until a writer comes: refused
@@ -713,18 +625,25 @@ mod tests {
     /// A sandbox child that cannot be spawned (descriptors, processes or
     /// memory ran out; here, a binary that is not there) has not judged the
     /// file: the extraction reads as cancelled, which leaves the row pending,
-    /// not failed.
+    /// not failed. Only the sandboxed formats get there: the others open the
+    /// file in this process, which is not there either.
     #[test]
     fn a_sandbox_child_that_cannot_spawn_leaves_its_file_unjudged() {
-        let mut out = String::new();
+        const SANDBOXED: [&str; 3] = ["application/pdf", "application/msword", "audio/mpeg"];
         let mut scratch = Scratch::new(&crate::config::Config::default());
-        let result = Registry::default_set().extract_where(
-            Path::new("/nonexistent/quicksearch-sandboxed.pdf"),
-            "application/pdf",
-            &mut out,
-            &mut scratch,
-            Some(Path::new("/nonexistent/quicksearch-no-such-binary")),
-        );
-        assert_eq!(result, Err(CANCELLED.to_string()));
+        for mime in OPENING {
+            let reason = extract_where(
+                Path::new("/nonexistent/quicksearch-sandboxed"),
+                mime,
+                &mut scratch,
+                Some(Path::new("/nonexistent/quicksearch-no-such-binary")),
+            )
+            .expect_err(mime);
+            if SANDBOXED.contains(&mime) {
+                assert_eq!(reason, CANCELLED, "{mime}");
+            } else {
+                assert!(reason.contains("open /nonexistent/"), "{mime}: {reason}");
+            }
+        }
     }
 }

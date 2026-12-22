@@ -3,7 +3,7 @@
 
 use egui::epaint::Shape;
 
-/// The viewport size is load-bearing: a modal is centred in it, and a panel
+/// The viewport size is load-bearing: a modal is centered in it, and a panel
 /// that does not fit is simply not painted at all.
 pub fn raw_input(size: egui::Vec2, events: Vec<egui::Event>) -> egui::RawInput {
     egui::RawInput {
@@ -47,6 +47,16 @@ pub fn two_pass(
 ) -> egui::FullOutput {
     let _ = ctx.run(raw_input(size, Vec::new()), &mut run);
     ctx.run(raw_input(size, events), &mut run)
+}
+
+/// How long the pass asked egui to wait before the next one;
+/// `Duration::MAX` is not at all.
+pub fn repaint_delay(out: &egui::FullOutput) -> std::time::Duration {
+    out.viewport_output
+        .values()
+        .map(|v| v.repaint_delay)
+        .min()
+        .expect("a viewport")
 }
 
 /// `which` pressed (or released) at `pos`.
@@ -121,7 +131,7 @@ pub fn hover_shows(
 pub fn ctx() -> egui::Context {
     let ctx = egui::Context::default();
     crate::fonts::install_bundled(&ctx);
-    // The shipped text greys, so what a test measures is what the app paints.
+    // The shipped text grays, so what a test measures is what the app paints.
     crate::color::apply_text_contrast(&ctx);
     ctx
 }
@@ -299,7 +309,7 @@ pub fn painted_meshes(out: &egui::FullOutput) -> Vec<&egui::Mesh> {
         .collect()
 }
 
-/// The centre of `needle`'s galley, as a click target. The *last* match
+/// The center of `needle`'s galley, as a click target. The *last* match
 /// wins, so a string painted behind a modal and on it resolves to the one
 /// on top, which a click would reach.
 pub fn painted_text_center(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {

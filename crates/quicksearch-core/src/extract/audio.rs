@@ -1,10 +1,9 @@
 //! Audio tag extraction via [`lofty`]: title, artist, album, genre, and
 //! comment concatenate into the searchable `text`.
 //!
-//! The registry parses audio in a sandbox child once a binary enables one
-//! ([`super::sandbox`]): lofty sizes a Vorbis comment list from the count
-//! the file declares, past its own allocation limit, and a refused
-//! allocation aborts the process.
+//! Parsed in a sandbox child once a binary enables one ([`super::sandbox`]):
+//! lofty sizes a Vorbis comment list from the count the file declares, past
+//! its own allocation limit, and a refused allocation aborts the process.
 
 use std::io::BufReader;
 use std::path::Path;
@@ -13,87 +12,60 @@ use lofty::{
     config::ParseOptions,
     file::{FileType, TaggedFileExt},
     probe::Probe,
-    tag::{Accessor, ItemKey},
+    tag::ItemKey,
 };
 
-use super::{ExtractError, Extractor, Scratch};
+use super::{ExtractError, Limits};
 
-pub struct AudioExtractor;
+pub(super) fn extract(path: &Path, limits: Limits) -> Result<String, ExtractError> {
+    let (file, _) = super::open_for_extract(path, limits.read)?;
+    // Tags only: the audio properties (duration, bitrate) cost a seek to
+    // the end and, in an MP3 without a Xing header, a frame-sync search
+    // back from it, and fail a file whose audio is cut short. Measured
+    // (`extractprobe`, 18 generated 3-minute MP3s and 40 Ogg sounds):
+    // `lseek` + `read` calls 2,567 → 790, cached throughput 1.4–2.3x.
+    let probe =
+        Probe::new(BufReader::new(file)).options(ParseOptions::new().read_properties(false));
+    // The format from the extension when lofty knows it, as
+    // `Probe::open` takes it; from the bytes otherwise, which is how the
+    // sniff typed an extensionless or misnamed file (`track`,
+    // `track.bin`) and the one way to read a name lofty lacks (`.oga`).
+    let probe = match FileType::from_path(path) {
+        Some(format) => probe.set_file_type(format),
+        None => probe
+            .guess_file_type()
+            .map_err(|e| format!("lofty probe {}: {}", path.display(), e))?,
+    };
+    let tagged = probe
+        .read()
+        .map_err(|e| format!("lofty read {}: {}", path.display(), e))?;
 
-impl Extractor for AudioExtractor {
-    fn supports(&self, mime: &str) -> bool {
-        mime.starts_with("audio/")
-    }
-
-    fn extract(
-        &self,
-        path: &Path,
-        _mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-    ) -> Result<(), ExtractError> {
-        let (file, _) = super::open_for_extract(path, scratch.limits().read)?;
-        // Tags only: the audio properties (duration, bitrate) cost a seek to
-        // the end and, in an MP3 without a Xing header, a frame-sync search
-        // back from it, and fail a file whose audio is cut short. Measured
-        // (`extractprobe`, 18 generated 3-minute MP3s and 40 Ogg sounds):
-        // `lseek` + `read` calls 2,567 → 790, cached throughput 1.4–2.3x.
-        let probe =
-            Probe::new(BufReader::new(file)).options(ParseOptions::new().read_properties(false));
-        // The format from the extension when lofty knows it, as
-        // `Probe::open` takes it; from the bytes otherwise, which is how the
-        // sniff typed an extensionless or misnamed file (`track`,
-        // `track.bin`) and the one way to read a name lofty lacks (`.oga`).
-        let probe = match FileType::from_path(path) {
-            Some(format) => probe.set_file_type(format),
-            None => probe
-                .guess_file_type()
-                .map_err(|e| format!("lofty probe {}: {}", path.display(), e))?,
-        };
-        let tagged = probe
-            .read()
-            .map_err(|e| format!("lofty read {}: {}", path.display(), e))?;
-
-        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-            // The `Accessor` shortcuts hand back a `Cow`, so their fallbacks
-            // are bound here rather than inside an `or_else` that would let
-            // the temporary die before it is read.
-            let (title, artist, album) = (tag.title(), tag.artist(), tag.album());
-            // Space-separated, straight into the caller's buffer.
-            let mut push = |value: Option<&str>| {
-                if let Some(v) = value.filter(|v: &&str| !v.is_empty()) {
-                    if !out.is_empty() {
-                        out.push(' ');
-                    }
-                    out.push_str(v);
+    let mut out = String::new();
+    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+        for key in [
+            ItemKey::TrackTitle,
+            ItemKey::TrackArtist,
+            ItemKey::AlbumTitle,
+            ItemKey::Genre,
+            ItemKey::Comment,
+        ] {
+            if let Some(value) = tag.get_string(&key).filter(|v| !v.is_empty()) {
+                if !out.is_empty() {
+                    out.push(' ');
                 }
-            };
-            // A tag can carry a value under `ItemKey` or the `Accessor` shortcut.
-            for (key, fallback) in [
-                (ItemKey::TrackTitle, &title),
-                (ItemKey::TrackArtist, &artist),
-                (ItemKey::AlbumTitle, &album),
-            ] {
-                push(
-                    tag.get_string(&key)
-                        .filter(|v| !v.is_empty())
-                        .or(fallback.as_deref()),
-                );
+                out.push_str(value);
             }
-            push(tag.get_string(&ItemKey::Genre));
-            push(tag.get_string(&ItemKey::Comment));
         }
-
-        Ok(())
     }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn extract(path: &std::path::Path) -> Result<String, ExtractError> {
-        crate::extract::extract_text(&AudioExtractor, path)
+    fn extract(path: &Path) -> Result<String, ExtractError> {
+        super::extract(path, Limits::for_config(&crate::config::Config::default()))
     }
 
     /// An ID3v2.3 tag carrying `frames`, then silent MPEG frames so the probe
@@ -197,14 +169,5 @@ mod tests {
         let path = write_mp3("audio-untagged", "track.mp3", &[]);
         let out = extract(&path).expect("extract");
         assert!(out.is_empty(), "unexpected text {:?}", out);
-    }
-
-    #[test]
-    fn supports_audio_mimes() {
-        let e = AudioExtractor;
-        assert!(e.supports("audio/mpeg"));
-        assert!(e.supports("audio/flac"));
-        assert!(!e.supports("video/mp4"));
-        assert!(!e.supports("image/png"));
     }
 }

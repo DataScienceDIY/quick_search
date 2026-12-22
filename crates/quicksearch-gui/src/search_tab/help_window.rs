@@ -51,7 +51,8 @@ impl SearchTab {
             .show(ctx, |ui| {
                 ui.label(
                     "Everything that is not a filter is matched as one phrase, in order. \
-                     Filters combine freely with the search text.",
+                     Filters combine freely with the search text, but find nothing \
+                     on their own; add regex:. to list everything they allow.",
                 );
                 ui.add_space(6.0);
                 egui::Grid::new("query-syntax-table")

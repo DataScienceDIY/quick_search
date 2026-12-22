@@ -15,7 +15,7 @@ fn tab_showing(query: &str, results: Vec<SearchHit>) -> SearchTab {
 }
 
 /// Rows all carry a content snippet: the expensive cell, which measures
-/// glyph advances across the window to centre the match.
+/// glyph advances across the window to center the match.
 fn tab_with_content_snippets(n: usize) -> SearchTab {
     // A full-width window with the match in the middle, as the cascade cuts them.
     let filler = "lorem ipsum dolor sit amet consectetur ";
@@ -43,6 +43,18 @@ fn tab_with_content_snippets(n: usize) -> SearchTab {
     tab_showing("quartzite", results)
 }
 
+/// Name-only rows with the Modified column on, one file a day back from now:
+/// every date inside the two years its color blend covers.
+fn tab_with_dates(n: usize) -> SearchTab {
+    let now = quicksearch_core::log::now_unix() as i64;
+    let mut tab = tab_with_results(n);
+    tab.columns.modified = true;
+    for (day, hit) in tab.results.iter_mut().enumerate() {
+        hit.mtime = now - day as i64 * 86_400;
+    }
+    tab
+}
+
 /// One frame with no assertions; `run_frame`'s glyph check is wrong for timing.
 fn timed_frame(ctx: &egui::Context, tab: &mut SearchTab) {
     run_panel(ctx, egui::vec2(1400.0, 900.0), Vec::new(), |ui| {
@@ -57,7 +69,10 @@ fn timed_frame(ctx: &egui::Context, tab: &mut SearchTab) {
 /// and flattened window once on arrival instead of every frame: rows cost
 /// 231 µs/frame (names only) and 434 µs (content snippets), against about
 /// 20 ms for a whole frame under software GL (llvmpipe), so caching could
-/// save at most ~2% of a fade or cursor-blink frame. Not adopted.
+/// save at most ~2% of a fade or cursor-blink frame. Not adopted. The Modified
+/// column's color blend was cut at its source instead: the column added
+/// 570 µs/frame to the names, and adds 180 µs since `color::nth_root` stops at
+/// its fixpoint (the best of 60 runs each, on a busy machine).
 ///
 /// ```text
 /// QSB_RENDER_PERF=1 cargo test --release -p quicksearch-gui -- render_perf --nocapture
@@ -80,6 +95,7 @@ fn render_perf() {
             "1000 rows, content snippets",
             tab_with_content_snippets(1000),
         ),
+        ("1000 rows, Modified column", tab_with_dates(1000)),
     ] {
         for _ in 0..10 {
             timed_frame(&ctx, &mut tab);
@@ -2340,7 +2356,7 @@ fn timed_tab(ctx: &egui::Context, hits: usize) -> SearchTab {
 }
 
 /// The readout as painted, and a point inside it. Taken near its left edge:
-/// the strip's widgets sit close together, and the centre of a short readout
+/// the strip's widgets sit close together, and the center of a short readout
 /// is not reliably the readout's own hit-test.
 fn readout_and_pointer(ctx: &egui::Context, tab: &mut SearchTab) -> (String, egui::Pos2) {
     let out = run_frame(ctx, tab, vec![]);
@@ -2561,29 +2577,37 @@ fn live_target(path: &str) -> Target {
 }
 
 #[test]
-fn should_arm_waits_for_the_results_to_settle_and_hold_still() {
+fn arming_waits_for_the_results_to_settle_and_hold_still() {
     let now = Instant::now();
     let long_ago = now - LIVE_ARM_DELAY * 2;
 
-    assert!(should_arm(true, false, Some(long_ago), true, now));
-    assert!(
-        !should_arm(false, false, Some(long_ago), true, now),
+    assert_eq!(
+        arm_in(true, false, Some(long_ago), true, now),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        arm_in(false, false, Some(long_ago), true, now),
+        None,
         "the feature is switched off"
     );
-    assert!(
-        !should_arm(true, false, Some(long_ago), false, now),
+    assert_eq!(
+        arm_in(true, false, Some(long_ago), false, now),
+        None,
         "the results do not match the query box yet"
     );
-    assert!(
-        !should_arm(true, false, Some(now), true, now),
+    assert_eq!(
+        arm_in(true, false, Some(now), true, now),
+        Some(LIVE_ARM_DELAY),
         "the rows are still moving"
     );
-    assert!(
-        !should_arm(true, false, None, true, now),
+    assert_eq!(
+        arm_in(true, false, None, true, now),
+        None,
         "nothing has changed to arm for"
     );
-    assert!(
-        !should_arm(true, true, Some(long_ago), true, now),
+    assert_eq!(
+        arm_in(true, true, Some(long_ago), true, now),
+        None,
         "already watching exactly these rows"
     );
 }
@@ -2612,13 +2636,11 @@ fn an_idle_table_with_more_rows_than_fit_asks_for_no_frames() {
         run_frame(&ctx, &mut tab, vec![]);
     }
     let out = run_frame(&ctx, &mut tab, vec![]);
-    let delay = out
-        .viewport_output
-        .values()
-        .map(|v| v.repaint_delay)
-        .min()
-        .expect("a viewport");
-    assert_eq!(delay, std::time::Duration::MAX, "an idle table repaints");
+    assert_eq!(
+        crate::test_ui::repaint_delay(&out),
+        std::time::Duration::MAX,
+        "an idle table repaints"
+    );
 }
 
 /// What counts as "already watching these rows": the paths and whether each
@@ -2754,7 +2776,7 @@ fn a_vanished_file_is_struck_through_and_comes_back() {
     tab.apply_live(LiveUpdate::Gone { path: path.clone() });
     let out = run_frame(&ctx, &mut tab, vec![]);
     assert_eq!(tab.results.len(), 1, "the row was removed");
-    assert!(name_is_weak(&out), "the vanished row was not de-emphasised");
+    assert!(name_is_weak(&out), "the vanished row was not de-emphasized");
 
     tab.apply_live(LiveUpdate::Changed {
         path,

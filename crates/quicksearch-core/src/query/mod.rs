@@ -21,9 +21,9 @@ pub use translator::TranslateError;
 /// The comparison in a `key op value` filter, as the lexer emits it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
-    /// `key:value`: substring / FTS MATCH semantics.
+    /// `key:value`: the key's usual comparison.
     Contains,
-    /// `key=value`: exact match.
+    /// `key=value`: the same, for the keys that take it.
     Eq,
     Lt,
     Le,

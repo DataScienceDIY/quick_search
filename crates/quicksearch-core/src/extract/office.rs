@@ -4,12 +4,11 @@
 //! its text is not in the sheet at all but in a shared-string table the cells
 //! index into. The pre-2007 binary formats are [`super::ole`]'s.
 //!
-//! Dispatch is by MIME: each claimed MIME names exactly one parser
-//! ([`parser_for`]), so a file reaches a parser under any name the sniff
-//! resolves to that MIME. A format's template and macro-enabled siblings hold
-//! the same parts under the same names and share its parser.
+//! Each claimed MIME names exactly one parser ([`parser_for`]), so a file
+//! reaches a parser under any name the sniff resolves to that MIME. A
+//! format's template and macro-enabled siblings hold the same parts under
+//! the same names and share its parser.
 
-use std::cell::Cell;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -19,13 +18,8 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use zip::ZipArchive;
 
-use super::{ExtractError, Extractor, Scratch};
+use super::{ExtractError, Scratch};
 
-/// The zip formats. The legacy binary ones share [`parser_for`]'s table but
-/// are [`super::ole::OleExtractor`]'s, which the registry sandboxes.
-pub struct OfficeExtractor;
-
-/// The parser a claimed MIME runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Parser {
     Docx,
@@ -34,22 +28,12 @@ pub(crate) enum Parser {
     /// ODT and ODP ([`ODF_TEXT`]).
     OdfText,
     OdfSheet,
-    Doc,
-    Xls,
-    Ppt,
 }
 
-impl Parser {
-    /// A pre-2007 binary format: an OLE2 compound file, not a zip.
-    pub(crate) fn is_ole(self) -> bool {
-        matches!(self, Parser::Doc | Parser::Xls | Parser::Ppt)
-    }
-}
-
-/// The parser for `mime`, spelled lowercase because the registry folds case
-/// before dispatch (the registered spelling of the macro-enabled types is
-/// `macroEnabled`); `None` for a MIME this extractor does not claim.
-pub(crate) fn parser_for(mime: &str) -> Option<Parser> {
+/// The parser for `mime`, spelled lowercase because [`super::format_of`]
+/// folds case (the registered spelling of the macro-enabled types is
+/// `macroEnabled`); `None` for a MIME that is not one of these formats.
+pub(super) fn parser_for(mime: &str) -> Option<Parser> {
     Some(match mime {
         // .docx/.dotx, .docm/.dotm
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -76,12 +60,6 @@ pub(crate) fn parser_for(mime: &str) -> Option<Parser> {
         // .ods/.ots
         "application/vnd.oasis.opendocument.spreadsheet"
         | "application/vnd.oasis.opendocument.spreadsheet-template" => Parser::OdfSheet,
-        // One MIME for all of a legacy format's names (.doc/.dot/.wbk/.wiz,
-        // .xls/.xlt/.xla/.xlk, .ppt/.pps/.pot/.ppa/.pwz). `.xll` (a DLL) and
-        // `.slk` (SYLK text) share Excel's and fail as no compound file.
-        "application/msword" => Parser::Doc,
-        "application/vnd.ms-excel" => Parser::Xls,
-        "application/vnd.ms-powerpoint" => Parser::Ppt,
         _ => return None,
     })
 }
@@ -361,19 +339,19 @@ struct Metered<'a, R> {
     /// What this member may still inflate to.
     cap: usize,
     /// What the archive may still inflate to, across all its members.
-    left: &'a Cell<usize>,
+    left: &'a mut usize,
 }
 
 impl<R: Read> Read for Metered<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let allowed = self.cap.min(self.left.get());
+        let allowed = self.cap.min(*self.left);
         if allowed == 0 {
             return Err(io::Error::other(Spent));
         }
         let want = buf.len().min(allowed);
         let n = self.inner.read(&mut buf[..want])?;
         self.cap -= n;
-        self.left.set(self.left.get() - n);
+        *self.left -= n;
         Ok(n)
     }
 }
@@ -394,11 +372,11 @@ fn member<'a, R: Read + Seek>(
     archive: &'a mut ZipArchive<R>,
     name: &str,
     limit: usize,
-    left: &'a Cell<usize>,
+    left: &'a mut usize,
 ) -> Result<impl BufRead + 'a, Box<dyn Error>> {
     let inner = archive.by_name(name)?;
     let input = usize::try_from(inner.compressed_size()).unwrap_or(usize::MAX);
-    left.set(left.get().saturating_sub(input.max(MEMBER_FEE)));
+    *left = left.saturating_sub(input.max(MEMBER_FEE));
     Ok(BufReader::new(Metered {
         inner,
         cap: limit,
@@ -431,34 +409,12 @@ fn single_member(
     out: &mut String,
     scratch: &mut Scratch,
 ) -> Result<(), Box<dyn Error>> {
-    let limits = scratch.limits();
+    let limits = scratch.limits;
     let mut archive = open_container(file)?;
     // One member: its own cap is the whole bound.
-    let unbudgeted = Cell::new(usize::MAX);
-    let xml = member(&mut archive, name, limits.inflate, &unbudgeted)?;
-    collect_xml_text(xml, spec, out, limits.text, scratch.events())
-}
-
-/// Concatenate what `collect` gets out of each member in `names`, in order,
-/// stopping once the text reaches [`super::Limits::text`], the point past
-/// which the caller would discard it anyway, or once the archive's budget
-/// `left` is spent: members holding no text never bring the text limit
-/// closer, so without it a deck of empty slides would inflate every one.
-fn collect_members<S: AsRef<str>>(
-    archive: &mut Archive,
-    names: &[S],
-    out: &mut String,
-    limit: usize,
-    left: &Cell<usize>,
-    mut collect: impl FnMut(&mut Archive, &str, &mut String) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    for name in names {
-        if out.len() >= limit || left.get() == 0 {
-            break;
-        }
-        collect(archive, name.as_ref(), out)?;
-    }
-    Ok(())
+    let mut unbudgeted = usize::MAX;
+    let xml = member(&mut archive, name, limits.inflate, &mut unbudgeted)?;
+    collect_xml_text(xml, spec, out, limits.text, &mut scratch.events)
 }
 
 /// The parts besides the body that hold what a Word document's author
@@ -476,25 +432,26 @@ const DOCX_NOTES: [&str; 3] = [
 /// note part that is absent or will not open is skipped, as an absent
 /// shared-string table is.
 fn extract_docx(file: File, out: &mut String, scratch: &mut Scratch) -> Result<(), Box<dyn Error>> {
-    let limits = scratch.limits();
+    let limits = scratch.limits;
     let mut archive = open_container(file)?;
-    let left = Cell::new(limits.container);
-    let events = scratch.events();
-    let xml = member(&mut archive, "word/document.xml", limits.inflate, &left)?;
+    let mut left = limits.container;
+    let events = &mut scratch.events;
+    let xml = member(&mut archive, "word/document.xml", limits.inflate, &mut left)?;
     collect_xml_text(xml, &DOCX, out, limits.text, events)?;
-    collect_members(
-        &mut archive,
-        &DOCX_NOTES,
-        out,
-        limits.text,
-        &left,
-        |archive, name, out| {
-            let Ok(xml) = member(archive, name, limits.inflate, &left) else {
-                return Ok(());
-            };
-            collect_xml_text(xml, &DOCX, out, limits.text, events)
-        },
-    )
+    for name in DOCX_NOTES {
+        // Past the text limit the caller would discard what comes. Members
+        // holding no text never bring it closer, so without the budget a deck
+        // of empty slides would inflate every one. The loops below stop the
+        // same way.
+        if out.len() >= limits.text || left == 0 {
+            break;
+        }
+        let Ok(xml) = member(&mut archive, name, limits.inflate, &mut left) else {
+            continue;
+        };
+        collect_xml_text(xml, &DOCX, out, limits.text, events)?;
+    }
+    Ok(())
 }
 
 /// A deck's slides, then its speaker notes, which live in parts of their own
@@ -507,40 +464,32 @@ fn extract_docx(file: File, out: &mut String, scratch: &mut Scratch) -> Result<(
 /// and guessing from the number would file notes under the wrong slide in a
 /// snippet.
 fn extract_pptx(file: File, out: &mut String, scratch: &mut Scratch) -> Result<(), Box<dyn Error>> {
-    let limits = scratch.limits();
+    let limits = scratch.limits;
     let mut archive = open_container(file)?;
     // Slides and notes draw on one budget.
-    let left = Cell::new(limits.container);
-    let events = scratch.events();
-    let slides = xml_members_under(&archive, "ppt/slides/slide");
-    collect_members(
-        &mut archive,
-        &slides,
-        out,
-        limits.text,
-        &left,
-        |archive, name, out| {
-            let xml = member(archive, name, limits.inflate, &left)?;
-            collect_xml_text(xml, &PPTX, out, limits.text, events)?;
-            out.push_str("\n--- New Slide ---\n");
-            Ok(())
-        },
-    )?;
+    let mut left = limits.container;
+    let events = &mut scratch.events;
+    for name in xml_members_under(&archive, "ppt/slides/slide") {
+        // Both stops: see `extract_docx`.
+        if out.len() >= limits.text || left == 0 {
+            break;
+        }
+        let xml = member(&mut archive, &name, limits.inflate, &mut left)?;
+        collect_xml_text(xml, &PPTX, out, limits.text, events)?;
+        out.push_str("\n--- New Slide ---\n");
+    }
     // The marker leads here, where the slides' trails: it introduces the note
     // that follows it, rather than separating one from the next.
-    let notes = xml_members_under(&archive, "ppt/notesSlides/notesSlide");
-    collect_members(
-        &mut archive,
-        &notes,
-        out,
-        limits.text,
-        &left,
-        |archive, name, out| {
-            let xml = member(archive, name, limits.inflate, &left)?;
-            out.push_str("\n--- Speaker Notes ---\n");
-            collect_xml_text(xml, &PPTX, out, limits.text, events)
-        },
-    )
+    for name in xml_members_under(&archive, "ppt/notesSlides/notesSlide") {
+        // Both stops: see `extract_docx`.
+        if out.len() >= limits.text || left == 0 {
+            break;
+        }
+        let xml = member(&mut archive, &name, limits.inflate, &mut left)?;
+        out.push_str("\n--- Speaker Notes ---\n");
+        collect_xml_text(xml, &PPTX, out, limits.text, events)?;
+    }
+    Ok(())
 }
 
 // XLSX: shared strings plus cells
@@ -557,10 +506,12 @@ fn extract_pptx(file: File, out: &mut String, scratch: &mut Scratch) -> Result<(
 fn shared_strings<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     limit: usize,
-    left: &Cell<usize>,
+    left: &mut usize,
     events: &mut Vec<u8>,
     strings: &mut Vec<String>,
 ) {
+    // First: a workbook without the member must not read the last one's table.
+    strings.clear();
     let Ok(xml) = member(archive, "xl/sharedStrings.xml", limit, left) else {
         return;
     };
@@ -719,85 +670,56 @@ fn collect_sheet<R: BufRead>(
 }
 
 fn extract_xlsx(file: File, out: &mut String, scratch: &mut Scratch) -> Result<(), Box<dyn Error>> {
-    let limits = scratch.limits();
+    let limits = scratch.limits;
     let mut archive = open_container(file)?;
     // The table and the sheets draw on one budget.
-    let left = Cell::new(limits.container);
-    // Both at once: the sheets are read while the table is live, and
-    // separate `&mut scratch` borrows cannot overlap.
-    let (events, strings) = scratch.xlsx_bufs();
-    shared_strings(&mut archive, limits.inflate, &left, events, strings);
-    let sheets = xml_members_under(&archive, "xl/worksheets/sheet");
-    collect_members(
-        &mut archive,
-        &sheets,
-        out,
-        limits.text,
-        &left,
-        |archive, name, out| {
-            let xml = member(archive, name, limits.inflate, &left)?;
-            collect_sheet(xml, strings, out, limits.text, events)
-        },
-    )
+    let mut left = limits.container;
+    let (events, strings) = (&mut scratch.events, &mut scratch.strings);
+    shared_strings(&mut archive, limits.inflate, &mut left, events, strings);
+    for name in xml_members_under(&archive, "xl/worksheets/sheet") {
+        // Both stops: see `extract_docx`.
+        if out.len() >= limits.text || left == 0 {
+            break;
+        }
+        let xml = member(&mut archive, &name, limits.inflate, &mut left)?;
+        collect_sheet(xml, strings, out, limits.text, events)?;
+    }
+    Ok(())
 }
 
 // Dispatch
 
-/// Run `parser` over `file`, an opened office document.
+/// The text of `file`, an opened office document, which `parser` reads.
 fn extract_document(
     file: File,
     parser: Parser,
-    out: &mut String,
     scratch: &mut Scratch,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<String, Box<dyn Error>> {
+    let mut out = String::new();
     match parser {
-        Parser::Docx => extract_docx(file, out, scratch),
-        Parser::Xlsx => extract_xlsx(file, out, scratch),
-        Parser::Pptx => extract_pptx(file, out, scratch),
-        Parser::OdfText => single_member(file, "content.xml", &ODF_TEXT, out, scratch),
-        Parser::OdfSheet => single_member(file, "content.xml", &ODF_SHEET, out, scratch),
-        // Pre-2007 binary formats: a different container entirely.
-        Parser::Doc | Parser::Xls | Parser::Ppt => {
-            super::ole::extract_ole_text(file, parser, out, scratch)
-        }
-    }
+        Parser::Docx => extract_docx(file, &mut out, scratch),
+        Parser::Xlsx => extract_xlsx(file, &mut out, scratch),
+        Parser::Pptx => extract_pptx(file, &mut out, scratch),
+        Parser::OdfText => single_member(file, "content.xml", &ODF_TEXT, &mut out, scratch),
+        Parser::OdfSheet => single_member(file, "content.xml", &ODF_SHEET, &mut out, scratch),
+    }?;
+    Ok(out)
 }
 
-/// What both office extractors run: the parser `mime` names, over the file
-/// [`super::open_for_extract`] opens.
-pub(super) fn extract_office(
+pub(super) fn extract(
     path: &Path,
-    mime: &str,
-    out: &mut String,
+    parser: Parser,
     scratch: &mut Scratch,
-) -> Result<(), ExtractError> {
-    // Unreachable through the registry, which offers only what `supports`
-    // accepted.
-    let parser = parser_for(mime).ok_or_else(|| format!("no office parser for {}", mime))?;
-    let (file, _) = super::open_for_extract(path, scratch.limits().read)?;
-    extract_document(file, parser, out, scratch)
+) -> Result<String, ExtractError> {
+    let (file, _) = super::open_for_extract(path, scratch.limits.read)?;
+    extract_document(file, parser, scratch)
         .map_err(|e| format!("office extractor {}: {}", path.display(), e))
-}
-
-impl Extractor for OfficeExtractor {
-    fn supports(&self, mime: &str) -> bool {
-        parser_for(mime).is_some_and(|parser| !parser.is_ole())
-    }
-
-    fn extract(
-        &self,
-        path: &Path,
-        mime: &str,
-        out: &mut String,
-        scratch: &mut Scratch,
-    ) -> Result<(), ExtractError> {
-        extract_office(path, mime, out, scratch)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extract::{extract_to_string, format_of, ole, Format};
     use std::io::Write;
 
     fn scratch() -> Scratch {
@@ -807,8 +729,7 @@ mod tests {
     /// The one-file forms: these assert on extracted text, not on the buffer
     /// reuse a pool worker gets.
     fn extract_with(path: &Path, parser: Parser) -> Result<String, Box<dyn Error>> {
-        let mut out = String::new();
-        extract_document(File::open(path)?, parser, &mut out, &mut scratch()).map(|()| out)
+        extract_document(File::open(path)?, parser, &mut scratch())
     }
 
     /// A reader that only handles `Event::Text` loses `&amp;` with no error;
@@ -898,31 +819,6 @@ mod tests {
         );
     }
 
-    /// The zip formats here, the legacy ones in the OLE extractor, which the
-    /// registry sandboxes: every office MIME is claimed by exactly one.
-    #[test]
-    fn supports_docx_and_friends() {
-        let ole = super::super::ole::OleExtractor;
-        for m in [
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "application/vnd.oasis.opendocument.text",
-        ] {
-            assert!(OfficeExtractor.supports(m), "should support {}", m);
-            assert!(!ole.supports(m), "the OLE extractor claims {}", m);
-        }
-        for m in [
-            "application/msword",
-            "application/vnd.ms-excel",
-            "application/vnd.ms-powerpoint",
-        ] {
-            assert!(ole.supports(m), "the OLE extractor should support {}", m);
-            assert!(!OfficeExtractor.supports(m), "claims {}", m);
-        }
-        assert!(!OfficeExtractor.supports("image/png"));
-        assert!(!ole.supports("image/png"));
-    }
-
     fn container(tag: &str, ext: &str, members: &[(&str, &str)]) -> std::path::PathBuf {
         let path = crate::testutil::scratch_dir(tag).join(format!("doc.{ext}"));
         let file = File::create(&path).unwrap();
@@ -973,11 +869,8 @@ mod tests {
     ) -> Result<String, String> {
         let path = path.to_path_buf();
         crate::extract::on_worker(move || {
-            let mut out = String::new();
             let file = File::open(&path).map_err(|e| e.to_string())?;
-            extract_document(file, parser, &mut out, &mut scratch)
-                .map(|()| out)
-                .map_err(|e| e.to_string())
+            extract_document(file, parser, &mut scratch).map_err(|e| e.to_string())
         })
     }
 
@@ -1060,11 +953,7 @@ mod tests {
     fn a_document_larger_than_the_limit_stops_at_it() {
         // ~2 MiB of text; the limit is 4 KiB, so 99.8% must never be built.
         let path = oversized_docx("docx-oversize", 100_000);
-        let mut out = String::new();
-        let mut scratch = limited(4096);
-        OfficeExtractor
-            .extract(&path, DOCX_MIME, &mut out, &mut scratch)
-            .expect("extract");
+        let out = extract(&path, Parser::Docx, &mut limited(4096)).expect("extract");
 
         assert!(
             out.len() >= 4096,
@@ -1091,11 +980,7 @@ mod tests {
     fn the_default_limits_bound_an_oversized_document() {
         let path = oversized_docx("docx-oversize-default", 100_000);
         let config = crate::config::Config::default();
-        let mut out = String::new();
-        let mut scratch = Scratch::new(&config);
-        OfficeExtractor
-            .extract(&path, DOCX_MIME, &mut out, &mut scratch)
-            .expect("extract");
+        let out = extract(&path, Parser::Docx, &mut Scratch::new(&config)).expect("extract");
         assert!(
             out.len() < config.processing.maximum_text_size * 2,
             "{} bytes for a {}-byte limit",
@@ -1220,7 +1105,7 @@ mod tests {
     #[test]
     fn the_notes_master_and_rels_are_not_notes() {
         let p = container(
-            "pptx-notes-neighbours",
+            "pptx-notes-neighbors",
             "pptx",
             &[
                 ("ppt/slides/slide1.xml", PPTX_SLIDE),
@@ -1249,9 +1134,6 @@ mod tests {
         );
     }
 
-    const DOCX_MIME: &str =
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-
     /// Every MIME a format is claimed under reaches its parser, whatever the
     /// file is called. This is also the golden set pinning each format's
     /// exact extraction shape.
@@ -1267,7 +1149,7 @@ mod tests {
         let cases: &[AliasCase] = &[
             (
                 &[
-                    DOCX_MIME,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
                     "application/vnd.ms-word.document.macroenabled.12",
                     "application/vnd.ms-word.template.macroenabled.12",
@@ -1323,25 +1205,14 @@ mod tests {
         for (c, (mimes, members, expected)) in cases.iter().enumerate() {
             for (m, mime) in mimes.iter().enumerate() {
                 let p = container(&format!("alias-{c}-{m}"), "bin", members);
-                let mut out = String::new();
-                OfficeExtractor
-                    .extract(&p, mime, &mut out, &mut scratch())
-                    .unwrap();
-                assert_eq!(&out, expected, "{mime} did not reach its format's parser");
+                let out = extract_to_string(&p, mime, &crate::config::Config::default());
+                assert_eq!(
+                    out.unwrap().as_deref(),
+                    Some(*expected),
+                    "{mime} did not reach its format's parser"
+                );
             }
         }
-    }
-
-    /// A MIME the extractor does not claim fails rather than coming back
-    /// empty, so a file is never stored as done and textless for want of a
-    /// parser; the registry never offers one.
-    #[test]
-    fn an_unclaimed_mime_is_an_error() {
-        let p = container("unclaimed", "docx", &[("word/document.xml", DOCX_BODY)]);
-        let err = OfficeExtractor
-            .extract(&p, "application/zip", &mut String::new(), &mut scratch())
-            .unwrap_err();
-        assert!(err.contains("no office parser"), "{err}");
     }
 
     /// A workbook of pure numbers has no shared-string table at all.
@@ -1357,6 +1228,21 @@ mod tests {
             )],
         );
         assert_eq!(extract_with(&p, Parser::Xlsx).unwrap(), "7 \n");
+    }
+
+    /// A worker's scratch keeps its string table's slots from file to file,
+    /// but never a string.
+    #[test]
+    fn a_workbook_never_reads_the_last_ones_shared_strings() {
+        let sheet = one_row("<c t=\"s\"><v>0</v></c><c><v>7</v></c>");
+        let sheet = ("xl/worksheets/sheet1.xml", sheet.as_str());
+        let table = ("xl/sharedStrings.xml", "<sst><si><t>theirs</t></si></sst>");
+        let with = container("xlsx-with-table", "xlsx", &[table, sheet]);
+        let without = container("xlsx-without-table", "xlsx", &[sheet]);
+        let mut scratch = scratch();
+        let mut read = |path: &Path| extract(path, Parser::Xlsx, &mut scratch).unwrap();
+        assert_eq!(read(&with), "theirs 7 \n");
+        assert_eq!(read(&without), "7 \n");
     }
 
     #[test]
@@ -1498,33 +1384,32 @@ mod tests {
     }
 
     /// Every name an office suite writes, sniffed as the walk sniffs it, names
-    /// a MIME whose parser is that format's. A name sniffed to a MIME this
-    /// extractor does not claim is never offered to it, and a wrong parser
-    /// fails the file; either way, at either end, nothing says so.
+    /// a MIME whose parser is that format's. A name sniffed to a MIME nothing
+    /// claims is never extracted, and a wrong parser fails the file; either
+    /// way, at either end, nothing says so.
     #[test]
     fn every_office_name_reaches_its_parser() {
-        let names: &[(Parser, &[&str])] = &[
-            (Parser::Docx, &["docx", "docm", "dotx", "dotm"]),
-            (Parser::Xlsx, &["xlsx", "xlsm", "xltx", "xltm"]),
+        use Format::{Office, Ole};
+        let names: &[(Format, &[&str])] = &[
+            (Office(Parser::Docx), &["docx", "docm", "dotx", "dotm"]),
+            (Office(Parser::Xlsx), &["xlsx", "xlsm", "xltx", "xltm"]),
             (
-                Parser::Pptx,
+                Office(Parser::Pptx),
                 &["pptx", "pptm", "ppsx", "ppsm", "potx", "potm"],
             ),
-            (Parser::OdfText, &["odt", "ott", "odp", "otp"]),
-            (Parser::OdfSheet, &["ods", "ots"]),
-            (Parser::Doc, &["doc", "dot", "wbk", "wiz"]),
-            (Parser::Xls, &["xls", "xlt", "xla", "xlk"]),
-            (Parser::Ppt, &["ppt", "pps", "pot", "ppa", "pwz"]),
+            (Office(Parser::OdfText), &["odt", "ott", "odp", "otp"]),
+            (Office(Parser::OdfSheet), &["ods", "ots"]),
+            (Ole(ole::Parser::Doc), &["doc", "dot", "wbk", "wiz"]),
+            (Ole(ole::Parser::Xls), &["xls", "xlt", "xla", "xlk"]),
+            (Ole(ole::Parser::Ppt), &["ppt", "pps", "pot", "ppa", "pwz"]),
         ];
         for (expected, extensions) in names {
             for ext in *extensions {
                 let named = std::path::PathBuf::from(format!("probe.{ext}"));
                 let mime = crate::mime::guess_mime_from_head(&named, b"")
                     .unwrap_or_else(|| panic!(".{ext} is sniffed as nothing at all"));
-                // Lowercased the way the registry lowercases before dispatch:
-                // the registered spelling is `macroEnabled`.
                 assert_eq!(
-                    parser_for(&mime.to_ascii_lowercase()),
+                    format_of(mime),
                     Some(*expected),
                     ".{ext} is sniffed as {mime}"
                 );
@@ -1539,8 +1424,7 @@ mod tests {
         let p = container("docx-bak", "bak", &[("word/document.xml", DOCX_BODY)]);
         let head = std::fs::read(&p).unwrap();
         let mime = crate::mime::guess_mime_from_head(&p, &head).unwrap();
-        let text = crate::extract::Registry::default_set()
-            .extract_to_string(&p, mime, &crate::config::Config::default())
+        let text = extract_to_string(&p, mime, &crate::config::Config::default())
             .unwrap()
             .unwrap_or_else(|| panic!("sniffed as {mime}, which nothing claims"));
         assert_eq!(text, "Helloworld\nSecond\n");
@@ -1554,7 +1438,6 @@ mod tests {
         let text = b"msgid \"\"\nmsgstr \"\"\n\"Project-Id-Version: x\\n\"\n";
         let mime = crate::mime::guess_mime_from_head(Path::new("messages.pot"), text);
         assert_eq!(mime, Some("text/plain"));
-        assert!(!OfficeExtractor.supports("text/plain"));
     }
 
     /// A self-closed `<text:p/>` has no `End` to hang the break on.
@@ -1904,9 +1787,7 @@ mod tests {
                 ("word/footnotes.xml", DOCX_FOOTNOTES),
             ],
         );
-        let mut out = String::new();
-        let file = File::open(&p).unwrap();
-        extract_document(file, Parser::Docx, &mut out, &mut limited(4096)).unwrap();
+        let out = extract(&p, Parser::Docx, &mut limited(4096)).unwrap();
         assert!(!out.contains("Footnote"), "read past the text limit");
     }
 
@@ -1938,7 +1819,7 @@ mod tests {
     #[test]
     fn a_member_cut_mid_tag_by_the_inflate_cap_keeps_its_text() {
         let scratch = limited(4096);
-        let cap = scratch.limits().inflate;
+        let cap = scratch.limits.inflate;
         let mut body = String::from("<w:document><w:body><w:p><w:r><w:t>kept</w:t></w:r></w:p>");
         while body.len() < cap - 16 {
             body.push_str("<w:x/>");
@@ -1955,7 +1836,7 @@ mod tests {
     #[test]
     fn a_member_cut_mid_character_keeps_its_text() {
         let scratch = limited(4096);
-        let cap = scratch.limits().inflate;
+        let cap = scratch.limits.inflate;
         let mut body = String::from(
             "<w:document><w:body><w:p><w:r><w:t>kept</w:t></w:r></w:p><w:p><w:r><w:t>",
         );
@@ -1976,7 +1857,7 @@ mod tests {
     #[test]
     fn an_ods_of_numbers_past_the_cap_keeps_its_text() {
         let scratch = limited(8192);
-        let cap = scratch.limits().inflate;
+        let cap = scratch.limits.inflate;
         let mut body = String::from(
             "<office:document-content><office:body><office:spreadsheet>\
              <table:table><table:table-row>",
@@ -2017,7 +1898,7 @@ mod tests {
     #[test]
     fn a_sheet_cut_by_the_cap_keeps_earlier_sheets() {
         let scratch = limited(4096);
-        let cap = scratch.limits().inflate;
+        let cap = scratch.limits.inflate;
         let inline =
             |text: &str| one_row(&format!("<c t=\"inlineStr\"><is><t>{text}</t></is></c>"));
         let mut long = String::from("<worksheet><sheetData>");

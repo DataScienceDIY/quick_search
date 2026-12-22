@@ -17,33 +17,14 @@
 //! checkpoints as a default-config run does, at `maximum_wal_size` (2 GiB;
 //! less on a volume with under ~8 GiB free).
 //!
-//! # Settled: FTS5 record size
+//! # Settled
 //!
-//! SQLCipher reserves part of every page for its IV and any authenticator, so
-//! a keyed page holds `page − reserve − 35` bytes inline. FTS5's default
-//! record of 4050 fits a plain 4096-byte page; under an 80-byte HMAC-SHA512
-//! reserve it missed by 71 bytes and sent every full leaf to an overflow page.
-//! `fts_pgsz_for` derives the record from the page size and reserve, which
-//! keeps the miss at zero at every page size. Measured at 120k files before
-//! the derivation existed; keyed figures predate `HMAC_MODE = Off` (see
-//! `db::schema::HMAC_MODE`):
-//!
-//! | | plain 4050 | plain shipped | keyed 4050 | keyed shipped |
-//! |---|---|---|---|---|
-//! | bulk write | 3.87 s | 4.04 s | 7.34 s | 7.13 s |
-//! | size | 156.4 MiB | 156.4 MiB | **170.2 MiB** | **159.1 MiB** |
-//! | fts overflow pages | 0 | 0 | **27381** | 0 |
-//! | cold `chalcedony` | 11.35 ms | 11.37 ms | 29.91 ms | 29.57 ms |
-//! | warm `chalcedony` | 9.29 ms | 9.24 ms | 9.41 ms | 9.27 ms |
-//!
-//! A disk-space fix (1.089x → 1.011x encrypted-over-plain), not a speed fix:
-//! both indexing and search moved less than the harness's own noise floor.
-//! `tests/encrypted_size.rs` gates the size half, so this bench does not
-//! re-measure it.
-//!
-//! # Settled: database page size
-//!
-//! 8192; `db::schema::PAGE_SIZE` holds the sweep and the reasoning.
+//! The page is 8192 bytes; `db::schema::PAGE_SIZE` holds the reasoning. The
+//! FTS5 record size follows from it and from SQLCipher's reserve
+//! (`db::schema::fts_pgsz_for`): a record that misses the inline limit of
+//! `page − reserve − 35` bytes sends every full leaf to an overflow page, which
+//! once made a keyed index 1.09x the plain one. That is a disk-space fix, not
+//! a speed fix, and `tests/encrypted_size.rs` gates it.
 //!
 //! # Reading it
 //!

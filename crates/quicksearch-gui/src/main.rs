@@ -113,27 +113,8 @@ fn hand_over(mut ask: impl FnMut() -> Signal, tries: u32, pause: Duration) -> bo
 }
 
 fn main() {
-    // An extraction sandbox child, before stdio, logging or a window: its
-    // stdout is the parent's pipe.
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|a| a == sandbox::SANDBOX_FLAG)
-    {
-        std::process::exit(sandbox::sandbox_child_main(std::env::args_os().skip(2)));
-    }
-    // Every PDF, audio and legacy Office file this process parses goes to
-    // such a child. On Linux through /proc/self/exe, which names this image
-    // even once an upgrade has replaced the file on disk. In an AppImage that
-    // is the binary inside the mounted image, and deliberately not $APPIMAGE
-    // (`platform::launched_exe`): running the .AppImage would mount the image
-    // again for every file. The mount lasts as long as this process, which
-    // no child outlives.
-    #[cfg(target_os = "linux")]
-    sandbox::enable_sandbox(std::path::PathBuf::from("/proc/self/exe"));
-    #[cfg(not(target_os = "linux"))]
-    if let Ok(exe) = std::env::current_exe() {
-        sandbox::enable_sandbox(exe);
-    }
+    // First, before stdio, logging or a window: it may not return.
+    sandbox::run_child_or_enable();
 
     // Before anything prints: printing without a stdio handle panics rather
     // than failing quietly.
@@ -201,7 +182,7 @@ fn main() {
                 "QuickSearch is already running{}.\n\nOnly one window can use \
                  the index at a time. Switch to the running window, or close \
                  it and try again.",
-                app::held_by(pid)
+                format::held_by(pid)
             );
             eprintln!("{}", msg);
             // Launched from a desktop icon, nothing watches stderr; show a dialog.

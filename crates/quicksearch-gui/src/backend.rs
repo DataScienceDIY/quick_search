@@ -19,15 +19,15 @@ use quicksearch_core::search::{
 use quicksearch_core::shutdown;
 use quicksearch_core::verify::{verify_identical, VerifyUpdate};
 
-/// A duplicate group being read through. The thread is detached; cancelling
-/// is just raising the flag, noticed between chunks.
-pub struct VerifyJob {
-    pub rx: mpsc::Receiver<VerifyUpdate>,
+/// Work on a detached thread: what it sends back, and the flag that cuts it
+/// short, noticed between files or chunks.
+pub struct Job<T> {
+    pub rx: mpsc::Receiver<T>,
     cancel: Arc<AtomicBool>,
 }
 
-impl VerifyJob {
-    pub fn cancel(&self) {
+impl<T> Job<T> {
+    fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
@@ -38,21 +38,6 @@ pub struct DupScan {
     /// The fetch came back full at this many groups, so the index may hold
     /// more. Taken before the tail check, which can leave fewer listed.
     pub limited_to: Option<u32>,
-}
-
-/// A duplicates scan in flight. It sends one answer, once the tail check is
-/// done, so no group reaches the tab on its head hash alone. Cancelling drops
-/// the members the tail check has not reached, so an answer about to be
-/// discarded lands sooner.
-pub struct DupJob {
-    pub rx: mpsc::Receiver<Result<DupScan, String>>,
-    cancel: Arc<AtomicBool>,
-}
-
-impl DupJob {
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
 }
 
 /// Duplicate groups a scan is asked for. Every group listed costs one row
@@ -75,10 +60,10 @@ pub struct Backend {
     pub coordinator: Arc<IndexCoordinator>,
     pub search: Option<SearchService>,
     pub search_rx: mpsc::Receiver<SearchUpdate>,
-    pub dup_job: Option<DupJob>,
-    pub verify_job: Option<VerifyJob>,
-    /// Watches the on-screen results; `None` only after [`Backend::shutdown`].
-    pub live: Option<LiveWatcher>,
+    pub dup_job: Option<Job<Result<DupScan, String>>>,
+    pub verify_job: Option<Job<VerifyUpdate>>,
+    /// Watches the on-screen results.
+    live: LiveWatcher,
     /// The current watch's updates ([`LiveWatcher::watch`]); `None` while
     /// nothing is watched. Replaced or taken, it drops whatever the previous
     /// watch had not delivered, so no update lands on rows it was not for.
@@ -86,26 +71,6 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// Delete the index and rebuild it. The search connection needs no
-    /// release here: the delete has it let go first (`db::hold_index`). A
-    /// running duplicates scan holds the file too, with nothing to release
-    /// it; on Windows the delete waits for it to finish, within the
-    /// coordinator's stop grace.
-    pub fn rebuild_index(&self) {
-        self.coordinator.rebuild_index();
-    }
-
-    /// Delete the index without rebuilding; see [`Backend::rebuild_index`].
-    pub fn clear_index(&self) {
-        self.coordinator.clear_index();
-    }
-
-    /// Delete the index and start nothing until [`Backend::rebuild_index`];
-    /// the receiver gets the outcome. See [`IndexCoordinator::delete_index`].
-    pub fn delete_index(&self) -> mpsc::Receiver<Result<(), String>> {
-        self.coordinator.delete_index()
-    }
-
     pub fn start(config: &Config, ctx: egui::Context) -> Result<Backend, String> {
         // eframe is reactive: a run the coordinator schedules on its own
         // would sit unseen behind a settled window until the pointer moved.
@@ -133,7 +98,7 @@ impl Backend {
             search_rx,
             dup_job: None,
             verify_job: None,
-            live: Some(live),
+            live,
             live_rx: None,
         })
     }
@@ -145,31 +110,22 @@ impl Backend {
         mut targets: Vec<quicksearch_core::live::Target>,
         config: &Config,
     ) {
-        let Some(live) = &self.live else { return };
         // The one file the watcher must never open is the index itself:
         // closing a descriptor on it cancels SQLite's locks process-wide. A
         // row for it from an older build can still be on screen.
         targets.retain(|t| !config.is_index_file(std::path::Path::new(&t.path)));
         self.live_rx = if targets.is_empty() {
-            live.clear();
+            self.live.clear();
             None
         } else {
-            Some(live.watch(query, targets, config))
+            Some(self.live.watch(query, targets, config))
         };
-    }
-
-    /// Bring the index in line with paths the live watcher just read, so it
-    /// does not drift from what is on screen.
-    pub fn reindex_live_paths(&self, paths: Vec<PathBuf>) {
-        self.coordinator.update_paths(paths);
     }
 
     /// Drop every watch, and with them every undelivered update.
     pub fn clear_live(&mut self) {
         self.live_rx = None;
-        if let Some(live) = &self.live {
-            live.clear();
-        }
+        self.live.clear();
     }
 
     /// `None` only after [`Backend::shutdown`].
@@ -196,13 +152,12 @@ impl Backend {
     }
 
     /// Compare every member against the first, byte for byte, on a worker
-    /// thread. Replaces any run already going.
-    pub fn start_verify(&mut self, mut paths: Vec<PathBuf>, config: &Config, ctx: egui::Context) {
+    /// thread. Replaces any run already going. The verdicts come back in the
+    /// order of `paths`, which must not name an index file.
+    pub fn start_verify(&mut self, paths: Vec<PathBuf>, ctx: egui::Context) {
         if let Some(job) = &self.verify_job {
             job.cancel();
         }
-        // See `watch_live` for why the index must not be opened.
-        paths.retain(|p| !config.is_index_file(p));
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -214,7 +169,7 @@ impl Backend {
                 ctx.request_repaint();
             });
         });
-        self.verify_job = Some(VerifyJob { rx, cancel });
+        self.verify_job = Some(Job { rx, cancel });
     }
 
     pub fn cancel_verify(&mut self) {
@@ -232,16 +187,16 @@ impl Backend {
         if let Some(search) = self.search.take() {
             search.shutdown();
         }
-        if let Some(mut live) = self.live.take() {
-            live.stop();
-        }
+        self.live.stop();
         self.coordinator.shutdown();
     }
 }
 
-/// Run [`scan_duplicates`] on a thread of its own, which sends its answer and
-/// nothing else.
-fn spawn_dup_scan(config: Config, limit: u32, ctx: egui::Context) -> DupJob {
+/// Run [`scan_duplicates`] on a thread of its own. It sends one answer, once
+/// the tail check is done, so no group reaches the tab on its head hash alone.
+/// Cancelling drops the members the tail check has not reached, so an answer
+/// about to be discarded lands sooner.
+fn spawn_dup_scan(config: Config, limit: u32, ctx: egui::Context) -> Job<Result<DupScan, String>> {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
@@ -249,7 +204,7 @@ fn spawn_dup_scan(config: Config, limit: u32, ctx: egui::Context) -> DupJob {
         let _ = tx.send(scan_duplicates(&config, limit, &worker_cancel));
         ctx.request_repaint();
     });
-    DupJob { rx, cancel }
+    Job { rx, cancel }
 }
 
 /// One duplicates scan, as its thread runs it: the `limit` groups wasting the
@@ -316,6 +271,7 @@ mod tests {
                 config.paths.indexing_paths.clone(),
                 config.paths.database_path.clone(),
                 config.clone(),
+                false,
             )
             .unwrap();
         wait_for("the run to end", Duration::from_secs(120), || {

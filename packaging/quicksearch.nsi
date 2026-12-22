@@ -20,7 +20,7 @@
 !endif
 
 Unicode true
-; The payload is two ~20 MB binaries; solid LZMA is worth the compression time.
+; The payload is two large binaries; solid LZMA is worth the compression time.
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
@@ -184,7 +184,7 @@ Section "Start Menu shortcut" SecStartMenu
     ; the Windows 10/11 Start menu, and the uninstaller lives in Add/Remove
     ; Programs rather than next to it.
     ; --toggle hands the activation straight to a running window, where a
-    ; bare launch would first load the config and try the index lock.
+    ; bare launch would first try the index lock.
     CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\quicksearch.exe" "--toggle" "$INSTDIR\quicksearch.ico"
 SectionEnd
 
@@ -192,7 +192,7 @@ Section "Search hotkey (Ctrl+Shift+F)" SecHotkey
     ; The .lnk "shortcut key" field is the only thing on Windows that binds a
     ; key to a command, and it is what makes the shortcut work while
     ; QuickSearch is closed - nothing an application registers for itself can
-    ; fire when it is not running. Windows only honours the field on a
+    ; fire when it is not running. Windows only honors the field on a
     ; shortcut in the Start menu or on the desktop. Modifier combinations
     ; like Ctrl+Shift are accepted as-is; only a bare key gets Ctrl+Alt added
     ; for it. Ctrl+Shift+F matches the in-application default, which answers

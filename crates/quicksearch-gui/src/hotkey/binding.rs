@@ -14,7 +14,7 @@ use egui::Key;
 type KeyRow = (Key, &'static str, &'static str, u32);
 
 /// One row per bindable key. Printable keys' Qt values are their uppercase
-/// ASCII; named keys are Qt's `0x0100_00xx` block. Keys egui synthesises from
+/// ASCII; named keys are Qt's `0x0100_00xx` block. Keys egui synthesizes from
 /// a character (`Plus`, `Colon`, …) are left out: they are the shifted face
 /// of a key that already has a row, and binding both would register the same
 /// physical press under two names.

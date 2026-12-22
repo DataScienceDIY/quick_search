@@ -183,14 +183,18 @@ const OTHER_TABS: [(&str, &str); 4] = [
         "Duplicates",
         "groups of files that are probably copies; verify before deleting",
     ),
-    ("Logs", "warnings from indexing"),
+    (
+        "Logs",
+        "what each indexing run did, which kinds of file had text it could not \
+         read and why, and warnings",
+    ),
     (
         "Settings",
         "every setting in one place; hover any control for what it does",
     ),
 ];
 
-/// `(stage, tier, what)`. Each chip wears the Rank column's colour for the
+/// `(stage, tier, what)`. Each chip wears the Rank column's color for the
 /// *first* cascade stage its tier covers (see the rank table in
 /// `search::cascade`): exact name 1–2, name contains 3–4, text inside 5–6,
 /// fuzzy 7–8, path 9–11.
@@ -244,7 +248,7 @@ fn ranking_section(ui: &mut egui::Ui) {
                         .strong()
                         .background_color(crate::color::rank_tier_color(stage))
                         // The same near-black the Search tab's chips carry,
-                        // which every ramp colour holds contrast against.
+                        // which every ramp color holds contrast against.
                         .color(egui::Color32::from_rgb(32, 32, 32)),
                 );
                 cell(ui, prose, what);
@@ -253,7 +257,7 @@ fn ranking_section(ui: &mut egui::Ui) {
         });
     ui.add_space(6.0);
     ui.label(
-        "The Rank column shows each result's tier, coloured from blue for a \
+        "The Rank column shows each result's tier, colored from blue for a \
          close match to red for a distant one. Sorting by another column sets \
          this order aside until you sort by Rank again.",
     );
@@ -481,7 +485,7 @@ const CELL_SPACING: f32 = 14.0;
 /// A prose cell in a child `Ui` of exactly `width` and exactly the wrapped
 /// text's height. The fixed width keeps `Grid`'s default `Extend` wrap from
 /// widening the whole tab, and a wrapped `Label` from shrinking its column to
-/// a ribbon. The measured height keeps `Grid` from centring a zero-height box
+/// a ribbon. The measured height keeps `Grid` from centering a zero-height box
 /// on the row's midpoint, which would put the text half a row below its
 /// stripe.
 fn cell(ui: &mut egui::Ui, width: f32, text: impl Into<egui::WidgetText>) {
@@ -529,10 +533,9 @@ mod tests {
         (ctx, out)
     }
 
-    /// The Help tab is the largest block of prose in the app and the only tab
-    /// with no other test, which makes it the widest net for the one thing
-    /// dropping egui's emoji faces could break: a character with no glyph,
-    /// painted as `◻`.
+    /// The Help tab is the largest block of prose in the app, which makes it
+    /// the widest net for the one thing dropping egui's emoji faces could
+    /// break: a character with no glyph, painted as `◻`.
     #[test]
     fn the_help_tab_paints_no_missing_glyphs() {
         let (ctx, out) = render(1000.0, 900.0);
@@ -595,7 +598,7 @@ mod tests {
         }
     }
 
-    /// Every tier chip wears the Rank column's own colour for its first
+    /// Every tier chip wears the Rank column's own color for its first
     /// cascade stage: the chips exist to demonstrate the blue-to-red ramp the
     /// paragraph under the table describes.
     #[test]
@@ -611,19 +614,19 @@ mod tests {
             let color = crate::color::rank_tier_color(stage);
             assert!(
                 backgrounds.contains(&color),
-                "no chip painted in stage {}'s colour {:?}",
+                "no chip painted in stage {}'s color {:?}",
                 stage,
                 color
             );
         }
     }
 
-    /// A table cell allocated with no height of its own is centred on its
+    /// A table cell allocated with no height of its own is centered on its
     /// row's midpoint by `Grid` and then laid out downward from there, which
     /// leaves every prose column half a row below its key. Also what `cell`'s
     /// measured height is for.
     #[test]
-    fn both_halves_of_a_table_row_share_a_centre_line() {
+    fn both_halves_of_a_table_row_share_a_center_line() {
         let (_, out) = render(1000.0, 4000.0);
         // One single-line and one wrapping row from each striped table: the
         // offset is half the row's height, so a wrapping row misses by twice
@@ -642,7 +645,7 @@ mod tests {
             let prose_rect = crate::test_ui::painted_rect(&out, prose);
             assert!(
                 (key_rect.center().y - prose_rect.center().y).abs() < 1.0,
-                "{:?} is centred at {} but {:?} at {}",
+                "{:?} is centered at {} but {:?} at {}",
                 key,
                 key_rect.center().y,
                 prose,

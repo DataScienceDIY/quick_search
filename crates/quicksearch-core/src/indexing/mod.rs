@@ -1,10 +1,9 @@
-//! The indexing service: one writer loop fed by per-root
-//! walk/extract pipelines, plus the command thread that owns it.
+//! The indexing service: one writer loop fed by per-root walk/extract
+//! pipelines, on a thread of its own per run.
 
-use rusqlite::Connection;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,9 +29,7 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// What a run is doing before its first file is walked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepStep {
-    /// Waiting on the previous run's thread to wind down.
-    PreviousRun,
-    /// [`db::open_or_recreate`]: schema migration and WAL recovery.
+    /// [`db::open_or_recreate`]: WAL recovery, or a wipe and a new schema.
     OpeningIndex,
     /// Re-testing stored rows against a configuration that changed since the last run.
     Reconciling(ReconcileProgress),
@@ -59,47 +56,21 @@ pub enum IndexingStatus {
         maintenance: Option<MaintenanceStep>,
     },
     Stopping,
-    /// Compacting and re-analysing the index after a run. Holds the database:
+    /// Compacting and re-analyzing the index after a run. Holds the database:
     /// the single-writer rule applies until this clears.
     Optimizing,
     Error(String),
 }
 
-/// One setting whose stored (index-build-time) value differs from the current
-/// config. List values are newline-joined; display them as multi-line columns.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigChange {
-    pub key: String,
-    pub stored: String,
-    pub current: String,
-}
-
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone)]
-pub enum IndexingCommand {
-    Start {
-        paths: Vec<String>,
-        db_path: String,
-        config: Config,
-    },
-    /// Stop the run of this number ([`IndexingService::start_indexing`]
-    /// counts them) and no other. Untagged, one sent while idle and handled
-    /// once the next start had claimed `Preparing` left that run reading
-    /// `Stopping`, beyond the reach of any later stop.
-    Stop(u64),
-}
-
 pub struct IndexingService {
     status: Arc<Mutex<IndexingStatus>>,
-    /// The latest run's number, bumped by each claim under the `status`
-    /// lock, which the stop handler holds while it compares.
-    run: Arc<AtomicU64>,
-    command_tx: mpsc::Sender<IndexingCommand>,
-    db_connection: Arc<Mutex<Option<Arc<Mutex<Connection>>>>>,
+    /// Tells the run under way to end. Written only under the `status` lock,
+    /// so a stop reaches the run it was aimed at and never the next one.
+    stop_flag: Arc<AtomicBool>,
     /// The long statement a run is inside, if any: the prologue's reconcile
-    /// scan or the epilogue's VACUUM, never both, so one slot serves both.
+    /// scan, a tail checkpoint, the per-root counts or the epilogue's VACUUM.
+    /// The steps never overlap, so one slot serves them all.
     interrupt: Arc<db::InterruptSlot>,
-    _handle: thread::JoinHandle<()>,
 }
 
 /// `indexing.root_workers` rekeyed from the spellings the user typed to the
@@ -113,57 +84,38 @@ fn resolved_root_workers(config: &Config) -> HashMap<String, usize> {
 
 impl IndexingService {
     pub fn new() -> Self {
-        let status = Arc::new(Mutex::new(IndexingStatus::Idle));
-        let run = Arc::new(AtomicU64::new(0));
-        let (command_tx, command_rx) = mpsc::channel();
-        let db_connection = Arc::new(Mutex::new(None));
-        let interrupt: Arc<db::InterruptSlot> = Arc::new(db::InterruptSlot::default());
-
-        let handle = {
-            let (status, run, db_connection, interrupt) = (
-                status.clone(),
-                run.clone(),
-                db_connection.clone(),
-                interrupt.clone(),
-            );
-            thread::spawn(move || {
-                Self::indexing_thread(status, run, command_rx, db_connection, interrupt);
-            })
-        };
-
         IndexingService {
-            status,
-            run,
-            command_tx,
-            db_connection,
-            interrupt,
-            _handle: handle,
+            status: Arc::new(Mutex::new(IndexingStatus::Idle)),
+            stop_flag: Arc::default(),
+            interrupt: Arc::default(),
         }
     }
 
-    /// Cut short the long statement a run is inside: an
-    /// [`IndexingStatus::Optimizing`] VACUUM or the prologue's reconcile scan.
-    /// Stop does *not* reach the VACUUM; an interrupted statement rolls back.
-    /// One call reaches only the statement running now:
-    /// [`Self::delete_index_for_rebuild`] repeats it until the run is idle,
-    /// for at most [`STOP_GRACE`].
+    /// Cut short the long statement a run is inside: the prologue's reconcile
+    /// scan, a tail checkpoint, the per-root counts or an
+    /// [`IndexingStatus::Optimizing`] VACUUM. Stop does *not* reach the
+    /// VACUUM; an interrupted statement rolls back. One call reaches only the
+    /// statement running now: [`Self::delete_index_for_rebuild`] repeats it
+    /// until the run is idle, for at most [`STOP_GRACE`].
     pub fn cancel_db_work(&self) {
         db::interrupt(&self.interrupt)
     }
 
-    /// Start indexing one or more roots; duplicates collapse to one walk.
-    /// Returns `Err` if a run is already in flight, `Optimizing` included:
-    /// that run's thread still holds the database and writes `Idle` when done.
+    /// Start indexing one or more roots; duplicates collapse to one walk. A
+    /// file that failed before is tried again once a day, or in this run with
+    /// `retry_all_failed`. Returns `Err` if a run is already in flight,
+    /// `Optimizing` included: that run's thread still holds the database and
+    /// writes `Idle` when done.
     ///
-    /// The `Idle → Preparing` transition happens here, synchronously: the
-    /// command thread cannot flip the status until it has joined the previous
-    /// run's thread, and a caller polling for the flip could start writing to
-    /// a database this run is about to reopen.
+    /// The `Idle → Preparing` transition happens here, synchronously: a caller
+    /// polling for a flip on the run's thread could start writing to a
+    /// database this run is about to reopen.
     pub fn start_indexing(
         &self,
         paths: Vec<String>,
         db_path: String,
         config: Config,
+        retry_all_failed: bool,
     ) -> Result<(), String> {
         if paths.is_empty() {
             return Err("start_indexing requires at least one path".into());
@@ -175,57 +127,86 @@ impl IndexingService {
             }
             *status = IndexingStatus::Preparing {
                 start_time: Instant::now(),
-                step: PrepStep::PreviousRun,
+                step: PrepStep::OpeningIndex,
             };
-            self.run.fetch_add(1, Ordering::SeqCst);
+            // Not on the run's thread: a stop that lands before that thread
+            // gets going would be erased.
+            self.stop_flag.store(false, Ordering::Relaxed);
         }
-        self.command_tx
-            .send(IndexingCommand::Start {
-                paths,
-                db_path,
-                config,
+
+        let (status, stop_flag, interrupt) = (
+            self.status.clone(),
+            self.stop_flag.clone(),
+            self.interrupt.clone(),
+        );
+        thread::Builder::new()
+            .spawn(move || {
+                // The run's thread: it holds the run's only write connection;
+                // a panic in the run becomes `Error`.
+                crate::platform::set_background_priority();
+                Self::run_contained(
+                    &status,
+                    || {
+                        Self::run_indexing(
+                            &status,
+                            &paths,
+                            &db_path,
+                            &stop_flag,
+                            &config,
+                            &interrupt,
+                            retry_all_failed,
+                        )
+                    },
+                    || Self::run_maintenance(&db_path, &interrupt),
+                );
+
+                // An idle point: returns what mimalloc holds of the run's
+                // freed peak; SQLite's freed caches belong to the system
+                // malloc.
+                crate::platform::release_free_heap();
             })
             .map_err(|e| {
-                // The service is gone; don't leave the status stuck on a phantom run.
+                // Don't leave the status stuck on a phantom run.
                 *crate::lock_ok(&self.status) = IndexingStatus::Idle;
-                format!("Failed to send start command: {}", e)
-            })
-    }
-
-    /// Signal a running index pass to stop without waiting. The worker notices
-    /// the flag between batches and WAL makes an unflushed exit safe. Reaches
-    /// only the run under way now, if any: never one started after.
-    pub fn request_stop(&self) {
-        let _ = self.command_tx.send(self.stop_command());
-    }
-
-    /// A [`IndexingCommand::Stop`] for the latest run.
-    fn stop_command(&self) -> IndexingCommand {
-        IndexingCommand::Stop(self.run.load(Ordering::SeqCst))
-    }
-
-    pub fn stop_indexing(&self) -> Result<(), String> {
-        self.command_tx
-            .send(self.stop_command())
-            .map_err(|e| format!("Failed to send stop command: {}", e))?;
-
-        for _ in 0..50 {
-            match self.get_status() {
-                IndexingStatus::Stopping => break,
-                // Already stopped; an error state counts as stopped.
-                IndexingStatus::Idle | IndexingStatus::Error(_) => return Ok(()),
-                _ => thread::sleep(Duration::from_millis(100)),
-            }
-        }
-
-        if let Some(db_conn_arc) = crate::lock_ok(&self.db_connection).take() {
-            let conn = crate::lock_ok(&db_conn_arc);
-            if let Err(e) = crate::db::repo::checkpoint_truncate(&conn) {
-                crate::log_warn!("{}", e);
-            }
-        }
-
+                format!("Failed to start the indexing thread: {}", e)
+            })?;
         Ok(())
+    }
+
+    /// Signal the run under way, if any, to stop, without waiting for it to
+    /// end. The worker notices the flag between batches and WAL makes an
+    /// unflushed exit safe.
+    pub fn request_stop(&self) {
+        {
+            let mut status = crate::lock_ok(&self.status);
+            if !matches!(
+                *status,
+                IndexingStatus::Preparing { .. } | IndexingStatus::Running { .. }
+            ) {
+                return;
+            }
+            *status = IndexingStatus::Stopping;
+            self.stop_flag.store(true, Ordering::Relaxed);
+            // The flag alone only stops the *next* statement; the prologue's
+            // reconcile can be inside one for minutes.
+            db::interrupt(&self.interrupt);
+        }
+        // Nor does it reach a sandbox child mid-parse. After the flag, so a
+        // worker whose kill mark is newer than this kill sees the flag instead
+        // (`extract::sandbox::KillMark`).
+        crate::extract::sandbox::kill_sandbox_children();
+    }
+
+    /// [`Self::request_stop`], then up to 5 s for an optimize pass, which no
+    /// stop reaches, to end. A stopping run is not waited for.
+    pub fn stop_indexing(&self) {
+        self.request_stop();
+        for _ in 0..50 {
+            if !matches!(self.get_status(), IndexingStatus::Optimizing) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Publish a failure that happened *outside* a run, so the status bar
@@ -282,17 +263,16 @@ impl IndexingService {
         }
     }
 
-    /// Check if configuration changes require index recreation. A pure *read*
-    /// that never wipes; a missing or incompatible DB means nothing to validate.
+    /// What `config` asks for that only a rebuild can apply. A pure *read*
+    /// that never wipes; a missing or incompatible DB has nothing to differ.
     pub fn check_config_validation(
         &self,
         db_path: &str,
         config: &Config,
-        roots: &[String],
-    ) -> Result<Option<Vec<ConfigChange>>, String> {
+    ) -> Result<Vec<db::ConfigChange>, String> {
         match db::open_existing(db_path, false) {
-            Ok(conn) => Self::validate_config(&conn, config, roots),
-            Err(_) => Ok(None),
+            Ok(conn) => db::rebuild_changes(&conn, &config.processing),
+            Err(_) => Ok(Vec::new()),
         }
     }
 
@@ -308,9 +288,8 @@ impl IndexingService {
     /// stop and the delete together.
     fn delete_index_within(&self, db_path: &str, deadline: Instant) -> Result<(), String> {
         self.request_stop();
-        // An error state counts as stopped. Once idle the run has released
-        // `db_connection` too: it empties the slot before it publishes
-        // `Error`, `Optimizing` or `Idle`.
+        // An error state counts as stopped. Once idle the run has closed its
+        // connections too: each goes before the status that follows it.
         while self.is_active() {
             // Every round, not once: maintenance can arm a checkpoint, CREATE
             // INDEX or VACUUM after the last cancel, the stop flag reaches
@@ -331,92 +310,6 @@ impl IndexingService {
         db::open::remove_index_files_until(std::path::Path::new(db_path), deadline)
     }
 
-    fn indexing_thread(
-        status: Arc<Mutex<IndexingStatus>>,
-        latest_run: Arc<AtomicU64>,
-        command_rx: mpsc::Receiver<IndexingCommand>,
-        db_connection: Arc<Mutex<Option<Arc<Mutex<Connection>>>>>,
-        interrupt: Arc<db::InterruptSlot>,
-    ) {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let mut indexing_handle: Option<thread::JoinHandle<()>> = None;
-
-        while let Ok(command) = command_rx.recv() {
-            match command {
-                IndexingCommand::Start {
-                    paths,
-                    db_path,
-                    config,
-                } => {
-                    // `start_indexing` already claimed the status; nothing to re-check.
-                    if let Some(handle) = indexing_handle.take() {
-                        let _ = handle.join();
-                    }
-
-                    stop_flag.store(false, Ordering::Relaxed);
-
-                    let (status, stop_flag, db_connection, interrupt) = (
-                        status.clone(),
-                        stop_flag.clone(),
-                        db_connection.clone(),
-                        interrupt.clone(),
-                    );
-                    indexing_handle = Some(thread::spawn(move || {
-                        // The run's thread: it holds the run's only write
-                        // connection; a panic in the run becomes `Error`.
-                        crate::platform::set_background_priority();
-                        Self::run_contained(
-                            &status,
-                            &db_connection,
-                            || {
-                                Self::run_indexing(
-                                    &status,
-                                    &paths,
-                                    &db_path,
-                                    &stop_flag,
-                                    &config,
-                                    &db_connection,
-                                    &interrupt,
-                                )
-                            },
-                            || Self::run_maintenance(&db_path, &interrupt),
-                        );
-
-                        // An idle point: returns what mimalloc holds of the
-                        // run's freed peak; SQLite's freed caches belong to
-                        // the system malloc.
-                        crate::platform::release_free_heap();
-                    }));
-                }
-                IndexingCommand::Stop(run) => {
-                    let mut guard = crate::lock_ok(&status);
-                    if run == latest_run.load(Ordering::SeqCst)
-                        && matches!(
-                            *guard,
-                            IndexingStatus::Preparing { .. } | IndexingStatus::Running { .. }
-                        )
-                    {
-                        *guard = IndexingStatus::Stopping;
-                        stop_flag.store(true, Ordering::Relaxed);
-                        // The flag alone only stops the *next* statement; the
-                        // prologue's reconcile can be inside one for minutes.
-                        db::interrupt(&interrupt);
-                        drop(guard);
-                        // Nor does it reach a sandbox child mid-parse. After
-                        // the flag, so a worker whose kill mark is newer than
-                        // this kill sees the flag instead
-                        // (`extract::sandbox::KillMark`).
-                        crate::extract::sandbox::kill_sandbox_children();
-                    }
-                }
-            }
-        }
-
-        if let Some(handle) = indexing_handle {
-            let _ = handle.join();
-        }
-    }
-
     /// A claimed run to its end: `run`, then, once it returns `Ok`,
     /// `maintain` under `Optimizing`, then the status the run leaves. A panic
     /// in `run` becomes `Error`, as any failed run does; one in `maintain` is
@@ -424,16 +317,11 @@ impl IndexingService {
     /// would leave the status in flight for good, refusing every later start.
     fn run_contained(
         status: &Mutex<IndexingStatus>,
-        db_connection: &Mutex<Option<Arc<Mutex<Connection>>>>,
         run: impl FnOnce() -> Result<(), String>,
         maintain: impl FnOnce(),
     ) {
         let result = crate::contained(run)
             .unwrap_or_else(|m| Err(format!("indexing stopped unexpectedly: {}", m)));
-
-        // Released before maintenance, which opens its own connection.
-        *crate::lock_ok(db_connection) = None;
-
         match result {
             Err(e) => *crate::lock_ok(status) = IndexingStatus::Error(e),
             // Stopped runs included: a cut-short run still leaves a log to land.
@@ -448,9 +336,9 @@ impl IndexingService {
     }
 
     /// Optimize the index once a run ends, completed or stopped; best-effort.
-    /// Opens its own writer on the indexer's profile, whose temporaries stay
-    /// in memory; [`db::repo::maintain`] moves them to disk for VACUUM alone.
-    /// Not cancelled by the stop flag: `interrupt` is the one way out (see
+    /// Opens its own writer, whose temporaries stay in memory;
+    /// [`db::repo::maintain`] moves them to disk for VACUUM alone. Not
+    /// cancelled by the stop flag: `interrupt` is the one way out (see
     /// [`Self::cancel_db_work`]).
     fn run_maintenance(db_path: &str, interrupt: &db::InterruptSlot) {
         let conn = match db::open_existing(db_path, true) {
@@ -473,7 +361,7 @@ impl IndexingService {
 
 impl Drop for IndexingService {
     fn drop(&mut self) {
-        let _ = self.stop_indexing();
+        self.stop_indexing();
     }
 }
 

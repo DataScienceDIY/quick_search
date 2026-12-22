@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::config::Config;
 use crate::db::repo::{self, NewFile};
-use crate::extract::{Registry, Scratch};
+use crate::extract::{self, Scratch};
 use crate::mime::{guess_mime_from_head, mime_to_type, FileType};
 
 /// One directory's indexed files, as `name -> stamp`.
@@ -98,11 +98,12 @@ pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// A SHA-256 digest, held inline rather than as a `Vec` so hashing allocates
-/// nothing per file.
-pub type FileHash = [u8; 32];
+/// The first half of a SHA-256 digest: chance never makes two of 128 bits
+/// meet, and the `files` row and its hash index each hold one. Inline rather
+/// than a `Vec`, so hashing allocates nothing per file.
+pub type FileHash = [u8; 16];
 
-/// Identify a file as `sha256(size || first hash_length bytes)`, leaving the
+/// Identify a file by `sha256(size || first hash_length bytes)`, leaving the
 /// head bytes in `head` for MIME sniffing. Head only, for indexing speed: the
 /// walk reads these bytes anyway. The cost is a collision class: same-size
 /// files with identical heads hash alike, 3.44% of 86k real files at 8 KiB
@@ -135,7 +136,11 @@ pub fn get_file_hash(
     let mut hasher = Sha256::new();
     hasher.update(size.to_le_bytes());
     hasher.update(&*head);
-    Ok((hasher.finalize().into(), meta))
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((
+        *digest.first_chunk().expect("shorter than the digest"),
+        meta,
+    ))
 }
 
 /// Run the FTS5 special command `cmd` with `value`. Best-effort: failure is
@@ -170,55 +175,21 @@ pub const FTS_DELETEMERGE: u8 = 10;
 /// Every contentless delete counts toward the write counter that drives
 /// `fts5IndexAutomerge`, and once a level passes [`FTS_DELETEMERGE`],
 /// `fts5IndexFindDeleteMerge` rewrites the whole level, inline with the scan
-/// and again as the deletes go on: the pass keeps rebuilding the index.
-///
-/// # Measurements
-///
-/// `examples/contentprobe.rs`, 40k rows of which 7,273 lose their content
-/// (6,909 of them holding a posting), chunked deletes, committing per
-/// `scope::SLICE`, each pair from one run:
-///
-/// | arm | | fts | commit | pass | + merge | misses |
-/// |---|---|---|---|---|---|---|
-/// | plain | `deletemerge` 10 | 734 ms | 96 ms | **891 ms** | 892 ms | 97,130 |
-/// | plain | `deletemerge` 0 | 86 ms | 11 ms | **141 ms** | 218 ms | 9,654 |
-/// | keyed | `deletemerge` 10 | 1174 ms | 263 ms | **1576 ms** | 1579 ms | 96,181 |
-/// | keyed | `deletemerge` 0 | 128 ms | 17 ms | **211 ms** | 373 ms | 9,476 |
-///
-/// 6.3x on the pass plain and 7.5x keyed; 4.1x and 4.2x once the trailing
-/// merge is counted. Page-cache misses fall tenfold, so the keyed arm, which
-/// decrypts and re-encrypts every such page, gains more. The index also comes
-/// out smaller (`%_data` 1,753 rows against 1,886): one merge at the end
-/// consolidates better than many mid-pass ones.
-///
-/// End to end (`scope::advance` driven to completion as the coordinator
-/// drives it, on an idle machine), this plus `scope`'s slice-long
-/// transactions and narrowed writes is worth 4.3x to 5.6x, and the ratio
-/// grows with the index because the needlessly rewritten levels grow with it:
-///
-/// | corpus | arm | before | after | |
-/// |---|---|---|---|---|
-/// | 40k | plain | 1,066 ms | **248 ms** | 4.3x |
-/// | 40k | keyed | 1,814 ms | **417 ms** | 4.4x |
-/// | 200k | plain | 4,600 ms | **925 ms** | 5.0x |
-/// | 200k | keyed | 8,598 ms | **1,530 ms** | 5.6x |
-///
-/// (The 40k pair is an A/B against a build without these changes, controlled
-/// by `contentprobe`'s `+clear(all)` stage, which reproduces the unchanged
-/// shape in the probe's own code and did not move: 1000 → 996 plain,
-/// 1801 → 1770 keyed. The 200k rows use that stage as the "before".)
+/// and again as the deletes go on: the pass keeps rebuilding the index. Of 40k
+/// rows, 7,273 losing their content (`examples/contentprobe.rs`), a pass took
+/// 141 ms instead of 891 with this, and 211 instead of 1,576 on a keyed index,
+/// which pays for every page twice. The gain grows with the index, as the
+/// rewritten levels do.
 ///
 /// Measured and not adopted: sorting each page's ids into rowid order before
-/// deleting moved nothing (898 ms against 891 plain, 1565 against 1576
-/// keyed), because FTS5 picks a tombstone page by hashing the rowid.
+/// deleting moved nothing, because FTS5 picks a tombstone page by hashing the
+/// rowid.
 ///
-/// # The pairing is load-bearing
-///
-/// `deletemerge` persists in FTS5's `%_config` shadow table, so a value left
-/// at `0` outlives the process and no later `'merge'` would reclaim a
-/// tombstone. [`fts_end_tombstone_burst`] restores it, and
-/// [`fts_begin_bulk_write`] sets it unconditionally, so the next indexing run
-/// repairs a crash between the two.
+/// The pairing is load-bearing: `deletemerge` persists in FTS5's `%_config`
+/// shadow table, so a value left at `0` outlives the process and no later
+/// `'merge'` would reclaim a tombstone. [`fts_end_tombstone_burst`] restores
+/// it, and [`fts_begin_bulk_write`] sets it unconditionally, so the next
+/// indexing run repairs a crash between the two.
 pub fn fts_begin_tombstone_burst(conn: &Connection) {
     fts_command(conn, "deletemerge", 0);
 }
@@ -226,7 +197,7 @@ pub fn fts_begin_tombstone_burst(conn: &Connection) {
 /// Rounds of [`fts_finalize_after_text_indexing`] a burst may spend
 /// consolidating before leaving the rest to the next run. The measured corpus
 /// needed three; the cap only keeps a pathological index from holding the
-/// coordinator thread indefinitely.
+/// calling thread indefinitely.
 const BURST_MERGE_ROUNDS: u32 = 8;
 
 /// Restore delete-merging, then merge to quiescence; the mirror of
@@ -236,18 +207,18 @@ const BURST_MERGE_ROUNDS: u32 = 8;
 ///
 /// Unlike [`fts_finalize_after_text_indexing`]'s single merge, which the next
 /// run finishes, this merges until nothing changes: a burst leaves a backlog
-/// several times larger than a run does (`%_data` 4,931 rows against 1,886),
-/// and the pass that built it should pay for it, not later searches. It costs
-/// 77 ms plain and 162 ms keyed against the ~750 ms and ~1,450 ms the burst
-/// saved. Quiescence is read off the `%_data` row count, because
-/// `sqlite3_changes()` after a `'merge'` stays non-zero forever
-/// (`examples/pruneprobe.rs`).
+/// several times larger than a run without one (`%_data` 4,931 rows against
+/// 1,886), and the pass that built it should pay for it, not later searches.
+/// It costs 77 ms plain and 162 ms keyed against the ~750 ms and ~1,450 ms the
+/// burst saved. Quiescence is read off FTS5's structure record, which a merge
+/// rewrites only when it changed something; `sqlite3_changes()` after a
+/// `'merge'` stays non-zero forever (`examples/pruneprobe.rs`).
 pub fn fts_end_tombstone_burst(conn: &Connection) {
     fts_command(conn, "deletemerge", FTS_DELETEMERGE.into());
-    let mut last = fts_data_rows(conn);
+    let mut last = fts_structure(conn);
     for _ in 0..BURST_MERGE_ROUNDS {
         fts_finalize_after_text_indexing(conn);
-        let now = fts_data_rows(conn);
+        let now = fts_structure(conn);
         if now == last {
             return;
         }
@@ -255,12 +226,13 @@ pub fn fts_end_tombstone_burst(conn: &Connection) {
     }
 }
 
-/// Rows in FTS5's `%_data` shadow table: how much the full-text index
-/// physically holds, tombstones and all. `None` if it cannot be read, which
-/// stops [`fts_end_tombstone_burst`]'s loop rather than spinning it.
-fn fts_data_rows(conn: &Connection) -> Option<i64> {
-    conn.query_row("SELECT COUNT(*) FROM searchabletext_data", [], |r| r.get(0))
-        .ok()
+/// FTS5's structure record (row 10 of `%_data`): every level and segment of
+/// the full-text index. One row, where counting `%_data` would read the whole
+/// index. `None` if it cannot be read, which stops
+/// [`fts_end_tombstone_burst`]'s loop rather than spinning it.
+fn fts_structure(conn: &Connection) -> Option<Vec<u8>> {
+    let sql = "SELECT block FROM searchabletext_data WHERE id = 10";
+    conn.query_row(sql, [], |r| r.get(0)).ok()
 }
 
 /// Apply the write-side FTS5 settings before a run starts writing. These set
@@ -268,14 +240,16 @@ fn fts_data_rows(conn: &Connection) -> Option<i64> {
 /// [`fts_finalize_after_text_indexing`]); `automerge` in particular must be
 /// set before the bulk load, since set at the end of a run it affects nothing.
 ///
-/// `pgsz` is not a per-run setting. Sweeping it unencrypted only ever wrote
-/// more bytes for an index the same size, so the default 4050 stands there;
-/// keyed, SQLCipher's page reserve makes 4050 a cliff, and schema creation
-/// handles that once ([`crate::db::schema::fts_pgsz_for`]).
+/// `pgsz` is not a per-run setting: it must suit the page size and reserve,
+/// so schema creation sets it once ([`crate::db::schema::fts_pgsz_for`]).
+///
+/// Nor is `hashsize` raised from its 1 MiB: 4 MiB measured 8% less CPU and 12%
+/// less log (`indexprobe cold`, 20k source files), but an index 8% larger, whose
+/// content searches ran 3–20% slower (`searchtime`).
 ///
 /// `deletemerge` is set even though this never lowers it: it gives an index
-/// whose reconcile was killed mid-burst its tombstone reclamation back (see
-/// [`fts_begin_tombstone_burst`]).
+/// whose tombstone burst a stop or a crash cut short its reclamation back
+/// (see [`fts_begin_tombstone_burst`]).
 pub fn fts_begin_bulk_write(conn: &Connection) {
     fts_command(conn, "automerge", WRITE_AUTOMERGE.into());
     fts_command(conn, "deletemerge", FTS_DELETEMERGE.into());
@@ -381,7 +355,6 @@ pub fn prepare_file_record(
     path: &str,
     meta: &std::fs::Metadata,
     config: &Config,
-    registry: &Registry,
     scratch: &mut Scratch,
 ) -> Option<OwnedNewFile> {
     if !meta.is_file() {
@@ -425,21 +398,17 @@ pub fn prepare_file_record(
 
     let needs_content = !dehydrated
         && size <= config.processing.maximum_text_file_size
-        && content_extractable(Path::new(path), mime, config, registry);
+        && content_extractable(Path::new(path), mime, config);
 
     // When the head is the whole file, an extractor that works from bytes can
     // finish the job now; otherwise the file stays pending. Size 0 is
     // excluded: procfs, sysfs and some FUSE mounts report it for files that
-    // do have content. A failure, including a panic the registry contained,
-    // also stays pending: recording one needs a file id the walk does not
-    // have.
+    // do have content. A failure, a contained panic included, also stays
+    // pending: recording one needs a file id the walk does not have.
     let inline_text = mime
         .filter(|_| needs_content && size != 0 && size <= config.processing.hash_length as u64)
         .and_then(|m| {
-            let mut text = String::new();
-            registry
-                .extract_complete_head(Path::new(path), m, head, &mut text)?
-                .ok()?;
+            let mut text = extract::extract_complete_head(Path::new(path), m, head)?.ok()?;
             safe_truncate(&mut text, config.processing.maximum_text_size);
             Some(text)
         });
@@ -454,28 +423,6 @@ pub fn prepare_file_record(
         inline_text,
         needs_content,
     })
-}
-
-/// Extract content for one pending file and record the outcome on its row
-/// ([`repo::complete_pending`]). `mime` is authoritative, including when it
-/// is `None`: the head was already sniffed by [`prepare_file_record`], and
-/// re-sniffing gives the same answer. `scratch` is the caller's, the one
-/// that sniffed the head.
-pub fn extract_and_store(
-    tx: &rusqlite::Transaction<'_>,
-    file_id: i64,
-    path: &str,
-    mime: Option<&str>,
-    registry: &Registry,
-    config: &Config,
-    scratch: &mut Scratch,
-) -> Result<(), String> {
-    let outcome = decide_content(path, mime, registry, config, scratch);
-    let zstd = match outcome_body(&outcome) {
-        Some(text) => repo::encode_one(text)?,
-        None => None,
-    };
-    repo::complete_pending(tx, file_id, &outcome, zstd.as_deref()).map(|_| ())
 }
 
 /// What should be written for one file's content, decided without touching
@@ -497,13 +444,8 @@ pub enum ContentOutcome {
 /// predicate behind both the `content_state` a row is born with and
 /// [`decide_content`]'s early-out: if they disagreed, a file the walk wrote
 /// off as NA would silently never be full-text indexed.
-pub fn content_extractable(
-    path: &Path,
-    mime: Option<&str>,
-    config: &Config,
-    registry: &Registry,
-) -> bool {
-    crate::config::content_allowed(path, config) && mime.is_some_and(|m| registry.supports(m))
+pub fn content_extractable(path: &Path, mime: Option<&str>, config: &Config) -> bool {
+    crate::config::content_allowed(path, config) && mime.is_some_and(extract::supports)
 }
 
 /// Read `path` and decide what its content row should say: the expensive
@@ -514,12 +456,11 @@ pub fn content_extractable(
 pub fn decide_content(
     path: &str,
     mime: Option<&str>,
-    registry: &Registry,
     config: &Config,
     scratch: &mut Scratch,
 ) -> ContentOutcome {
     let p = Path::new(path);
-    let Some(m) = mime.filter(|_| content_extractable(p, mime, config, registry)) else {
+    let Some(m) = mime.filter(|_| content_extractable(p, mime, config)) else {
         return ContentOutcome::NotApplicable;
     };
     // Asked of the disk, not the row: a placeholder's row is born NA, but a
@@ -533,18 +474,17 @@ pub fn decide_content(
     {
         return ContentOutcome::NotApplicable;
     }
-    let mut text = String::new();
-    // A panicking parser is contained by the registry and arrives as `Err`,
-    // which becomes this row's recorded failure reason, not a dead worker.
-    match registry.extract(p, m, &mut text, scratch) {
-        Ok(true) => {
+    // `extract` contains a panicking parser: an `Err`, which becomes this
+    // row's recorded failure reason, not a dead worker.
+    match extract::extract(p, m, scratch) {
+        Ok(Some(mut text)) => {
             // Extractors stop at the limit themselves; this is the backstop
             // for the ones that can overshoot by a run or a slide.
             safe_truncate(&mut text, config.processing.maximum_text_size);
             ContentOutcome::Done { text }
         }
-        Ok(false) => ContentOutcome::NotApplicable,
-        Err(reason) if reason == crate::extract::CANCELLED => ContentOutcome::Cancelled,
+        Ok(None) => ContentOutcome::NotApplicable,
+        Err(reason) if reason == extract::CANCELLED => ContentOutcome::Cancelled,
         Err(reason) => ContentOutcome::Failed(reason),
     }
 }

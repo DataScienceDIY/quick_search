@@ -67,13 +67,13 @@ content_extensions = []
 # files are always skipped.
 ignore_patterns = [".git", "node_modules", "*.tmp", ".venv", "venv"]
 
-# Walker threads per root, keyed by the exact root string from
-# indexing_paths. Absent or 0 = auto (4 on local storage, 16 on network
-# mounts, detected per root; on Linux a FUSE mount counts as network when its
-# source is a URL or host:path). Applies from the next run. Set it for a share
-# that auto reads as local: on Linux, WebDAV (davfs2), GVfs and Ceph mounts,
-# a FUSE client whose source names no remote place, and a root that is an
-# automount point not yet mounted.
+# Threads per root, first to walk its folders and then to read its files' text,
+# keyed by the exact root string from indexing_paths. At most 64. Absent or
+# 0 = auto (4 on local storage, 16 on network mounts, detected per root; on
+# Linux a FUSE mount counts as network when its source is a URL or host:path).
+# Applies from the next run. Set it for a share that auto reads as local: on
+# Linux, WebDAV (davfs2), GVfs and Ceph mounts, a FUSE client whose source
+# names no remote place, and a root that is an automount point not yet mounted.
 # root_workers = { "/media/share" = 24 }
 
 [processing]
@@ -87,7 +87,9 @@ ignore_patterns = [".git", "node_modules", "*.tmp", ".venv", "venv"]
 # 8192 is the default; 16384 is also reasonable. Changing it rebuilds the
 # index. Clamped to 262..1048576.
 hash_length = 8192
-# Most extracted text stored per file (bytes). Clamped to 1..16777216.
+# Most extracted text stored per file (bytes). A new value applies to files
+# read from then on: text already stored stays as it is until its file changes
+# or the index is rebuilt. Clamped to 1..16777216.
 maximum_text_size = 262144
 # Files larger than this skip text extraction entirely (bytes). Clamped to
 # 1..4294967296.
@@ -97,19 +99,20 @@ maximum_text_file_size = 52428800
 batch_size = 500
 # Longest one root may hold the index writer per turn (ms), so a root
 # extracting large documents cannot stall another root's walk. 0 = one batch
-# per turn. Clamped to 0..10000.
+# per turn while walking, one file while extracting. Clamped to 0..10000.
 writer_turn_slice_ms = 100
 # How large the write-ahead log (index.sqlite-wal) may grow during an indexing
-# run before a checkpoint is forced (bytes). 0 disables the limit; any other
-# value below 16777216 is raised to it. On a nearly full volume the indexer
-# checkpoints sooner and stops with an error before the disk fills.
+# run before a checkpoint is forced (bytes). 0 sets no fixed size; any other
+# value below 16777216 is raised to it. Whatever the value, the indexer also
+# holds the log to about a quarter of the volume's free space, and stops with
+# an error before the disk fills.
 #
 # A checkpoint pauses indexing, so a low value stalls runs; a high one slows
 # searches that run alongside indexing and lengthens crash recovery. The
-# default favours faster runs.
+# default favors faster runs.
 maximum_wal_size = 2147483648
 # Build the full-text index without word positions. Several times smaller
-# and faster to build (1.1 GiB of source code: a 219 MiB index instead of
+# and faster to build (1.1 GB of source code: a 219 MiB index instead of
 # 1.3 GiB, built in a third less time), and searches return exactly the same
 # files, because every candidate is checked against the stored text. The cost
 # is more candidates to check: searching contents for a word can take up to
@@ -143,8 +146,9 @@ watch_cap_warned_roots = []
 # The shortcut QuickSearch claims while it is running: brings it to the front,
 # switches to the Search tab and selects the search text. Modifiers are Ctrl,
 # Alt and Shift, joined to one key with "+"; "" for none. To also start
-# QuickSearch when it is closed, use "Set up system shortcut" on the Settings
-# tab, or bind "quicksearch --toggle" in your desktop's keyboard settings.
+# QuickSearch when it is closed, use the "Set up" button on the Settings
+# tab (KDE and GNOME), or bind "quicksearch --toggle" in your desktop's
+# keyboard settings.
 search_hotkey = "Ctrl+Shift+F"
 # 'dark' or 'light' (anything else means dark); applies as soon as it is
 # changed on the Settings tab.
@@ -165,9 +169,9 @@ tutorial_seen = false
 # only as far as SQLite's full-text case table, which predates some newer
 # case pairs (Georgian Mtavruli capitals, for one).
 [search]
-# Whether the Fuzzy box on the Search tab starts ticked. Off by default: the
-# fuzzy passes cost noticeable time on every keystroke, and most searches do
-# not need them.
+# Whether the Fuzzy box on the Search tab starts ticked; ticking or unticking
+# the box writes this. Off by default: the fuzzy passes cost noticeable time on
+# every keystroke, and most searches do not need them.
 fuzzy_default = false
 # Most typos the fuzzy stages allow: one edit per three letters (bytes, for
 # non-ASCII text) of the search term, up to this value and never more than 8,
@@ -189,15 +193,17 @@ debounce_ms = 150
 live_results = true
 # Memory, in MiB, the search connection keeps index pages in, held while
 # searching and released after a long idle. 0 (recommended) sizes it from the
-# index: about 150 bytes per indexed file, capped at 192 MiB.
+# index: for an encrypted one, 132 bytes per indexed file, between 16 and
+# 192 MiB; for an unencrypted one, a flat 16 MiB.
 #
 # It matters for an encrypted index, which must decrypt every page the cache
-# misses (at 1M files: 99 ms per keystroke with too small a cache, 59 ms with
-# enough). An unencrypted index gets a flat 16 MiB to save memory, though one
-# large enough to hold its file list measured 10 to 25% faster.
+# misses: a keystroke takes 1.5 to 1.7 times as long with too small a cache. An
+# unencrypted index stays at 16 MiB to save memory, though a cache large enough
+# to hold its file list measured 10 to 25% faster.
 #
-# Set it by hand only for deeply nested folders (wider rows) or indexes over
-# ~1.3M files, where the automatic cap is too low. Clamped to 16..1024.
+# Set it by hand only for deeply nested folders (wider rows) or an encrypted
+# index over ~1.5M files, where the automatic cap is too low. Clamped to
+# 16..1024.
 cache_size_mib = 0
 
 # Which columns the Search tab shows; the right-click menu of any column
@@ -233,8 +239,9 @@ exclude_patterns = []
 # duplicates, since grouping reads just each file's size and its first and
 # last processing.hash_length bytes. Stored by content (the head hash, then
 # the tail digest, in lowercase hex), so a hidden group stays hidden when its
-# files move and returns if their contents change. Entries saved by earlier
-# versions hold the head hash alone and no longer match any group. Changing
+# files move and returns if their contents change. An entry spelled any other
+# way, as earlier versions saved them, is dropped when the config loads, with a
+# warning in the log, and its group is listed again. Changing
 # processing.hash_length rebuilds the index and strands these entries; the
 # tab's Clear button empties the list.
 hidden_groups = []

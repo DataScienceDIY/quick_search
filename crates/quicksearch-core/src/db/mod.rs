@@ -12,14 +12,15 @@ pub mod key;
 pub mod open;
 pub mod repo;
 pub mod schema;
+mod trigram;
 
 pub use key::{
-    keep_sidecars, process_key_hex, set_hmac_mode_override, set_page_size_override,
-    set_process_key, set_search_cache_override,
+    keep_sidecars, process_key_hex, set_process_key, set_profile_override,
+    set_search_cache_override,
 };
 pub use open::{
-    index_needs_rebuild, key_mismatch_parts, open_existing, open_or_recreate, remove_index_files,
-    verify_process_key, KeyMismatch, CURRENT_SCHEMA_VERSION, FOREIGN_DB_PREFIX,
+    index_needs_rebuild, key_mismatch_parts, open_existing, open_or_recreate, rebuild_changes,
+    remove_index_files, verify_process_key, ConfigChange, KeyMismatch, CURRENT_SCHEMA_VERSION,
     KEY_MISMATCH_PREFIX,
 };
 
@@ -89,14 +90,15 @@ fn release_holders(path: &Path) {
     }
 }
 
-/// A shared slot holding the interrupt handle of whatever long statement is
-/// running, so another thread can cut it short.
+/// A shared slot holding the interrupt handle of a connection while it runs
+/// something long ([`InterruptGuard`]), so another thread can cut it short.
 ///
-/// SQLite's interrupt is the only way out of a statement already running (a
-/// stop flag only prevents the next one), so every cancellation is the pair
-/// (flag, interrupt). An interrupted statement fails like a real error, so
-/// callers re-read the flag on the error path to tell cancellation from
-/// breakage.
+/// An interrupt ends only the statement running now, and a stop flag prevents
+/// only the next one, so stopping work of many statements takes the pair:
+/// set the flag, then [`interrupt`]. An interrupted statement fails like a
+/// real error, so callers re-read the flag on the error path to tell
+/// cancellation from breakage. Searches do without it: their progress
+/// handler looks for a cancel inside the statement (`search::arm_cancel`).
 pub type InterruptSlot = Mutex<Option<InterruptHandle>>;
 
 /// Publish `conn`'s interrupt handle in `slot` for as long as this lives.
