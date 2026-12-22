@@ -289,13 +289,18 @@ pub fn count_extract_scope(
 }
 
 /// What one [`store_extracted`] call did with the rows it was handed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stored {
     /// Rows the caller must now drop from its buffer, written or not.
     pub consumed: usize,
     /// Rows whose write succeeded, so whose `content_state` moved; a row
     /// no longer pending by the time it is written is consumed, not written.
     pub written: usize,
+    /// Of those written, the rows stored with text.
+    pub with_text: usize,
+    /// Of those written, the rows stored as failed: their places in the rows
+    /// handed in, for the caller to say why.
+    pub failed: Vec<usize>,
 }
 
 /// Write already-extracted rows, all that runs with the connection held,
@@ -330,7 +335,7 @@ pub fn store_extracted(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("Failed to begin transaction: {}", e))?;
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         // Counted before anything can skip it: a failed row still leaves.
         done.consumed += 1;
         let body = crate::file_handling::outcome_body(&row.outcome).map(|text| enc.body(text));
@@ -338,7 +343,14 @@ pub fn store_extracted(
             Err(e) => crate::log_warn!("compress text for {}: {}", row.path(), e),
             Ok(zstd) => {
                 match repo::complete_pending(&tx, row.file_id, &row.outcome, zstd.flatten()) {
-                    Ok(true) => done.written += 1,
+                    Ok(true) => {
+                        done.written += 1;
+                        match row.outcome {
+                            ContentOutcome::Done { .. } => done.with_text += 1,
+                            ContentOutcome::Failed(_) => done.failed.push(i),
+                            ContentOutcome::NotApplicable | ContentOutcome::Cancelled => {}
+                        }
+                    }
                     // No longer pending: stored or deleted since it was paged.
                     Ok(false) => {}
                     // Every write starts with its claim: committed past an

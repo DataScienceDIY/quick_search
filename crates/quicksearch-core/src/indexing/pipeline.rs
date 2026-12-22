@@ -16,8 +16,8 @@ use crate::extract::Registry;
 use crate::file_handling::{
     cleanup_stale_index_entries, count_tree_entries_fast, fts_begin_bulk_write,
     fts_finalize_after_text_indexing, mark_oversize_pending_na, normalize_root_string,
-    process_batch_inserts, process_batch_updates, store_extracted, ExtractCursor, ExtractScope,
-    FileIndexAction, OwnedNewFile, RootRange,
+    process_batch_inserts, process_batch_updates, store_extracted, ContentOutcome, ExtractCursor,
+    ExtractScope, FileIndexAction, OwnedNewFile, RootRange,
 };
 use crate::walk::{thread_count_for, walk_indexable_files, ParallelWalk, TryNext, WalkEvent};
 
@@ -134,6 +134,10 @@ pub(super) struct RootPipeline {
     /// Rows pulled off the pass and not yet written; a turn may leave some.
     pub(super) ready: Vec<crate::content::ExtractedRow>,
     pub(super) written: usize,
+    /// Of `written`, the rows stored with text.
+    pub(super) with_text: usize,
+    /// Of `written`, the rows stored as failed, by kind.
+    pub(super) failures: Failures,
     /// The pass's range counts, cached so a `Done` root still has them.
     pub(super) totals: Option<ExtractScope>,
     pub(super) current_file: Option<String>,
@@ -447,6 +451,8 @@ impl RootPipeline {
         }
         self.totals = None;
         self.written = 0;
+        self.with_text = 0;
+        self.failures = Failures::default();
         self.ready.clear();
         // Starts only now: the rows must exist before the feeder can page
         // over them. An empty range finishes on its own next turn.
@@ -473,6 +479,8 @@ impl RootPipeline {
             content,
             ready,
             written,
+            with_text,
+            failures,
             totals,
             current_file,
             ..
@@ -513,8 +521,14 @@ impl RootPipeline {
                 // means to a shorter name when a root crosses into extraction.
                 *current_file = Some(ready[stored.consumed - 1].path().to_string());
             }
+            for &i in &stored.failed {
+                if let ContentOutcome::Failed(reason) = &ready[i].outcome {
+                    failures.add(ready[i].path(), reason);
+                }
+            }
             ready.drain(..stored.consumed);
             *written += stored.written;
+            *with_text += stored.with_text;
             consumed += stored.consumed;
             if stored.consumed == 0 || !ready.is_empty() || Instant::now() >= deadline {
                 break;
@@ -532,13 +546,83 @@ impl RootPipeline {
             let extract_time = self.phase_elapsed();
             if self.written > 0 {
                 crate::log_info!(
-                    "{}: content done — {}",
+                    "{}: content done — {}: {} with text, {} failed",
                     self.root,
-                    phase_summary(self.written, "files with text", extract_time)
+                    phase_summary(self.written, "files read", extract_time),
+                    self.with_text,
+                    self.failures.total
                 );
+                self.failures.log(&self.root);
             }
         }
         Ok(finished || consumed > 0)
+    }
+}
+
+/// Kinds of failure a root's summary holds at most; a failure of a kind past
+/// them is counted, not named.
+pub(super) const FAILURE_KINDS_HELD: usize = 1000;
+/// Kinds of failure a root's summary names, most files first.
+const FAILURE_KINDS_LOGGED: usize = 5;
+/// The most of a reason a kind keeps, in characters.
+pub(super) const FAILURE_REASON_CHARS: usize = 160;
+
+/// The files a root's content pass stored as failed, by kind: the extension
+/// and the reason with the file's own path taken out, so that one cause is
+/// one line however many files it hit. Each kind keeps its first file as an
+/// example.
+#[derive(Default)]
+pub(super) struct Failures {
+    pub(super) total: usize,
+    kinds: std::collections::HashMap<(String, String), (usize, String)>,
+}
+
+impl Failures {
+    pub(super) fn add(&mut self, path: &str, reason: &str) {
+        self.total += 1;
+        let ext = Path::new(path).extension().map_or_else(
+            || "(no extension)".to_string(),
+            |e| format!(".{}", e.to_string_lossy().to_lowercase()),
+        );
+        let mut why = reason.replace(path, "<file>").trim().to_string();
+        if let Some((cut, _)) = why.char_indices().nth(FAILURE_REASON_CHARS) {
+            why.truncate(cut);
+            why.push('…');
+        }
+        let held = self.kinds.len() < FAILURE_KINDS_HELD;
+        match self.kinds.entry((ext, why)) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().0 += 1,
+            std::collections::hash_map::Entry::Vacant(e) if held => {
+                e.insert((1, path.to_string()));
+            }
+            std::collections::hash_map::Entry::Vacant(_) => {}
+        }
+    }
+
+    /// One line per kind, most files first, then one for the files the
+    /// lines do not name.
+    pub(super) fn log(&self, root: &str) {
+        let mut kinds: Vec<_> = self.kinds.iter().collect();
+        kinds.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
+        let mut named = 0;
+        for ((ext, why), (n, example)) in kinds.into_iter().take(FAILURE_KINDS_LOGGED) {
+            named += n;
+            crate::log_info!(
+                "{}: failed: {} × {}: {} (e.g. {})",
+                root,
+                n,
+                ext,
+                why,
+                example
+            );
+        }
+        if self.total > named {
+            crate::log_info!(
+                "{}: failed: {} more files of other kinds",
+                root,
+                self.total - named
+            );
+        }
     }
 }
 
@@ -706,6 +790,8 @@ fn build_pipeline(
         content: None,
         ready: Vec::new(),
         written: 0,
+        with_text: 0,
+        failures: Failures::default(),
         totals: None,
         current_file: None,
         phase_started: Instant::now(),

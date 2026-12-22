@@ -463,7 +463,9 @@ mod tests {
             pass_and_store(&s, "r1", &conn_mutex),
             Stored {
                 consumed: 3,
-                written: 3
+                written: 3,
+                with_text: 3,
+                failed: Vec::new(),
             }
         );
 
@@ -555,7 +557,9 @@ mod tests {
             store_extracted(&conn_mutex, &rows, &stop, past, &mut encoder()).unwrap(),
             Stored {
                 consumed: 1,
-                written: 1
+                written: 1,
+                with_text: 1,
+                failed: Vec::new(),
             }
         );
         let far = Instant::now() + Duration::from_secs(60);
@@ -563,7 +567,9 @@ mod tests {
             store_extracted(&conn_mutex, &rows[1..], &stop, far, &mut encoder()).unwrap(),
             Stored {
                 consumed: 4,
-                written: 4
+                written: 4,
+                with_text: 4,
+                failed: Vec::new(),
             }
         );
         let done: i64 = conn_mutex
@@ -638,7 +644,9 @@ mod tests {
             store_extracted(&conn_mutex, &rows, &stop, far, &mut encoder()).unwrap(),
             Stored {
                 consumed: 2,
-                written: 2
+                written: 2,
+                with_text: if failed { 0 } else { 2 },
+                failed: if failed { vec![0, 1] } else { Vec::new() },
             }
         );
         let state = if failed {

@@ -117,6 +117,8 @@ fn idle_pipeline(
         content: Some(content),
         ready: Vec::new(),
         written: 0,
+        with_text: 0,
+        failures: super::pipeline::Failures::default(),
         totals: None,
         current_file: None,
     }
@@ -469,6 +471,130 @@ fn a_completed_run_records_what_each_root_holds() {
     drop(conn);
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A root's content summary counts what got text apart from what failed, and
+/// says why files failed, one line per kind. The files a run failed are
+/// retried by the next run's content pass, which is where the summary is.
+#[test]
+fn the_content_summary_counts_failures_apart_and_says_why() {
+    let dir = tmp_dir("failure-summary");
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("a.txt"), "alpha body").unwrap();
+    // Not a zip: the office extractor fails both, the same way.
+    for name in ["b.docx", "c.docx"] {
+        std::fs::write(tree.join(name), "not a zip archive at all").unwrap();
+    }
+    let db_path = dir.join("index.db").to_string_lossy().into_owned();
+    let config = run_config(&tree, &db_path);
+    let root = normalize_root_string(&tree.to_string_lossy());
+    let lines = || -> Vec<String> {
+        crate::log::snapshot()
+            .into_iter()
+            .map(|l| l.text)
+            .filter(|t| t.starts_with(&format!("{root}: ")))
+            .collect()
+    };
+
+    run_with(&config, &db_path, false).unwrap();
+    let first = lines().len();
+    run_with(&config, &db_path, false).unwrap();
+
+    let second: Vec<String> = lines().split_off(first);
+    assert!(
+        second
+            .iter()
+            .any(|t| t.contains("content done") && t.contains("0 with text, 2 failed")),
+        "{second:#?}"
+    );
+    let kinds: Vec<&String> = second
+        .iter()
+        .filter(|t| t.contains("failed: 2 × .docx: "))
+        .collect();
+    assert_eq!(kinds.len(), 1, "both failures are one kind: {second:#?}");
+    assert!(kinds[0].contains("(e.g. "), "{}", kinds[0]);
+    assert!(
+        !second
+            .iter()
+            .any(|t| t.contains("more files of other kinds")),
+        "{second:#?}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The failure tally: a reason that names its own file is one kind with the
+/// path taken out; kinds are by extension too; the most files come first,
+/// five at most, then one line for the rest; a long reason is cut; past the
+/// held kinds a failure is counted, not named.
+#[test]
+fn failures_are_tallied_by_kind_without_their_paths() {
+    use super::pipeline::{Failures, FAILURE_KINDS_HELD, FAILURE_REASON_CHARS};
+    let root = "/tally-root-unique-1f3a";
+    let mut f = Failures::default();
+    for i in 0..3 {
+        let p = format!("{root}/d{i}/x{i}.PDF");
+        f.add(&p, &format!("open {p}: Permission denied"));
+    }
+    f.add(&format!("{root}/n.doc"), "Permission denied");
+    f.add(&format!("{root}/Makefile"), "Permission denied");
+    let long = "é".repeat(FAILURE_REASON_CHARS + 50);
+    for k in 0..6 {
+        f.add(&format!("{root}/l{k}.txt"), &format!("{k}{long}"));
+    }
+    assert_eq!(f.total, 11);
+    f.log(root);
+    let lines: Vec<String> = crate::log::snapshot()
+        .into_iter()
+        .map(|l| l.text)
+        .filter(|t| t.starts_with(&format!("{root}: ")))
+        .collect();
+    assert_eq!(lines.len(), 6, "five kinds, then the rest: {lines:#?}");
+    assert_eq!(
+        lines[0],
+        format!("{root}: failed: 3 × .pdf: open <file>: Permission denied (e.g. {root}/d0/x0.PDF)")
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|t| t.contains("× .doc: Permission denied")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|t| t.contains("× (no extension): Permission denied")),
+        "{lines:#?}"
+    );
+    let cut = lines
+        .iter()
+        .find(|t| t.contains("× .txt: "))
+        .expect("a long reason");
+    let why = cut
+        .split("× .txt: ")
+        .nth(1)
+        .unwrap()
+        .split(" (e.g. ")
+        .next()
+        .unwrap();
+    assert_eq!(
+        why.chars().count(),
+        FAILURE_REASON_CHARS + 1,
+        "cut, with an ellipsis: {why}"
+    );
+    assert!(why.ends_with('…'));
+    assert_eq!(
+        lines[5],
+        format!("{root}: failed: 4 more files of other kinds")
+    );
+
+    let mut many = Failures::default();
+    for k in 0..FAILURE_KINDS_HELD + 10 {
+        many.add("/m/a.txt", &format!("reason {k}"));
+    }
+    many.add("/m/a.txt", "reason 0");
+    assert_eq!(many.total, FAILURE_KINDS_HELD + 11, "every failure counted");
 }
 
 /// Pinned in both directions: a guard that simply never stored anything
