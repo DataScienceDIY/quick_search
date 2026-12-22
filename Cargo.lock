@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "quicksearch-core"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "argon2",
  "cfb",
@@ -3137,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "quicksearch-gui"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "ab_glyph",
  "chrono",

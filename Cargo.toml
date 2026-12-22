@@ -12,7 +12,7 @@ pdf-extract = { path = "vendor/pdf-extract" } # Bounds a crafted PDF's recursion
 notify = { path = "vendor/notify" } # The Windows backend reports a change buffer that overflowed as a rescan, rather than losing the burst silently
 
 [workspace.package]
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Jeremy <jeremy@karsttech.com>"]
